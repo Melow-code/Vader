@@ -687,6 +687,42 @@ pub(crate) fn host_written(resource: This) {
     }
 }
 
+/// Textures the title has recorded a copy or resolve into, noted at its call
+/// (`VICTORY_THIN=1`, `crate::list::thin`): [`HOST_WRITTEN`] is only noted
+/// when that call is translated, and THIN translates several lists at a time
+/// in no set order. A list that samples the texture and was translated first
+/// recorded an upload of title memory, which ran after the copy and wrote
+/// over it: the decoration atlas the title copies its face and clothing bakes
+/// into (2048x2048 BC3) showed other textures' bytes on Series X faces.
+static COPY_ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// The title records a copy or resolve into `resource` ([`COPY_ASKED`]);
+/// buffers are left out.
+pub(crate) fn copy_asked(resource: This) {
+    if crate::resource::texture_memory(resource).is_some() {
+        note_copy_asked(resource as usize);
+    }
+}
+
+fn note_copy_asked(resource: usize) {
+    COPY_ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(resource);
+}
+
+/// Whether a copy or resolve into `resource` was translated
+/// ([`host_written`]), not only asked for: the first one zeros what it does
+/// not write (`crate::list`'s `copy_texture_region`).
+pub(crate) fn host_copied(resource: usize) -> bool {
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource))
+}
+
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
 /// format).
@@ -730,14 +766,15 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 }
 
 /// Whether the host GPU wrote `resource` by a copy or resolve
-/// ([`host_written`]): its host copy cannot be made again from title
-/// memory.
+/// ([`host_written`]), or the title has recorded one ([`COPY_ASKED`]): its
+/// host copy cannot be made again from title memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+    host_copied(resource)
+        || COPY_ASKED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(&resource))
 }
 
 /// The title released a resource.
@@ -746,9 +783,11 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
+    for written in [&HOST_WRITTEN, &COPY_ASKED] {
+        let mut set = written.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = set.as_mut() {
+            set.remove(&resource);
+        }
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -773,6 +812,29 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
     upload_from(list, resource, 0);
+}
+
+/// [`upload`] by the first copy into `resource`, before that copy: a copy
+/// asked for ([`COPY_ASKED`]) does not hold it back, only one translated.
+pub(crate) fn upload_before_copy(list: &HostList, resource: This, texture: &ID3D12Resource) {
+    BEFORE_COPY.set(true);
+    upload(list, resource, texture);
+    BEFORE_COPY.set(false);
+}
+
+thread_local! {
+    /// The thread records [`upload_before_copy`].
+    static BEFORE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether an upload of `resource` is held back by a copy into it: one
+/// translated, or (unless `before_copy`) one asked for.
+fn copy_holds_back(resource: usize, before_copy: bool) -> bool {
+    if before_copy {
+        host_copied(resource)
+    } else {
+        host_wrote(resource)
+    }
 }
 
 thread_local! {
@@ -870,14 +932,11 @@ thread_local! {
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    // even if the title later writes its memory too. One the title only
+    // asked to copy into so far is not filled from title memory either: the
+    // upload could run after the copy ([`COPY_ASKED`]).
+    if copy_holds_back(resource as usize, BEFORE_COPY.get()) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -2691,6 +2750,38 @@ mod title_memory_tests {
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
         }
+    }
+}
+
+/// [`COPY_ASKED`]: a copy the title recorded holds back every other upload
+/// of the texture from title memory before it is translated, but not the one
+/// its own first copy makes (Series X faces, `VICTORY_THIN=1`).
+#[cfg(test)]
+mod copy_asked_tests {
+    use super::{copy_holds_back, forget, host_copied, host_wrote, note_copy_asked};
+
+    #[test]
+    fn a_copy_asked_for_holds_back_uploads_but_not_its_own() {
+        // Not a live resource: only its number is kept.
+        let atlas = 0x7e57_c0a5_0000usize;
+        assert!(!host_wrote(atlas) && !copy_holds_back(atlas, false));
+        note_copy_asked(atlas);
+        // A list translated before the copy: no upload of title memory.
+        assert!(host_wrote(atlas));
+        assert!(copy_holds_back(atlas, false));
+        // The copy itself still sees its first time, and zeros or fills
+        // what it does not write as before.
+        assert!(!host_copied(atlas));
+        assert!(!copy_holds_back(atlas, true));
+        // Released: its number may be another texture's.
+        forget(atlas);
+        assert!(!host_wrote(atlas) && !copy_holds_back(atlas, false));
+    }
+
+    #[test]
+    fn a_null_resource_is_not_noted() {
+        super::copy_asked(std::ptr::null());
+        assert!(!host_wrote(0));
     }
 }
 

@@ -1257,7 +1257,9 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        // (Copies translated before, not copies asked for: with
+        // `VICTORY_THIN=1` this very one was asked for already.)
+        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_copied(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
@@ -1266,7 +1268,7 @@ extern "system" fn copy_texture_region(
                     crate::texture::zeros(list, host, to);
                 }
             } else {
-                crate::texture::upload(list, dst.resource, to);
+                crate::texture::upload_before_copy(list, dst.resource, to);
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {

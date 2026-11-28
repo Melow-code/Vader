@@ -597,10 +597,10 @@ plain! {
     DISPATCH_MESH dispatch_mesh = state::dispatch_mesh, (x: u32, y: u32, z: u32);
     DISPATCH_MESH_X dispatch_mesh_x = state::dispatch_mesh_x, (x: u32, flags: u64, indirect: u64, payload: u64);
     COPY_BUFFER copy_buffer_region = super::copy_buffer_region, (dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64);
-    COPY_RESOURCE copy_resource = super::copy_resource, (dst: This, src: This);
-    COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
+    COPY_RESOURCE put_copy_resource = super::copy_resource, (dst: This, src: This);
+    COPY_RESOURCE_X put_copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
-    RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
+    RESOLVE put_resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
     RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
@@ -609,6 +609,39 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
+}
+
+// Copies and resolves into a texture are noted at the title's call
+// (`crate::texture::copy_asked`): lists are translated several at a time, and
+// one that samples the texture must not be filled from title memory because it
+// was translated before the list that copies into it.
+extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    crate::texture::copy_asked(dst);
+    put_copy_resource(this, dst, src);
+}
+extern "system" fn copy_resource_x(this: This, dst: This, src: This, flags: u32) {
+    crate::texture::copy_asked(dst);
+    put_copy_resource_x(this, dst, src, flags);
+}
+extern "system" fn resolve(
+    this: This,
+    dst: This,
+    dst_sub: u32,
+    src: This,
+    src_sub: u32,
+    format: u32,
+) {
+    crate::texture::copy_asked(dst);
+    put_resolve(this, dst, dst_sub, src, src_sub, format);
+}
+
+/// Notes the texture a copy writes at `dst`, if a texture is written there:
+/// not a placed footprint, which is a buffer's.
+fn note_copy_into(dst: &CopyLocation) {
+    const FOOTPRINT: u32 = 1;
+    if dst.kind != FOOTPRINT {
+        crate::texture::copy_asked(dst.resource);
+    }
 }
 
 const fn after(n: u64) -> u64 {
@@ -841,6 +874,8 @@ extern "system" fn copy_texture_region(
     if dst.is_null() || src.is_null() {
         return;
     }
+    // SAFETY: the title passes the location; checked for null above.
+    note_copy_into(unsafe { &*dst });
     let boxed = !source_box.is_null();
     front(this).put_with(
         COPY_TEXTURE,
@@ -1231,5 +1266,49 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// A copy into a texture is noted at the title's call, before any thread
+    /// of ours translates it: a list translated first that samples the
+    /// texture does not upload title memory over what the copy writes (the
+    /// decoration atlas on Series X faces). A copy into a buffer's footprint
+    /// notes nothing.
+    #[test]
+    fn a_copy_into_a_texture_is_noted_at_the_call() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        // 256x256 BC3 (format 77), one level.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x1_0001, 77, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                whole,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null());
+        let texture = crate::resource::texture_at(at as u64, &desc).expect("a title texture");
+        assert!(!crate::texture::host_wrote(texture as usize));
+        // SAFETY: plain words and a pointer; zero is a valid location.
+        let mut dst: CopyLocation = unsafe { std::mem::zeroed() };
+        dst.resource = texture;
+        dst.kind = 1;
+        note_copy_into(&dst);
+        assert!(
+            !crate::texture::host_wrote(texture as usize),
+            "a footprint is a buffer's"
+        );
+        dst.kind = 0;
+        note_copy_into(&dst);
+        assert!(crate::texture::host_wrote(texture as usize));
+        assert!(
+            !crate::texture::host_copied(texture as usize),
+            "not translated yet"
+        );
+        crate::texture::forget(texture as usize);
     }
 }
