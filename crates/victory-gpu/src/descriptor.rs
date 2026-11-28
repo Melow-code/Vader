@@ -126,9 +126,10 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
-    /// Whether this is a sampler heap.
+    /// Whether this is a sampler heap, including the console's unbounded
+    /// sampler heap type (which the host serves with a normal sampler heap).
     pub(crate) fn samplers(&self) -> bool {
-        self.desc.kind == SAMPLERS
+        matches!(self.desc.kind, SAMPLERS | SAMPLERS_UNBOUNDED)
     }
 
     /// The host heap, made on first use from what the title wrote so far.
@@ -139,7 +140,8 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
+        if self.desc.flags & SHADER_VISIBLE == 0
+            || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED)
         {
             return None;
         }
@@ -179,6 +181,10 @@ impl Heap {
 
 const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
+/// `D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER_UNBOUNDED`: a shader-visible
+/// sampler heap with a limited set of border colours. Its descriptors are
+/// the same size as an ordinary sampler's.
+const SAMPLERS_UNBOUNDED: u32 = 4;
 const SHADER_VISIBLE: u32 = 1;
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -992,9 +998,10 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, unbounded samplers). The console's unbounded sampler heap uses the
+/// same 16-byte state as an ordinary one.
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    [32, 16, 128, 128, 16].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -2168,7 +2175,8 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible = desc.flags & SHADER_VISIBLE != 0
+        && matches!(desc.kind, VIEWS_KIND | SAMPLERS | SAMPLERS_UNBOUNDED);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -2291,6 +2299,25 @@ mod tests {
         assert_eq!(increment_size(null, 9), 0);
         let bad = HeapDesc { kind: 9, ..desc };
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
+    }
+
+    #[test]
+    fn unbounded_sampler_heaps_use_the_sampler_stride() {
+        assert_eq!(increment_size(std::ptr::null(), SAMPLERS_UNBOUNDED), 16);
+        let desc = HeapDesc {
+            kind: SAMPLERS_UNBOUNDED,
+            count: 8,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(
+            create(desc, Placement { address: 0, size: 0 }, &mut h),
+            S_OK
+        );
+        assert!(heap(h).samplers());
+        let start = heap(h).start;
+        assert_eq!(heap(h).handle(3), Some(start + 3 * 16));
     }
 
     /// A descriptor copied into a placed heap as bytes is mirrored before
