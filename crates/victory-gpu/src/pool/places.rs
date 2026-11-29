@@ -131,6 +131,10 @@ pub(crate) fn freed() -> u64 {
     p.freed
 }
 
+/// [`Pool::no_place`]: what `freed`, `added` and the finished submissions
+/// were, and the fewest bytes that found no place then.
+pub(super) type NoPlace = Option<((u64, u64, u64), u64)>;
+
 impl<B: Clone> Pool<B> {
     /// Cuts `len` bytes from a ripe block that holds something: the
     /// smallest range they fit in. `None`: no such place, or only one that
@@ -140,6 +144,22 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        // What found no place finds none now if nothing came free, no block
+        // came and none grew ripe since; nor does a larger piece.
+        let since = (self.freed, self.added, ripe.finished);
+        let kind = usize::from(len >= WIDE) * 2 + usize::from(align > 4096);
+        if self.no_place[kind].is_some_and(|(at, least)| at == since && len >= least) {
+            return None;
+        }
+        let found = self.look_for_place(len, align, ripe);
+        if found.is_none() {
+            let least = self.no_place[kind].filter(|n| n.0 == since).map_or(len, |n| n.1.min(len));
+            self.no_place[kind] = Some((since, least));
+        }
+        found
+    }
+
+    fn look_for_place(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
         let (mut free, mut wide) = (0u64, 0u64);
         // The range's bytes, the block, the range's start.
         let mut best: Option<(u64, usize, u64)> = None;

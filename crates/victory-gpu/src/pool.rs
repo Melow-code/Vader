@@ -245,6 +245,10 @@ struct Pool<B> {
     retry_growth_at: u64,
     /// Bytes of pieces that came free since the start ([`places::freed`]).
     freed: u64,
+    /// Blocks added since the start.
+    added: u64,
+    /// Pieces that found no place, by kind (`Pool::cut_placed`).
+    no_place: [places::NoPlace; 4],
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
@@ -252,7 +256,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, freed: 0, making_ahead: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, freed: 0, added: 0, no_place: [None; 4], making_ahead: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -374,6 +378,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn add(&mut self, memory: B, made: u64) -> usize {
+        self.added += 1;
         let i = match self.blocks.iter().position(Option::is_none) {
             Some(i) => i,
             None => {

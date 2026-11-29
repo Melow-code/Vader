@@ -3602,7 +3602,7 @@ impl State {
         // Textures of this pass that found no place: past these the rest
         // are held without looking for one.
         let mut no_place = 0;
-        const NO_PLACE_MOST: u32 = 256;
+        const NO_PLACE_MOST: u32 = 128;
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -3836,6 +3836,7 @@ impl State {
             let mut there = None;
             let mut placed_len = 1u64;
             let mut first_upload = false;
+            let mut scope: Option<crate::pool::places::Scope> = None;
             // The view the slot holds now, read once for the looks below.
             let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
             if let Some(View::Placed(false, resource, desc)) = &held {
@@ -3880,7 +3881,6 @@ impl State {
                 tells.tell(index, write, Told::Done(None));
                 continue;
             }
-            let mut scope: Option<crate::pool::places::Scope> = None;
             // From here on a host texture is made: not without room. The
             // slot stays due.
             // Not so a slot already made from this very view: its host
@@ -3899,7 +3899,14 @@ impl State {
                 let has_its_texture = reupload_when_full() && made;
                 // (Told to the rest of this slot's turn: what is made in it
                 // is cut from a place there is, or not made.)
-                if !has_its_texture && places && no_place < NO_PLACE_MOST {
+                // Not if its upload would be turned down below: a texture cut
+                // from a place used before shows what was there until then.
+                if !has_its_texture
+                    && places
+                    && no_place < NO_PLACE_MOST
+                    && rest(6, || crate::residency::admit_texture_pass(required))
+                    && !crate::residency::upload_refused()
+                {
                     scope = Some(crate::pool::places::Scope::enter());
                 }
                 let way = scope.as_ref().map(|scope| rest(6, || place_slot(held.as_ref(), scope)));

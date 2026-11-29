@@ -79,6 +79,20 @@ fn empty_unripe_and_resting_memory_is_left() {
     assert!(pool.cut_placed(64 * KIB, 64 * KIB, 10 + REST, Ripe::ALL).is_some());
 }
 
+/// What found no place is not looked for again until something came free; it
+/// is then, and a smaller piece is at once.
+#[test]
+fn what_found_no_place_is_looked_for_once_something_came_free() {
+    let mut pool = holed(3, &[kept(0), (1, 0, 32 * KIB), (2, 0, 16 * MIB)]);
+    assert_eq!(pool.cut_placed(64 * KIB, 4 * KIB, 0, Ripe::ALL), None);
+    assert_eq!(pool.cut_placed(128 * KIB, 4 * KIB, 0, Ripe::ALL), None);
+    assert_eq!(pool.no_place[0].unwrap().1, 64 * KIB);
+    assert_eq!(pool.cut_placed(16 * KIB, 4 * KIB, 0, Ripe::ALL), Some((1, 0)));
+    pool.give(Piece { block: 1, start: 8 * MIB, len: 64 * KIB }, 0);
+    assert_eq!(pool.cut_placed(64 * KIB, 4 * KIB, REST - 1, Ripe::ALL), None);
+    assert_eq!(pool.cut_placed(64 * KIB, 4 * KIB, REST, Ripe::ALL), Some((1, 8 * MIB)));
+}
+
 /// Small textures leave `KEEP` in wide ranges, large ones half of it, and a
 /// wide range is not eaten by small ones once the reserve is all there is.
 #[test]
