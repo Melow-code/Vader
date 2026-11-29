@@ -106,9 +106,36 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 /// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
 /// from rorodev6's victory-nvidia-megafork.
 pub(crate) fn nan_scrub() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on.0;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
+
+/// Whether the scrub (`VICTORY_NAN_SCRUB=1`) holds an infinity at the largest
+/// finite half-float of its sign, 65504, instead of making it 0
+/// (`VICTORY_NAN_SCRUB_INF=1`; off). NaN is 0 either way. See
+/// `Lower::scrub_nan`.
+fn nan_scrub_holds_infinity() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_SCRUB.get() {
+        return on.1;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB_INF").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`nan_scrub`] and [`nan_scrub_holds_infinity`],
+    /// for its thread only.
+    pub(super) static TEST_NAN_SCRUB: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bits of 65504.0, the largest finite 16-bit float.
+const HALF_MAX: u32 = 0x477F_E000;
 
 /// Whether the size fields a program reads from a descriptor count a view
 /// that shows nothing as one texel and one level, as the console's empty
@@ -4991,13 +5018,33 @@ impl<'a> Lower<'a> {
         if !nan_scrub() {
             return f;
         }
-        // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
         let c = self.cur;
-        let a = self.unary(6, f);
-        let inf = self.s.m.f32(0x7f80_0000);
-        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
-        self.s.m.select(c, bad, zero, f)
+        if !nan_scrub_holds_infinity() {
+            // |f| >= inf, unordered: true for NaN too (an infinity alone whitened the picture).
+            let a = self.unary(6, f);
+            let inf = self.s.m.f32(0x7f80_0000);
+            let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+            return self.s.m.select(c, bad, zero, f);
+        }
+        // An infinity is the brightest a colour can be, and made 0 it is the
+        // darkest (the sun's disc black on players' screenshots of a scrub
+        // like this one, felicienradio/cold-project-vi ec62312). Held at the
+        // largest finite half-float of its sign nothing infinite reaches the
+        // bloom either. Only an infinity: 32-bit float images come through
+        // here too, and a large finite number in one is data. (By the bits,
+        // as `is_nan_f32`.)
+        let bits = self.as_int(f);
+        let (mask, inf_bits) = (self.s.m.i32(0x7FFF_FFFF), self.s.m.i32(0x7F80_0000));
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let infinite = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+        let (sign, half) = (self.s.m.i32(0x8000_0000), self.s.m.i32(HALF_MAX));
+        let sign = self.s.m.bin(c, Bin::And, bits, sign);
+        let held = self.s.m.bin(c, Bin::Or, sign, half);
+        let held = self.as_float(held);
+        let x = self.s.m.select(c, infinite, held, f);
+        self.s.m.select(c, nan, zero, x)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
