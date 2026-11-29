@@ -1625,9 +1625,11 @@ fn wait_for(resource: usize, handle: u64) {
     if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
+    }
+    if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
-        // may have been taken by `make_waiting` before this slot was noted.
+        // may have been taken by `make_waiting` before this slot was noted,
+        // and `host_copy` above notes nothing for one already made.
         texture_made(resource);
     }
 }
