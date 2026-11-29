@@ -374,7 +374,8 @@ impl Module {
         })
     }
 
-    /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
+    /// Evaluates the arithmetic of a synthetic test program whose root constants are `user`;
+    /// `None` for an operation it does not know.
     #[cfg(test)]
     pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {
         if let Some(n) = self.int_value(v) {
@@ -390,8 +391,19 @@ impl Module {
                     Bin::Shl => a.wrapping_shl(b),
                     Bin::LShr => a.wrapping_shr(b),
                     Bin::And => a & b,
+                    Bin::Or => a | b,
                     _ => return None,
                 })
+            }
+            Op::Cast(Cast::ZExt, a) => eval(*a),
+            Op::Cmp(p, a, b) => {
+                let (a, b) = (eval(*a)?, eval(*b)?);
+                match *p {
+                    pred::EQ => Some(u32::from(a == b)),
+                    pred::NE => Some(u32::from(a != b)),
+                    pred::IULT => Some(u32::from(a < b)),
+                    _ => None,
+                }
             }
             Op::Extract(V::Inst(i), dword) => {
                 let Op::Call(f, args) = &self.insts[*i as usize].op else {
