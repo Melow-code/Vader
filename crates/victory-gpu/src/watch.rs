@@ -4289,7 +4289,7 @@ mod tests {
     #[test]
     fn a_write_through_another_view_is_reported_at_the_guarded_one() {
         const SIZE: usize = 2 * BLOCK;
-        let (section, guarded, other) = two_views(SIZE);
+        let (_, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
         // The first check takes it in (and every view of its pages).
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
@@ -4419,7 +4419,7 @@ mod tests {
     #[test]
     fn a_write_told_at_one_view_is_reported_at_the_others() {
         const SIZE: usize = 2 * BLOCK;
-        let (section, guarded, other) = two_views(SIZE);
+        let (_, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
@@ -4441,7 +4441,7 @@ mod tests {
     #[test]
     fn a_write_is_reported_at_every_checked_view() {
         const SIZE: usize = 2 * BLOCK;
-        let (section, one, two) = two_views(SIZE);
+        let (_, one, two) = two_views(SIZE);
         let pages = |view: usize, block: usize| (view + block * BLOCK) / PAGE;
         assert_eq!(guard(one, one + SIZE), Some(vec![pages(one, 0), pages(one, 1)]));
         assert_eq!(guard(two, two + SIZE), Some(vec![pages(two, 0), pages(two, 1)]), "the second view's first check");
@@ -4464,7 +4464,7 @@ mod tests {
     /// read-only, are told as written, and take writes of their own.
     #[test]
     fn a_write_opens_the_view_it_goes_through() {
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         for view in [one, two] {
             assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
@@ -4495,7 +4495,7 @@ mod tests {
     /// as written at each asking, at every view of it, until it has rested.
     #[test]
     fn a_block_just_written_rests() {
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         let rests = |rests: bool| REST_IN_TEST.set(std::time::Duration::from_secs(if rests { 3600 } else { 0 }));
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
@@ -4523,7 +4523,7 @@ mod tests {
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
         const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         HOT_IN_TEST.set(KEEP);
         for view in [one, two, one, two] {
@@ -4606,8 +4606,16 @@ mod tests {
 
     /// Stores that fault, and copies, as the title makes them: what is there
     /// after, the block's guard and what the next asking says.
+    /// (In a process of its own: a store that meets another test's change of
+    /// mapping opens the block.)
     #[test]
     fn stores_and_copies_of_the_title_leave_the_guard() {
+        if crate::testmem::alone!(stores_and_copies_of_the_title_leave_the_guard) {
+            stores_and_copies();
+        }
+    }
+
+    fn stores_and_copies() {
         use std::sync::atomic::{AtomicU32, Ordering};
         unsafe extern "system-unwind" fn real(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
             // SAFETY: by the caller.
@@ -4629,16 +4637,8 @@ mod tests {
         };
         // SAFETY: of that signature.
         let copy: unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8 = unsafe { std::mem::transmute(copy) };
-        // No change of mapping meanwhile but the other tests' moments of it:
-        // a store that meets one opens the block, as before.
         let mut kept = 0;
-        let quiet = || {
-            while title_memory_reading_now().is_none() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
         for round in 1..200u32 {
-            quiet();
             // SAFETY (all): words of the view.
             unsafe { ((one + 64) as *mut u32).write_volatile(round) };
             let was = unsafe { AtomicU32::from_ptr((two + 64) as *mut u32) }.fetch_sub(1, Ordering::SeqCst);
@@ -4665,7 +4665,6 @@ mod tests {
         }
         assert_eq!(guard(one, one + SIZE), Some(Vec::new()));
         // Many stores to a block: it is opened.
-        quiet();
         for k in 0..20 {
             unsafe { ((one + 128 + k * 4) as *mut u32).write_volatile(7) };
         }
@@ -4796,7 +4795,7 @@ mod tests {
     #[test]
     fn bits_go_at_every_view() {
         const SIZE: usize = 2 * BLOCK;
-        let (section, one, two) = two_views(SIZE);
+        let (_, one, two) = two_views(SIZE);
         let ask = |at: usize| writes(at, at + SIZE, true).expect("a view");
         for at in [one, two, one, two] {
             ask(at);
@@ -4816,7 +4815,7 @@ mod tests {
     /// is told as written at every asking, and the first is not guarded.
     #[test]
     fn what_the_kernel_writes_through_is_not_guarded_for_another_view() {
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let page = one / PAGE;
         assert_eq!(guard(one, one + BLOCK), Some(vec![page]));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
@@ -4841,7 +4840,7 @@ mod tests {
     /// wrote while a submission's one asking stands.
     #[test]
     fn what_is_put_in_beside_the_guards_is_told_at_every_view() {
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         writes(two, two + BLOCK, true).expect("a view");
         let (before, _) = writes(two, two + BLOCK, true).expect("a view");
         assert!(published(two, two + BLOCK));
@@ -4908,23 +4907,22 @@ mod tests {
     }
 
     /// The tests above whose writes fault, with faults that take no lock
-    /// (`VICTORY_FAULT_UNLOCKED`): every asking says what it said. (Not
-    /// `what_the_kernel_writes_through_is_not_guarded_for_another_view` nor
-    /// `a_range_that_begins_in_an_unmapped_block_is_guarded`: run this late,
-    /// while the tests of many askers change mappings, their first asking
-    /// meets another test's change at an address used again now and then:
-    /// 4 and 1 of 100 runs failed so, and with every fault under the lock
-    /// 2 and 0.)
+    /// (`VICTORY_FAULT_UNLOCKED`): every asking says what it said.
     #[test]
     fn faults_that_take_no_lock_tell_the_same() {
+        if !crate::testmem::alone!(faults_that_take_no_lock_tell_the_same) {
+            return;
+        }
         UNLOCKED_IN_TEST.set(true);
         a_write_through_another_view_is_reported_at_the_guarded_one();
         a_write_is_reported_at_every_checked_view();
         a_write_opens_the_view_it_goes_through();
         a_block_just_written_rests();
         what_the_title_puts_in_beside_a_guard_is_told();
-        stores_and_copies_of_the_title_leave_the_guard();
+        stores_and_copies();
         bits_go_at_every_view();
+        what_the_kernel_writes_through_is_not_guarded_for_another_view();
+        a_range_that_begins_in_an_unmapped_block_is_guarded();
         a_page_of_many_views_is_guarded_one_view_at_a_time();
         UNLOCKED_IN_TEST.set(false);
     }
@@ -4936,7 +4934,7 @@ mod tests {
     /// before that.
     #[test]
     fn a_fault_that_takes_no_lock_is_settled_by_the_next_holder() {
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         for view in [one, two, one, two] {
             assert!(writes(view, view + BLOCK, true).is_some());
@@ -4971,7 +4969,7 @@ mod tests {
     /// told as written keeps its guard notes too.
     #[test]
     fn a_late_fault_leaves_the_guard_taken_since() {
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
         assert_eq!(guard(two, two + BLOCK), Some(vec![block(two)]));
@@ -5039,7 +5037,7 @@ mod tests {
     #[test]
     fn an_unsettled_block_is_told_and_left_alone() {
         use std::sync::atomic::Ordering::SeqCst;
-        let (section, one, two) = two_views(BLOCK);
+        let (_, one, two) = two_views(BLOCK);
         let block = |view: usize| view / BLOCK;
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
         assert_eq!(guard(two, two + BLOCK), Some(vec![block(two)]));
@@ -5085,7 +5083,7 @@ mod tests {
     fn faults_at_once_on_one_block_all_go_on() {
         const THREADS: usize = 8;
         const ROUNDS: usize = 100;
-        let (section, one, two) = two_views(2 * BLOCK);
+        let (_, one, two) = two_views(2 * BLOCK);
         let barrier = std::sync::Barrier::new(THREADS + 1);
         let mut missed = None;
         std::thread::scope(|s| {

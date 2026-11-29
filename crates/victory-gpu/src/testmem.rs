@@ -74,3 +74,33 @@ pub(crate) fn decommit(at: usize, len: usize) {
     let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) };
     assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
 }
+
+/// Whether this process is the one the calling test has to itself: what it
+/// looks at (the card's use, the free places in the shared blocks, whether a
+/// change of mapping is under way) is the whole process', and other tests
+/// would be in it. Else the test is run in such a process, has to pass there,
+/// and the caller has nothing left to do. Called as [`alone!`].
+pub(crate) fn alone_as(path: &str) -> bool {
+    const CHILD: &str = "VICTORY_TEST_ALONE";
+    let name = path.split_once("::").map_or(path, |p| p.1);
+    if std::env::var(CHILD).is_ok_and(|v| v == name) {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--include-ignored"])
+        .env(CHILD, name)
+        .output()
+        .expect("this test's own process");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{name} in a process of its own: {}\n{text}", out.status);
+    eprint!("{text}");
+    false
+}
+
+/// `if !alone!(name_of_the_test) { return; }` ([`alone_as`]).
+macro_rules! alone {
+    ($test:ident) => {
+        crate::testmem::alone_as(concat!(module_path!(), "::", stringify!($test)))
+    };
+}
+pub(crate) use alone;

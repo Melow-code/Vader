@@ -212,6 +212,9 @@ fn holes_on_the_card(host: &crate::host::Host, n: usize) -> Vec<ID3D12Resource> 
 /// (no block, no allocation of its own).
 #[test]
 fn on_the_card_a_scope_never_grows_the_cards_use() {
+    if !crate::testmem::alone!(on_the_card_a_scope_never_grows_the_cards_use) {
+        return;
+    }
     let Some(host) = crate::host::host() else { return };
     let _kept = holes_on_the_card(host, 96);
     let used = || host.video_memory().map(|[_, used, ..]| used);
@@ -330,6 +333,9 @@ fn copy_all(host: &crate::host::Host, textures: &[(&ID3D12Resource, u64)], value
 /// back, and the textures that were beside the holes hold what they held.
 #[test]
 fn on_the_card_placed_textures_hold_their_own_texels() {
+    if !crate::testmem::alone!(on_the_card_placed_textures_hold_their_own_texels) {
+        return;
+    }
     let Some(host) = crate::host::host() else { return };
     let kept = holes_on_the_card(host, 64);
     let kept: Vec<_> = kept.iter().map(|t| (t, 1024u64)).collect();
@@ -364,6 +370,9 @@ fn on_the_card_placed_textures_hold_their_own_texels() {
 /// it is made in a place once there is one, and its copy is there afterwards.
 #[test]
 fn on_the_card_a_texture_short_of_a_place_is_made_later() {
+    if !crate::testmem::alone!(on_the_card_a_texture_short_of_a_place_is_made_later) {
+        return;
+    }
     use crate::resource::{PlaceCopy, place_copy, texture_at};
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     let Some(host) = crate::host::host() else { return };
