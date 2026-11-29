@@ -461,6 +461,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    // A cell that holds no number (NaN) or an infinity (its exponent bits all
+    // set) is added up along every view ray through it, and shows as a black
+    // sun, black or white patches. No comparison with a NaN holds, so the cap
+    // below let it through: such a cell is no light.
+    if (any((asuint(c) & 0x7f800000u) == 0x7f800000u)) { scattered[at] = float3(0.0, 0.0, 0.0); return; }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -1321,6 +1326,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pass over the air's light takes a cell without a number for none
+    /// before it compares it with anything: no comparison with a NaN holds.
+    #[test]
+    fn the_air_is_cleared_of_what_is_no_number_before_it_is_capped() {
+        let air = SOURCE.split("void clear_air").nth(1).and_then(|s| s.split("#endif").next()).expect("the pass");
+        let cleared = air.find("(asuint(c) & 0x7f800000u) == 0x7f800000u").expect("the test of the bits");
+        let capped = air.find("if (has > cap)").expect("the cap");
+        assert!(cleared < capped);
+        assert!(air[cleared..capped].contains("scattered[at] = float3(0.0, 0.0, 0.0); return;"));
+    }
 
     /// Every pass compiles: one that did not would take the stand-in away
     /// at the first frame (and the one without a depth, itself alone).
