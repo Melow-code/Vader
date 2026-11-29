@@ -64,6 +64,10 @@ pub const SLOT_FAULTS: u8 = 253;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
+/// Dwords of the buffer shaders mark the texture slots they read in
+/// ([`feedback_slot`]): a bit for each of 2^22 slots (the largest host view
+/// heap, raw twins included).
+pub const FEEDBACK_MARKS: u32 = 1 << 17;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -238,6 +242,39 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Bindless usage feedback (`VICTORY_BINDLESS_FEEDBACK=1`; after skornuta/victory-memory-stack,
+/// patch 09): whether texture reads and samples through a slot picked from the view heap set that
+/// slot's bit in a raw buffer the host keeps at [`feedback_slot`].
+///
+/// A heap slot, not a root view: a root view takes 2 dwords of a root signature's 64 for each
+/// stage, and a pipeline whose root signature has no room for them would not be made.
+pub fn bindless_feedback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BINDLESS_FEEDBACK").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`feedback_slot`] for a test's thread alone.
+    pub(crate) static FEEDBACK_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The view heap slot of the buffer shaders translated now mark the texture slots they read in
+/// ([`bindless_feedback`]): the one below the null slot ([`VIEW_LIMIT`]), which the host keeps
+/// out of the title's and of its own. `None` without the switch or without a null slot.
+pub fn feedback_slot() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(slot) = FEEDBACK_HERE.get() {
+        return Some(slot);
+    }
+    feedback_slot_below(bindless_feedback(), view_heap_limit())
+}
+
+/// See [`feedback_slot`]: the null slot is `null` (0: none).
+fn feedback_slot_below(on: bool, null: u32) -> Option<u32> {
+    (on && null > 1).then(|| null - 1)
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -276,6 +313,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// The handle of the buffer texture slots are marked in, if the shader marks any.
+    feedback: Option<V>,
 }
 
 impl Shader {
@@ -330,6 +369,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            feedback: None,
         }
     }
 
@@ -460,6 +500,22 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// The handle of the buffer texture slots are marked in, at slot `slot` ([`feedback_slot`]):
+    /// made once, in the entry block. (A view picked from the heap, which a stage other than
+    /// pixel and compute may write without declaring so: see [`Shader::finish`].)
+    pub fn feedback_handle(&mut self, slot: u32) -> V {
+        if let Some(h) = self.feedback {
+            return h;
+        }
+        let (slot, no) = (self.m.i32(slot), self.m.bool(false));
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, no, no]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS | flags::RESOURCE_HEAP;
+        self.feedback = Some(h);
         h
     }
 
@@ -1127,5 +1183,13 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    #[test]
+    fn the_feedback_slot_lies_below_the_null_slot() {
+        assert_eq!(feedback_slot_below(true, 999_999), Some(999_998));
+        assert_eq!(feedback_slot_below(false, 999_999), None);
+        assert_eq!(feedback_slot_below(true, 0), None, "no null slot known");
+        assert_eq!(feedback_slot_below(true, 1), None, "no slot beside the title's");
     }
 }

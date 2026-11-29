@@ -98,6 +98,11 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_all(shader, views).into_iter().map(|(label, words)| (label, words[0].clone())).collect()
+}
+
+/// [`run`], with every UAV's dwords in order.
+fn run_all(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<Vec<u32>>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -144,7 +149,7 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        out.push((label, words[0].clone()));
+        out.push((label, words));
     }
     out
 }
@@ -173,6 +178,35 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
         // Lanes below 16 took the first texture, the others the second.
         let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
         assert_eq!(red, want, "{label}");
+    }
+}
+
+/// With bindless usage feedback a sample through a slot picked from the heap
+/// sets the slot's bit in the buffer at the feedback slot, the shader still
+/// validates (`build`) and samples what it did, and its root views are the
+/// same.
+#[test]
+fn a_picked_texture_marks_its_slot_with_feedback() {
+    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
+    let off = build(WATERFALL_JOINED_WAVE32, false);
+    super::shader::FEEDBACK_HERE.set(Some(3));
+    let on = build(WATERFALL_JOINED_WAVE32, false);
+    super::shader::FEEDBACK_HERE.set(None);
+    assert_eq!(on.root_uavs, off.root_uavs);
+    assert_ne!(on.dxil, off.dxil);
+    let texel = |red: f32| [[red, 0.0, 0.0, 1.0]];
+    let views = [
+        View::Texture(1, 1, &texel(1.0)),
+        View::Texture(1, 1, &texel(2.0)),
+        View::RawUav(32),
+        View::RawUav(4),
+    ];
+    for (label, words) in run_all(&on, &views) {
+        let red: Vec<f32> = words[0].iter().copied().map(f32::from_bits).collect();
+        let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
+        assert_eq!(red, want, "{label}: the samples as without feedback");
+        // Slots 0 and 1, the textures; not slot 2, a raw buffer.
+        assert_eq!(words[1], [0b11, 0, 0, 0], "{label}: the marks");
     }
 }
 

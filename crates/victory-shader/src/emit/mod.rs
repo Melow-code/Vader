@@ -129,9 +129,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_STRIDES,
+    FEEDBACK_MARKS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    raw_views, set_raw_views, set_title_view_limit, set_view_heap_limit, title_view_limit, view_heap_limit,
+    bindless_feedback, feedback_slot, raw_views, set_raw_views, set_title_view_limit, set_view_heap_limit, title_view_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -450,6 +450,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::title_view_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
+    // (Only while on: what was cached without it is served without it.)
+    if let Some(slot) = shader::feedback_slot() {
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());

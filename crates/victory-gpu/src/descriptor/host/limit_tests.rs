@@ -87,7 +87,7 @@ fn title_and_dynamic_slots_are_kept_apart() {
     }
     use windows::core::Interface;
     let raws = std::collections::HashSet::from([buffer.as_raw() as usize]);
-    let shown: Vec<u32> = heap.slots_showing(&raws, 0, 0).into_iter().map(|s| s.0).collect();
+    let shown: Vec<u32> = heap.slots_showing(&raws, 0, 0).into_iter().map(|s| s.index).collect();
     assert_eq!(shown, vec![slot]);
     heap.keep(slot, None);
 }

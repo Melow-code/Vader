@@ -127,6 +127,12 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
             bytes.push(0);
         }
+        // And whether shaders mark the texture slots they read
+        // (`VICTORY_BINDLESS_FEEDBACK=1`), in the same way.
+        if victory_shader::emit::bindless_feedback() {
+            bytes.extend_from_slice(b"VICTORY_BINDLESS_FEEDBACK=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
@@ -607,11 +613,12 @@ mod tests {
     #[test]
     fn every_switch_of_the_translator_is_in_the_key() {
         // `loop_limit`, `group_sync`, `early_depth`, `shader_opt`, `bvh_no_hit` (which reads
-        // `VICTORY_BVH_BUILDER` too), and `host_settings` (`host_rdna`).
+        // `VICTORY_BVH_BUILDER` too), `bindless_feedback`, and `host_settings` (`host_rdna`).
         const ELSEWHERE: &[&str] = &[
             "VICTORY_SHADER_LOOP_LIMIT",
             "VICTORY_GROUP_SYNC",
             "VICTORY_EARLY_DEPTH",
+            "VICTORY_BINDLESS_FEEDBACK",
             "VICTORY_SHADER_OPT",
             "VICTORY_BVH_NO_HIT",
             "VICTORY_BVH_BUILDER",

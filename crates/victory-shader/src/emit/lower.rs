@@ -334,6 +334,12 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// The title's heap index of each texture handle made from the heap,
+    /// for [`Lower::mark_read`].
+    heap_indices: HashMap<V, V>,
+    /// Texture handles the instruction being lowered reads, marked after
+    /// it ([`Lower::mark_read`]).
+    pending_marks: Vec<V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2495,6 +2501,8 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            heap_indices: HashMap::new(),
+            pending_marks: Vec::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -7454,7 +7462,13 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
-            Fields::Smem { .. } => self.smem(inst, (b, i)),
+            Fields::Smem { .. } => {
+                let done = self.smem(inst, (b, i));
+                for h in std::mem::take(&mut self.pending_marks) {
+                    self.mark_read(h);
+                }
+                done
+            }
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst, b, i),
             Fields::Vintrp { .. } => self.interp(inst, (b, i)),
@@ -7467,7 +7481,15 @@ impl<'a> Lower<'a> {
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
             }
-            Fields::Image { .. } => self.image(inst, b, i),
+            Fields::Image { .. } => {
+                let done = self.image(inst, b, i);
+                // After the instruction: `image` emits into the block it
+                // began in, and a mark branches.
+                for h in std::mem::take(&mut self.pending_marks) {
+                    self.mark_read(h);
+                }
+                done
+            }
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),
@@ -8655,6 +8677,9 @@ impl<'a> Lower<'a> {
         };
         let src = Source::Loaded { load: site, first };
         let h = self.handle(site, &src, false, props)?;
+        if image.is_some() && !uav {
+            self.pending_marks.push(h);
+        }
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9345,6 +9370,56 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// [`super::shader::Shader::heap_handle_at`] in the current block; with
+    /// [`super::shader::feedback_slot`], a texture's heap index is kept for
+    /// [`Lower::mark_read`].
+    fn heap_handle_noted(&mut self, index: V, sampler: bool, per_lane: bool, props: (u32, u32), bounded: bool) -> V {
+        let h = self.s.heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+        // A texture (kinds 1 to 9) that is read, not written (no UAV bit).
+        let texture = matches!(props.0 & 0xff, 1..=9) && props.0 & 0x1000 == 0;
+        if !sampler && !bounded && texture && super::shader::feedback_slot().is_some() {
+            self.heap_indices.insert(h, index);
+        }
+        h
+    }
+
+    /// With [`super::shader::feedback_slot`]: sets the bit of the heap slot that
+    /// texture handle `h` was picked from in the buffer there. The
+    /// dword is read first, and the atomic OR runs only for a bit not set
+    /// yet: every pixel of a draw reads the same slot, and an atomic on one
+    /// address from all of them would queue at the card's cache. A lane that
+    /// does not run marking a slot only keeps a texture longer.
+    fn mark_read(&mut self, h: V) {
+        use super::shader::{FEEDBACK_MARKS, feedback_slot};
+        let (Some(&index), Some(slot)) = (self.heap_indices.get(&h), feedback_slot()) else {
+            return;
+        };
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let marks = self.s.feedback_handle(slot);
+        let c = self.cur;
+        let (k5, k31, k2, one) = (self.s.m.i32(5), self.s.m.i32(31), self.s.m.i32(2), self.s.m.i32(1));
+        let last = self.s.m.i32(FEEDBACK_MARKS - 1);
+        let word = self.s.m.bin(c, Bin::LShr, index, k5);
+        let word = self.s.m.bin(c, Bin::And, word, last);
+        let byte = self.s.m.bin(c, Bin::Shl, word, k2);
+        let shift = self.s.m.bin(c, Bin::And, index, k31);
+        let bit = self.s.m.bin(c, Bin::Shl, one, shift);
+        let (iu, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self
+            .s
+            .op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[marks, byte, iu, mask, align]);
+        let was = self.s.m.extract(c, r, 0);
+        let was = self.as_int(was);
+        let has = self.s.m.bin(c, Bin::And, was, bit);
+        let zero = self.s.m.i32(0);
+        let missing = self.s.m.cmp(c, pred::EQ, has, zero);
+        let at = self.begin_guarded(Some(missing));
+        let or = self.s.m.i32(2);
+        self.s
+            .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[marks, or, byte, iu, iu, bit]);
+        self.end_guarded(at, &[]);
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -9364,9 +9439,7 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                let h = self.heap_handle_noted(index, sampler, per_lane, props, bounded);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -9414,7 +9487,7 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -9433,7 +9506,7 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, false, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -9441,7 +9514,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                Ok(self.heap_handle_noted(index, sampler, true, props, bounded))
             }
         }
     }
@@ -13273,6 +13346,10 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
+            // (A size read from a texture let go reads as none.)
+            if !uav {
+                self.pending_marks.push(h);
+            }
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
             } else {
@@ -13306,6 +13383,9 @@ impl<'a> Lower<'a> {
             return Err("sampling a UAV");
         }
         let h = self.handle(site, src, false, props)?;
+        if !uav {
+            self.pending_marks.push(h);
+        }
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
@@ -16091,6 +16171,29 @@ mod tests {
             (0x23, 1, 0, &[dx, dy, s, t, 4f32.to_bits()]), // image_sample_d_cl_g16
             (0x23, 1, 1, &[dx, dy, st, 0x4400]),
         ]);
+    }
+
+    /// With bindless usage feedback a texture taken from the heap is marked
+    /// in a buffer taken from the heap too: no root view is added.
+    #[test]
+    fn a_texture_taken_from_the_heap_is_marked_with_feedback() {
+        use super::super::shader::FEEDBACK_HERE;
+        use crate::resource::tests::{WATERFALL_FETCHED_WAVE64, WATERFALL_JOINED_WAVE32};
+        for (words, wave64) in [(WATERFALL_JOINED_WAVE32, false), (WATERFALL_FETCHED_WAVE64, true)] {
+            let lower = |slot| {
+                FEEDBACK_HERE.set(slot);
+                let (layout, used) = texture_and_uav_tables();
+                let l = lower_wave(words, layout, used, wave64).unwrap();
+                FEEDBACK_HERE.set(None);
+                l
+            };
+            let (off, on) = (lower(None), lower(Some(999_998)));
+            assert_ne!(on.dxil, off.dxil);
+            assert_eq!(on.dxil, lower(Some(999_998)).dxil);
+            assert_eq!(off.dxil, lower(None).dxil, "off again: as it was");
+            assert_eq!((&on.root_srvs, &on.root_uavs), (&off.root_srvs, &off.root_uavs));
+            assert_eq!(on.nonuniform_handles, off.nonuniform_handles);
+        }
     }
 
     #[test]

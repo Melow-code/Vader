@@ -2326,6 +2326,19 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// the last slot is the null slot every view index at or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+/// A slot that shows a host texture asked of ([`HostHeap::slots_showing`]).
+pub(crate) struct Showing {
+    pub(crate) index: u32,
+    /// The host texture (its raw pointer).
+    pub(crate) raw: usize,
+    /// A title slot a draw that reads it through a table makes again.
+    pub(crate) ok: bool,
+    /// A draw's table showed it after the frame asked of.
+    pub(crate) lately: bool,
+    /// A title slot (one shaders may pick by index).
+    pub(crate) title: bool,
+}
+
 /// Where the raw twins of the title's slots start in a heap that has them
 /// ([`raw_twins`]): past every slot a title's heap and the dynamic ones take.
 const RAW_TWINS: u32 = 1 << 21;
@@ -2388,7 +2401,8 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
-        let title = title_limit_of(views - 1, dynamic_slots_override());
+        let end = victory_shader::emit::feedback_slot().unwrap_or(views - 1);
+        let title = title_limit_of(end, dynamic_slots_override());
         if title != 0 {
             tracing::info!(
                 title,
@@ -2557,11 +2571,16 @@ impl HostHeap {
         } else {
             victory_shader::emit::raw_views()
         };
-        let title = if sampler { 0 } else { title_limit_of(null, requested_dynamic) };
+        // With bindless usage feedback (`crate::feedback`) the slot below the
+        // null one holds the buffer shaders mark slots in: the title's slots
+        // and the dynamic ones end before it.
+        let feedback = if sampler || null_override.is_some() { None } else { victory_shader::emit::feedback_slot() };
+        let end = feedback.unwrap_or(null);
+        let title = if sampler { 0 } else { title_limit_of(end, requested_dynamic) };
         let extra = match title {
             _ if sampler => 0,
-            0 => dynamic_slots(count, null, requested_dynamic),
-            title => dynamic_slots(count, null, requested_dynamic).min(null - title - 1),
+            0 => dynamic_slots(count, end, requested_dynamic),
+            title => dynamic_slots(count, end, requested_dynamic).min(end - title - 1),
         };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
@@ -2573,7 +2592,7 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let room = if title == 0 { null - extra } else { title };
+            let room = if title == 0 { end - extra } else { title };
             let fitted = count.min(room);
             if fitted < count {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
@@ -2679,6 +2698,9 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if let Some(slot) = feedback {
+            crate::feedback::install(host, h.cpu(slot));
+        }
         Some(h)
     }
 
@@ -3742,7 +3764,7 @@ impl HostHeap {
         raws: &std::collections::HashSet<usize>,
         frame: u64,
         cutoff: u64,
-    ) -> Vec<(u32, usize, bool, bool)> {
+    ) -> Vec<Showing> {
         self.kept
             .iter()
             .enumerate()
@@ -3755,8 +3777,14 @@ impl HostHeap {
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
                     let i = if i < self.count { i } else { i - self.count + self.first_dynamic };
-                    let ok = i < self.count && !self.sampler && self.tabled_lately(i, frame);
-                    (i, raw, ok, seen_since(self.tabled_stamp(i), cutoff, frame))
+                    let title = i < self.count && !self.sampler;
+                    Showing {
+                        index: i,
+                        raw,
+                        ok: title && self.tabled_lately(i, frame),
+                        lately: seen_since(self.tabled_stamp(i), cutoff, frame),
+                        title,
+                    }
                 })
             })
             .collect()

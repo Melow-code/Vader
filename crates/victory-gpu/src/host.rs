@@ -6774,6 +6774,17 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The copy of the marks shaders made of the texture slots they read
+        // (`VICTORY_BINDLESS_FEEDBACK=1`), before everything else. (In the
+        // first run's group, where the lists before it are counted.)
+        if crate::feedback::on() {
+            // SAFETY: a plain query.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if let Some(copy) = crate::feedback::pre_list(self, completed) {
+                lists.insert(0, Some(copy));
+                firsts.iter_mut().skip(1).for_each(|first| *first += 1);
+            }
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -6807,6 +6818,9 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
+            if crate::feedback::on() {
+                crate::feedback::sent(*submitted);
+            }
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             self.card_sent();
@@ -6903,6 +6917,10 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // (Every group has run: the last one's value stands for all.)
+        if crate::feedback::on() {
+            crate::feedback::sent(*submitted);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -7215,13 +7233,16 @@ impl Host {
     pub(crate) fn fallback_view_heap(&self) -> Option<&ID3D12DescriptorHeap> {
         self.fallback_view
             .get_or_init(|| {
+                // (With bindless usage feedback shaders store into a slot
+                // of it, `crate::feedback`: up to the null slot then.)
+                let marks = victory_shader::emit::feedback_slot();
                 // SAFETY: plain 1-descriptor shader-visible heap + null SRV initialization.
                 unsafe {
                     let heap: ID3D12DescriptorHeap = self
                         .device
                         .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                            NumDescriptors: 1,
+                            NumDescriptors: marks.map_or(1, |slot| slot + 2),
                             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                             NodeMask: 0,
                         })
@@ -7239,6 +7260,15 @@ impl Host {
                         Some(&desc),
                         heap.GetCPUDescriptorHandleForHeapStart(),
                     );
+                    if let Some(slot) = marks {
+                        let first = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                        let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + slot as usize * step as usize };
+                        for null in 1..=slot + 1 {
+                            self.device.CreateShaderResourceView(None, Some(&desc), at(null));
+                        }
+                        crate::feedback::install(self, at(slot));
+                    }
                     Some(heap)
                 }
             })

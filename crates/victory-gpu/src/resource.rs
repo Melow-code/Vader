@@ -3219,16 +3219,26 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         std::sync::Mutex::new(std::collections::VecDeque::new());
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
-    let cutoff = {
+    let (cutoff, marked) = {
         let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
         // (At most a point a second: the sweep runs at every submission.)
         if ring.back().is_none_or(|&(_, ms)| now_ms >= ms + 1000) {
             ring.push_back((frame, now_ms));
         }
-        while ring.len() > 120 {
+        // (Two minutes; with bindless usage feedback past its longest idle
+        // time.)
+        while ring.len() > if crate::feedback::on() { 720 } else { 120 } {
             ring.pop_front();
         }
-        frame_at(&ring, now_ms.saturating_sub(idle_ms))
+        (
+            frame_at(&ring, now_ms.saturating_sub(idle_ms)),
+            // Bindless usage feedback: the frame its own, longer idle time
+            // back, if the marks were watched from then on.
+            crate::feedback::on()
+                .then(|| frame_at(&ring, now_ms.saturating_sub(crate::feedback::idle_ms())))
+                .flatten()
+                .filter(|&since| crate::feedback::covers(since, frame)),
+        )
     };
     // (After the ring above, which a flush reads with the switch off too.)
     // A flush needs neither the switch nor the card's numbers.
@@ -3263,6 +3273,9 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
+    // Last asked for the marks' whole idle time ago: one made since may not
+    // have been drawn with yet, and never read is not unread.
+    let mut old = std::collections::HashSet::new();
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -3282,16 +3295,26 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             && std::sync::Arc::strong_count(host) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
+            if marked.is_some() && crate::host::long_ago(stamp, crate::feedback::idle_ms(), frames) {
+                old.insert(at);
+            }
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
     if copies.is_empty() {
         return (0, 0);
     }
-    let (slots, kept, blocked) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let (slots, kept, blocked, unread) = crate::descriptor::evictable_slots(&raws, frame, cutoff, marked);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);
+    if crate::feedback::on() {
+        let unread: std::collections::HashSet<usize> = unread.into_iter().filter(|at| old.contains(at)).collect();
+        let bytes: u64 = copies.iter().filter(|c| unread.contains(&c.0)).map(|c| c.2).sum();
+        crate::feedback::UNREAD[0].store(blocked, Relaxed);
+        crate::feedback::UNREAD[1].store(unread.len() as u64, Relaxed);
+        crate::feedback::UNREAD[2].store(bytes, Relaxed);
+    }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
     for at in oldest_covering(copies, need) {

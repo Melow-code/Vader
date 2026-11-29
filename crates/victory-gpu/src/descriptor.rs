@@ -1708,17 +1708,25 @@ pub(crate) fn make_waiting() {
 /// frame `cutoff` (the second result counts them): a texture drawn through
 /// a table every frame never asks for its host copy again, so its last use
 /// is old although it is on screen.
+/// The fourth result, with bindless usage feedback (`marked`: the frame since
+/// which the marks say what was read, `crate::feedback`): of the textures
+/// counted third, those only title slots show that no shader read since then
+/// and no table showed.
 #[cfg(windows)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
-) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64) {
+    marked: Option<u64>,
+) -> (std::collections::HashMap<usize, Vec<(usize, u32)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
+    // Read by a shader since `marked`, or shown by a slot of which the marks
+    // say nothing.
+    let mut read = std::collections::HashSet::new();
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1727,9 +1735,12 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately) in host.slots_showing(&set, frame, cutoff) {
+            for host::Showing { index, raw, ok, lately, title } in host.slots_showing(&set, frame, cutoff) {
                 if lately {
                     seen.insert(raw);
+                }
+                if marked.is_some_and(|since| !title || crate::feedback::read_since(index, since)) {
+                    read.insert(raw);
                 }
                 if ok {
                     by_texture.entry(raw).or_default().push((at, index));
@@ -1740,11 +1751,21 @@ pub(crate) fn evictable_slots(
         }
     }
     let kept = seen.iter().filter(|raw| !blocked.contains(raw)).count() as u64;
+    let unread = if marked.is_some() {
+        blocked
+            .iter()
+            .filter(|raw| !read.contains(raw) && !seen.contains(raw))
+            .filter_map(|raw| raws.get(raw).copied())
+            .collect()
+    } else {
+        Vec::new()
+    };
     by_texture.retain(|raw, _| !blocked.contains(raw) && !seen.contains(raw));
     (
         by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect(),
         kept,
         blocked.len() as u64,
+        unread,
     )
 }
 
