@@ -243,7 +243,7 @@ fn the_sweeps_cursor_never_stays_past_the_end() {
         // Released behind the cursor, or made.
         if seed & 1 == 0 {
             let gone: Vec<usize> = all.range(cursor..).copied().take(seed >> 8 & 15).collect();
-            gone.iter().for_each(|at| drop(all.remove(at)));
+            all.retain(|at| !gone.contains(at));
         } else {
             all.extend((0..16).map(|i| ((seed >> 4 & 63) + i) * 16));
         }
