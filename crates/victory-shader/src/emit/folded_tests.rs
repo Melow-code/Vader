@@ -1222,3 +1222,19 @@ fn a_skip_on_exec_behind_a_label_tests_both_halves() {
         ]
     });
 }
+
+/// `v_mbcnt` of EXEC, then a `v_cmpx` in the same run: the upper half counts the lower half's
+/// lanes as they were before the compare.
+#[test]
+fn a_count_of_exec_before_a_cmpx_is_of_the_lanes_before_it() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.a.vop3("v_mbcnt_lo_u32_b32", 1, 0, &[sgpr(EXEC), int(0)]);
+    c.a.vop3("v_mbcnt_hi_u32_b32", 1, 0, &[sgpr(EXEC + 1), vgpr(1)]);
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[40], [3], [0], [64]], |&[s0], t| {
+        [t, t + 2 + if t < s0 { 40 } else { 0 }, t + 3, t + 4, 1, 2]
+    });
+}

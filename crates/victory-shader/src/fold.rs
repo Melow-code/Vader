@@ -400,6 +400,13 @@ fn mask9(code: u32, half: Half, x: &Spare, side: &mut Side) -> Result<u32, Why> 
     }
 }
 
+/// A copy that writes EXEC (`v_cmpx`): its half's dword of it, which no other copy of the run
+/// may read after it (`v_mbcnt_lo_u32_b32 v5, exec_lo, 0` of the upper half reads E.lo).
+fn writes_exec(t: &mut Twin, side: &mut Side, half: Half) {
+    t.exec = true;
+    side.writes.push(mask_console(EXEC_LO, half));
+}
+
 /// The copy of VALU instruction `inst` for `half`.
 fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin) -> Result<Side, Why> {
     let Fields::Valu(v) = inst.fields(true) else {
@@ -435,7 +442,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                         if ext >> 15 & 1 == 1 {
                             return Err("an SDWA v_cmpx with a scalar destination");
                         }
-                        t.exec = true;
+                        writes_exec(t, &mut side, half);
                     } else if inst.encoding == Encoding::Vopc {
                         if ext >> 15 & 1 == 1 {
                             let d = (ext >> 8 & 0x7F) as u8;
@@ -473,7 +480,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
             match inst.encoding {
                 Encoding::Vopc if src0 != 0xF9 => {
                     if name.starts_with("v_cmpx") {
-                        t.exec = true;
+                        writes_exec(t, &mut side, half);
                     } else {
                         side.writes.push(mask_console(VCC_LO, half));
                     }
@@ -502,7 +509,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                     if d != EXEC_LO {
                         return Err("a VOP3 v_cmpx with another destination");
                     }
-                    t.exec = true;
+                    writes_exec(t, &mut side, half);
                     w[0] = w[0] & !0xFF | u32::from(mask(d, half, x));
                 } else {
                     if d == EXEC_LO {
