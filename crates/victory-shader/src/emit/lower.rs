@@ -15026,9 +15026,9 @@ impl<'a> Lower<'a> {
         e
     }
 
-    fn fill_phis(&mut self) -> Result<(), Stop> {
+    fn fill_mask_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        // Lane-mask joins first (what an edge brings may ask for more joins,
+        // Lane-mask joins (what an edge brings may ask for more joins,
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
         let st = self.x.st;
@@ -15048,6 +15048,12 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        Ok(())
+    }
+
+    fn fill_phis(&mut self) -> Result<(), Stop> {
+        let p = self.x.p;
+        self.fill_mask_phis()?;
         // A join that only another join reads is read wherever that one is. Left
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
@@ -15166,6 +15172,9 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        // (a join of numbers one of which is a lane mask takes that mask's ballot, which may ask
+        // for lane-mask joins nothing else read)
+        self.fill_mask_phis()?;
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }

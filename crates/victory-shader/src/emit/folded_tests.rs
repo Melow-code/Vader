@@ -1163,3 +1163,28 @@ fn a_condition_too_large_lane_by_lane_is_folded() {
         [v[0], v[1] + if on { 40 } else { 0 }, v[2], v[3], 1, 2]
     });
 }
+
+/// A join of numbers one of which is a lane mask asks for the mask's ballot when the joins are
+/// filled; what that ballot reads is a join of masks nothing else read.
+#[test]
+fn a_join_of_masks_only_a_late_ballot_reads_has_its_values() {
+    let mut c = first_four();
+    // (a program with the console's lanes: the constant joined with the mask is one of lanes)
+    c.a.vop3("v_mbcnt_lo_u32_b32", 3, 0, &[int(-1), int(0)]);
+    c.vopc("v_cmp_gt_u32", sgpr(0), 0);
+    c.a.sopc("s_cmp_eq_u32", sgpr(1), int(7));
+    c.branch("s_cbranch_scc1", "a");
+    c.vopc("v_cmp_gt_u32", int(25), 0);
+    c.label("a"); // VCC: a join of masks
+    c.a.sopc("s_cmp_eq_u32", sgpr(2), int(9));
+    c.branch("s_cbranch_scc1", "b");
+    c.a.sop2("s_and_b32", 12, Src::Lit(0x5A5A_FFFF), sgpr(VCC));
+    c.vop2("v_add_nc_u32", 4, int(1), 4);
+    c.label("b"); // s12: a number or a mask's dword
+    check_translated(c, &[[40, 0, 0], [40, 7, 0], [3, 7, 0], [0, 7, 9]], |&[s0, s1, s2], t| {
+        let n = if s1 == 7 { s0 } else { 25 };
+        let mask = (0..32).filter(|&l| l < n).fold(0u32, |m, l| m | 1 << l);
+        let (s12, v4) = if s2 == 9 { (1, 0) } else { (mask & 0x5A5A_FFFF, 1) };
+        [t + 1, t + 2, t.min(32), t + 4 + v4, s12, 2]
+    });
+}
