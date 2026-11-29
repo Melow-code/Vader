@@ -62,3 +62,21 @@ fn a_direct_mesh_grid_is_legal_or_not_sent() {
         }
     }
 }
+
+/// A list reset under a mask is a new list: the first mask set on it counts
+/// as a change again, and no mask at all is none.
+#[test]
+fn a_reset_list_begins_without_a_mask() {
+    let mut s = State::default();
+    for mask in [1u64, 0x0001_0000_0000_0000, 0xfffe] {
+        s.set_sample_mask(mask);
+        assert!(s.pixel_mask().is_some());
+        s.reset(std::ptr::null());
+        assert_eq!((s.pixel_mask(), s.rebinds()), (None, [0, 0]));
+        s.set_sample_mask(u64::MAX);
+        assert_eq!(s.rebinds(), [0, 0], "nothing changed");
+        s.set_sample_mask(mask);
+        assert_eq!(s.rebinds(), [0, 1], "the title's mask again");
+        s.reset(std::ptr::null());
+    }
+}
