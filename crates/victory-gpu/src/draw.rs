@@ -4055,6 +4055,7 @@ impl State {
                     if !first_upload {
                         refused += 1;
                         outcome(slot_outcome::HELD);
+                        rest(0, || heap.handle(index).is_some_and(|handle| host.texture_slot_held_back(index, handle)));
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
                             // (`most`), or until the card has room; the pass
@@ -4155,6 +4156,7 @@ impl State {
                 no_place += 1;
                 refused += 1;
                 outcome(slot_outcome::HELD);
+                rest(0, || heap.handle(index).is_some_and(|handle| host.texture_slot_held_back(index, handle)));
                 tells.tell(index, write, Told::Held(frame + most));
                 continue;
             }

@@ -2659,6 +2659,27 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     })
 }
 
+/// Whether title memory of `new`, a texture of the same description as
+/// `shown`, holds the very bytes `shown`'s host copy was filled from: the
+/// title moved the texture. False if that is not known.
+pub(crate) fn holds_bytes_of(shown: This, new: This) -> bool {
+    let Some(copy) = crate::resource::made_copy(shown) else {
+        return false;
+    };
+    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(new) else {
+        return false;
+    };
+    let Some(layout) = crate::resource::texture_layout(&desc) else {
+        return false;
+    };
+    with_read(layout.planes[0].layout.bytes_from(from) as usize, |read| {
+        crate::host::read_there(memory, read) != 0 && digest(read) == held
+    })
+}
+
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {

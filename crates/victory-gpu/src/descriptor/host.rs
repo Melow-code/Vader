@@ -3546,6 +3546,70 @@ impl HostHeap {
         true
     }
 
+    /// The texture the record at `handle` views waits for room on the card
+    /// (for seconds, or for as long as the card is full): slot `index` does
+    /// not go on showing another texture of the same description
+    /// ([`Kin::Moved`]) meanwhile, unless it was filled from the bytes the new
+    /// one's memory holds. It shows the neutral texture. Whether it changed.
+    ///
+    /// What is kept ([`keep_shown`]) is meant for the few frames an upload
+    /// takes. A streamer gives a slot it freed to any other texture of that
+    /// size and format, and a surface then had that one's picture until the
+    /// card had room. (Of the same texture's other levels, [`Kin::Same`], and
+    /// of another size, nothing is taken away.)
+    pub(crate) fn texture_slot_held_back(&self, index: u32, handle: u64) -> bool {
+        /// The pairs (shown, wanted) found to be one texture moved, by slot:
+        /// not read again at each look.
+        static MOVED: Mutex<Option<std::collections::HashMap<(usize, u32), (u64, u64)>>> = Mutex::new(None);
+        let key = record_key(handle);
+        let Some(shown) = self.made.get(index).filter(|&shown| shown != 0 && key != 0 && shown != key) else {
+            return false;
+        };
+        let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
+        let (Some(old), Some(new)) = (view(shown), view(key)) else {
+            return false;
+        };
+        if kin(&old, &new) != Kin::Moved {
+            return false;
+        }
+        let slot = (std::ptr::from_ref(self) as usize, index);
+        let known = |m: &Option<std::collections::HashMap<_, _>>| m.as_ref().and_then(|m| m.get(&slot)) == Some(&(shown, key));
+        if known(&MOVED.lock().unwrap_or_else(|e| e.into_inner())) {
+            return false;
+        }
+        let resource = |view: &View| match view {
+            View::Placed(false, resource, desc) => {
+                crate::resource::placed_known(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource)
+            }
+            _ => None,
+        };
+        if let Some(old) = resource(&old)
+            && let Some(View::Shader(new, _)) = placed_texture(&new)
+            && crate::texture::holds_bytes_of(old, new as crate::object::This)
+        {
+            MOVED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(slot, (shown, key));
+            return false;
+        }
+        {
+            let _made = self.made.lock(index);
+            if self.made.get(index) != Some(shown) {
+                return false;
+            }
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+            let kept = neutral_for(&new, self.at(index));
+            self.put(index);
+            self.clear_twin(index);
+            self.keep(index, kept);
+        }
+        static LET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(n, slot = index, "a slot that showed another texture while its own waits for room shows the neutral one");
+        }
+        true
+    }
+
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
     /// makes: shown when that has run.
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
@@ -7933,6 +7997,54 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// A slot whose texture waits for room shows no other texture of that
+    /// description meanwhile, unless that is the same one moved.
+    #[test]
+    fn a_slot_held_for_room_lets_go_of_another_texture() {
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        let memory = [1u8, 2, 1].map(|v| vec![v; 3 << 16]);
+        let at = |i: usize| (memory[i].as_ptr() as u64).next_multiple_of(1 << 16);
+        let recorded = |address: u64, width: u32, dimension: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[5]) = (98, dimension, 5768, 1);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            let mut record = Box::new([0u64; 4]);
+            super::super::record(record.as_mut_ptr() as u64, view);
+            record
+        };
+        let [a, other, moved] = [0, 1, 2].map(|i| recorded(at(i), 64, 4));
+        let wide = recorded(at(1), 128, 4);
+        let handle = |record: &[u64; 4]| record.as_ptr() as u64;
+        let shows = |record: &[u64; 4]| {
+            let _made = heap.made.lock(1);
+            heap.made.set(1, record_key(handle(record)));
+            heap.keep(1, host.uav_buffer(256));
+        };
+        // The copy of `a` was filled from its bytes.
+        let Some(View::Shader(texture, _)) = view_at(record_key(handle(&a)) as u32, (record_key(handle(&a)) >> 32) as u32)
+            .and_then(|view| placed_texture(&view))
+        else {
+            panic!("no texture at the view");
+        };
+        let texture = texture as crate::object::This;
+        let copy = crate::resource::host_copy(texture).expect("a host copy");
+        let (title, bytes) = crate::texture::title_span(texture, 0).unwrap();
+        let mut read = vec![0u8; bytes as usize];
+        assert_ne!(crate::host::read_there(title as *const u8, &mut read), 0);
+        *copy.holds.lock().unwrap() = Some((0, crate::texture::digest(&read)));
+        shows(&a);
+        assert!(!heap.texture_slot_held_back(1, handle(&a)), "its own");
+        assert!(!heap.texture_slot_held_back(1, handle(&wide)), "of another size");
+        assert!(!heap.texture_slot_held_back(1, handle(&moved)), "the same bytes elsewhere");
+        assert!(heap.made(1) && heap.kept_in(1).is_some());
+        assert!(heap.texture_slot_held_back(1, handle(&other)), "another texture");
+        assert!(!heap.made(1));
+        assert!(!heap.texture_slot_held_back(1, handle(&other)), "nothing left to let go");
     }
 
     /// A slot to be parked lets go of the texture it shows in place of the one
