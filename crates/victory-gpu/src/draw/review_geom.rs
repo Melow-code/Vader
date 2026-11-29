@@ -40,6 +40,21 @@ fn another_mask_is_another_binding() {
     assert_ne!(s.rebinds(), one);
 }
 
+/// A graphics pipeline set ends the mask, which is another binding; without
+/// a mask it is none. The mask set again behind it holds again.
+#[test]
+fn a_graphics_pipeline_set_ends_the_mask() {
+    let mut s = State::default();
+    s.graphics_pipeline_set();
+    assert_eq!((s.pixel_mask(), s.rebinds()), (None, [0, 0]), "no mask, nothing changed");
+    s.set_sample_mask(1);
+    assert!(s.pixel_mask().is_some());
+    s.graphics_pipeline_set();
+    assert_eq!((s.pixel_mask(), s.rebinds()), (None, [0, 2]));
+    s.set_sample_mask(1);
+    assert_eq!(s.pixel_mask(), Some(1));
+}
+
 /// 256495af: what is sent is within D3D12's limits, never more than asked in
 /// any dimension, and what was sent before (x alone) is sent the same.
 #[test]

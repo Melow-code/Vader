@@ -1003,11 +1003,12 @@ static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
 /// frames stay free of queue flooding while every bake still sees freshly
 /// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
+/// the looks again (`crate::recheck`).
 static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Since the start: such ranges kept for a pass; ranges dropped because no
-/// pass took them; slots of placed textures that held bytes of them when a
+/// Since the start: such ranges kept for a pass; ranges that were in the
+/// list when it was full and was made smaller ([`compact`]: no change is
+/// dropped); slots of placed textures that held bytes of them when a
 /// pass took them; of those, the slots whose texture had been uploaded
 /// before the write (out of the queue, or in it after an upload): they are
 /// the ones that kept the bytes from before, and the ones made due when
@@ -1027,8 +1028,7 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
+    const MOST: usize = CHANGES_MOST;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
@@ -1043,7 +1043,7 @@ pub(crate) fn page_written(at: usize, len: usize) {
     }
     if ranges.len() >= MOST {
         PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+        compact(&mut ranges, MOST);
     }
     ranges.push((start, end));
 }
@@ -1062,8 +1062,9 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 
 /// Since the start: slots whose view a newer view of other memory there
 /// made stale; ranges of memory noted as mapped, unmapped or written;
-/// ranges dropped because no pass took them; slots made due by such
-/// ranges; and made slots whose memory was found unmapped (made null).
+/// ranges that were in the list when it was full and was made smaller
+/// ([`compact`]: no change is dropped); slots made due by such ranges; and
+/// made slots whose memory was found unmapped (made null).
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -1089,8 +1090,7 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
+    const MOST: usize = CHANGES_MOST;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
@@ -1105,12 +1105,41 @@ pub(crate) fn remapped(at: usize, len: usize) {
         return;
     }
     if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
+        // No pass has taken them (no shader that picks textures by index is
+        // bound, or a burst of streaming between two passes of a slow
+        // frame): room is made, and every change is kept for the pass that
+        // comes.
         STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+        compact(&mut ranges, MOST);
     }
     ranges.push((start, end));
+}
+
+/// Ranges kept until a pass takes them ([`remapped`], [`page_written`]). A
+/// world's first minutes note tens of thousands between two passes.
+const CHANGES_MOST: usize = 1 << 18;
+
+/// A full list of changed ranges made room in, keeping every change: those
+/// that touch or overlap made one, then, if more than half of `most` are
+/// left, the closest neighbours made one too (a pass then looks at a little
+/// more memory than changed). Clearing the list here (as before) let a
+/// texture uploaded already keep old bytes after its memory changed.
+fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
+    join(ranges);
+    let keep = (most / 2).max(1);
+    if ranges.len() <= keep {
+        return;
+    }
+    let mut gaps: Vec<u64> = ranges.windows(2).map(|w| w[1].0 - w[0].1).collect();
+    let over = ranges.len() - keep;
+    let (_, &mut widest, _) = gaps.select_nth_unstable(over - 1);
+    ranges.dedup_by(|next, last| {
+        if next.0 - last.1 > widest {
+            return false;
+        }
+        last.1 = next.1;
+        true
+    });
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1700,6 +1729,21 @@ impl TextureQueue {
         (self.entries[pos as usize].write == write).then_some(pos as usize)
     }
 
+    /// [`TextureQueue::same_pos`] of a slot that now waits for something
+    /// else than room on the card: the hold of the same write is over. Left
+    /// in `held`, the next room there was ([`TextureQueue::room`]) made the
+    /// slot due before its own look was, and took one of its few looks
+    /// again. `VICTORY_HELD_RESCHEDULE=0`: left in, as before.
+    fn rescheduled(&mut self, index: u32, write: u64) -> Option<usize> {
+        if crate::toggled!("VICTORY_HELD_RESCHEDULE") && self.held.get(&index) == Some(&write) {
+            self.held.remove(&index);
+            if self.held.is_empty() {
+                self.marks.set_held(false);
+            }
+        }
+        self.same_pos(index, write)
+    }
+
     /// The entry of `index` if it is still the write the pass was handed.
     fn same(&mut self, index: u32, write: u64) -> Option<&mut Entry> {
         let pos = self.same_pos(index, write)?;
@@ -1716,7 +1760,7 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
+        if let Some(pos) = self.rescheduled(index, write) {
             let e = &mut self.entries[pos];
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
@@ -1767,7 +1811,7 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
+        if let Some(pos) = self.rescheduled(index, write) {
             let e = &mut self.entries[pos];
             // A whole-upload fingerprint cannot describe a partial upload.
             if e.flags & FLAG_CHECKED != 0 {
@@ -1787,7 +1831,7 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
+        if let Some(pos) = self.rescheduled(index, write) {
             let e = &mut self.entries[pos];
             e.due = due;
             e.looks = 1;
@@ -5828,7 +5872,9 @@ fn make_twinned(
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
-                    from_base(desc, copy.base);
+                    // SAFETY: a live resource.
+                    let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    from_base(desc, copy.base, own_mips);
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -5968,20 +6014,41 @@ fn make_twinned(
 }
 
 /// The view `desc` of a texture, of a host copy of its levels from `base`
-/// on (`crate::resource::held_only`). What it shows of larger ones, if any,
-/// is left out.
-fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+/// on (`crate::resource::held_only`), which has `own_mips` levels (0: not
+/// known). What it shows of larger ones, if any, is left out, and it ends
+/// where the copy does: a view that began past the copy's last level, or
+/// counted more levels than the copy has, named levels the host texture has
+/// not, and the host refuses such a view. A view of a 2D array (the texture
+/// is one of a slice) is counted the same way; it was left as the title wrote
+/// it, from the title's level.
+fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, own_mips: u32) {
+    let count = |most: &mut u32, levels: &mut u32, lod: &mut f32| {
+        let lost = base.saturating_sub(*most);
+        *most = most.saturating_sub(base);
+        if own_mips > 0 {
+            *most = (*most).min(own_mips - 1);
+        }
+        if *levels != u32::MAX {
+            *levels = levels.saturating_sub(lost).max(1);
+            if own_mips > 0 {
+                *levels = (*levels).min(own_mips - *most);
+            }
+        }
+        *lod = (*lod - base as f32).max(0.0);
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2D };
+            count(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            count(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        _ => {}
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -6672,7 +6739,7 @@ mod tests {
         let view = |first, levels, clamp| {
             let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
             desc.Anonymous.Texture2D.ResourceMinLODClamp = clamp;
-            from_base(&mut desc, 3);
+            from_base(&mut desc, 3, 10);
             // SAFETY: the member its dimension says.
             let t = unsafe { desc.Anonymous.Texture2D };
             (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp)
@@ -6681,6 +6748,47 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// Such a view ends where the copy does, and a 2D array's is counted
+    /// from the copy's first level as well.
+    #[test]
+    fn views_of_a_host_copy_end_where_it_does() {
+        // A 2D view of title levels `first..first + levels`, on a copy of
+        // the levels from 3 on that has `own` of them.
+        let view = |first, levels, own| {
+            let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
+            from_base(&mut desc, 3, own);
+            // SAFETY: the member its dimension says.
+            let t = unsafe { desc.Anonymous.Texture2D };
+            (t.MostDetailedMip, t.MipLevels)
+        };
+        // Past the copy's last level: its last level, one level.
+        assert_eq!(view(9, 4, 4), (3, 1));
+        // More levels than the copy has from there on.
+        assert_eq!(view(4, 8, 4), (1, 3));
+        assert_eq!(view(0, 12, 4), (0, 4));
+        // All of them stays all of them, from a level the copy has.
+        assert_eq!(view(9, u32::MAX, 4), (3, u32::MAX));
+        // The copy's levels not known: as the title counted.
+        assert_eq!(view(9, 4, 0), (6, 4));
+        // Whatever the title counts, the host texture has the levels.
+        for first in 0..14 {
+            for levels in (1..14).chain([u32::MAX]) {
+                for own in 1..12 {
+                    let (most, n) = view(first, levels, own);
+                    assert!(most < own && (n == u32::MAX || (n >= 1 && most + n <= own)), "{first} {levels} {own}");
+                }
+            }
+        }
+        // A 2D array (view dimension 5): levels counted alike, slices kept.
+        let mut desc = srv_desc(&[98, 5, 5768, 0, 5, 9, 2, 6, 0, 0]);
+        desc.Anonymous.Texture2DArray.ResourceMinLODClamp = 4.5;
+        from_base(&mut desc, 3, 4);
+        // SAFETY: the member its dimension says.
+        let t = unsafe { desc.Anonymous.Texture2DArray };
+        assert_eq!((t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp), (2, 2, 1.5));
+        assert_eq!((t.FirstArraySlice, t.ArraySize), (2, 6));
     }
 
     /// Null slots show the neutral texture for colours alone, unless asked.
@@ -7012,6 +7120,51 @@ mod tests {
             view_address(&View::Placed(false, [0; 14], placed)),
             Some(location)
         );
+    }
+
+    /// A full list of changed ranges is made smaller, never emptied: every
+    /// change is still covered, and what is far apart stays apart.
+    #[test]
+    fn a_full_change_list_keeps_every_change() {
+        let mut ranges: Vec<(u64, u64)> = (0..10u64).map(|i| (i * 10, i * 10 + 1)).collect();
+        compact(&mut ranges, 8);
+        assert!(ranges.len() <= 4);
+        for i in 0..10u64 {
+            assert!(ranges.iter().any(|r| r.0 <= i * 10 && i * 10 < r.1), "change {i} lost");
+        }
+        let mut touching = vec![(0, 5), (5, 9), (20, 30)];
+        compact(&mut touching, 4);
+        assert_eq!(touching, [(0, 9), (20, 30)]);
+        // The closest neighbours are joined, not any two.
+        let mut two_groups = vec![(0, 1), (2, 3), (4, 5), (1000, 1001), (1002, 1003)];
+        compact(&mut two_groups, 4);
+        assert_eq!(two_groups, [(0, 5), (1000, 1003)]);
+        // A cap too small to halve to: one range over everything.
+        let mut two = vec![(0, 1), (8, 9)];
+        compact(&mut two, 1);
+        assert_eq!(two, [(0, 9)]);
+    }
+
+    /// Random lists: none of a change is lost, and the cap is kept.
+    #[test]
+    fn a_compacted_list_covers_what_it_covered() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let n = next() % 80 + 1;
+            let all: Vec<(u64, u64)> = (0..n).map(|_| next() % 4000).zip(0..n).map(|(at, i)| (at, at + i % 9 + 1)).collect();
+            let most = (next() % 40 + 1) as usize;
+            let mut ranges = all.clone();
+            compact(&mut ranges, most);
+            assert!(ranges.len() <= (most / 2).max(1), "{most}: {}", ranges.len());
+            assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+            assert!(all.iter().all(|a| ranges.iter().any(|r| r.0 <= a.0 && a.1 <= r.1)));
+        }
     }
 
     #[test]
@@ -7956,6 +8109,52 @@ mod tests {
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
+    }
+
+    /// Room on the card wakes only the slots that still wait for it: one
+    /// uploaded since, whole or in part, or found without its memory, has a
+    /// look of its own to wait for.
+    #[test]
+    fn room_only_wakes_slots_still_waiting_for_card_space() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=4 {
+            q.written(slot, 0, 0, false);
+        }
+        let due = q.due(0, 4);
+        for &(slot, write) in &due {
+            q.hold(slot, write, 4);
+        }
+        for (slot, write) in due {
+            match slot {
+                1 => q.recheck(slot, write, 10, (16, 8), 1, 0, 4),
+                2 => q.partly(slot, write, 8, 4),
+                3 => q.later(slot, write, 8, 4),
+                _ => q.hold(slot, write, 12),
+            }
+        }
+        assert_eq!(q.room(5), 1, "slot 4 alone waits for room");
+        let slots = |frame| {
+            let mut slots: Vec<u32> = q.due(frame, 4).into_iter().map(|(slot, _)| slot).collect();
+            slots.sort_unstable();
+            slots
+        };
+        assert_eq!(slots(5), [4]);
+        assert_eq!(slots(10), [1, 2, 3, 4]);
+    }
+
+    /// With the last hold gone, so is its mark.
+    #[test]
+    fn a_rescheduled_slot_takes_its_hold_mark_along() {
+        let marks = std::sync::Arc::new(QueueMarks::new(8));
+        let mut q = TextureQueue::with_marks(marks.clone());
+        q.written(1, 0, 0, false);
+        let (slot, write) = q.due(0, 1)[0];
+        q.hold(slot, write, 4);
+        assert!(marks.has_held());
+        q.recheck(slot, write, 10, (16, 8), 1, 0, 4);
+        assert!(!marks.has_held());
+        assert_eq!(q.room(5), 0);
+        assert!(q.due(9, 1).is_empty());
     }
 
     /// What the pass tells of several slots under one take of the lock ends
@@ -9343,3 +9542,5 @@ mod limit_tests;
 
 #[cfg(all(test, windows))]
 mod review_geom;
+#[cfg(all(test, windows))]
+mod review_mandy;

@@ -1645,6 +1645,9 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    mod accumulators;
+    mod infinities;
+    mod null_views;
     mod review_base;
     mod review_base2;
     mod review_geom;

@@ -386,6 +386,13 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the title's pipeline `this` is a graphics pipeline (it has a
+/// graphics state).
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.graphics.is_some()
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -1072,5 +1079,19 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod review_mandy {
+    use super::*;
+
+    /// A compute pipeline and one with a graphics state.
+    pub(crate) fn compute_and_graphics() -> (This, This) {
+        let (mut compute, mut graphics) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(hand_out(Vec::new(), None, &PIPELINE_IIDS[0], &mut compute), crate::object::S_OK);
+        let state = Box::new(host::GraphicsState::default());
+        assert_eq!(hand_out(Vec::new(), Some(state), &PIPELINE_IIDS[0], &mut graphics), crate::object::S_OK);
+        (compute, graphics)
     }
 }
