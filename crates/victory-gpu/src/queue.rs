@@ -1018,6 +1018,13 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let zeros = victory_shader::emit::folded_with_zeros();
+            if zeros > 0 {
+                tracing::info!(
+                    zeros,
+                    "folded wave64 programs translated so far with a value without a form taken as zero (VICTORY_WAVE_WHY=1 names them)"
+                );
+            }
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();

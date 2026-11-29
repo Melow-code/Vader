@@ -1070,6 +1070,14 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     }
     let p = crate::spill::build(&f)?;
     // (the branches whose wave-wide meaning the structure names, until it names no more)
+static FOLDED_WITH_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Folded programs translated since the start in which a value without a form is taken as zero
+/// ([`lower::with_zeros`]). (Translations served from the shader cache are not counted.)
+pub fn folded_with_zeros() -> u64 {
+    FOLDED_WITH_ZEROS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
     // (EXEC's own branches from the start: decided lane by lane, on conditions over both halves'
     // compares, they can be too large to follow)
     let mut wide: std::collections::HashSet<usize> = p
@@ -1097,7 +1105,20 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     }
     let res = resource::track(&p, &f.layout, f.stage, Some(&st))?;
     let io = io::raise(&p, &f)?;
-    let (shader, wave) = lower::with_folded(|| emit_program(c, &f, &p, &st, &io, &res))?;
+    let lowered = || lower::with_folded(|| emit_program(c, &f, &p, &st, &io, &res));
+    let (shader, wave) = match lowered() {
+        // A value without a form that the program may read: not a silent zero. But a program
+        // that translated with it is not dropped for it.
+        Err(e @ ShaderError::Unsupported { .. }) => {
+            let Ok(again) = lower::with_zeros(lowered) else { return Err(e) };
+            FOLDED_WITH_ZEROS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if why {
+                eprintln!("WAVE64-FOLD a value without a form is taken as zero: {e}");
+            }
+            again
+        }
+        r => r?,
+    };
     if too_wide(wave) {
         return Err(not("no wave32 lowering for this folded program"));
     }

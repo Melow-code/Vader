@@ -303,6 +303,8 @@ struct Lower<'a> {
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
+    /// Why what the current instruction keeps of its old result has no form.
+    formless: Option<Why>,
     /// See [`ordered_section`] (pixel programs).
     ordered: HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
@@ -1601,6 +1603,8 @@ thread_local! {
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_zeros`].
+    static ZEROS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -1714,6 +1718,24 @@ pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
     }
     let _was = Reset(FOLDED.replace(true));
     f()
+}
+
+/// Runs `f` with a folded program's values without a form (through a join of joins, or kept by a
+/// write under EXEC) taken as zero, as in every other program, where it would be refused.
+pub(super) fn with_zeros<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ZEROS.set(self.0);
+        }
+    }
+    let _was = Reset(ZEROS.replace(true));
+    f()
+}
+
+/// Whether a value without a form stops the program rather than being a silent zero.
+fn strict_values() -> bool {
+    FOLDED.get() && !ZEROS.get()
 }
 
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
@@ -2478,6 +2500,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
+            formless: None,
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
@@ -5357,6 +5380,17 @@ impl<'a> Lower<'a> {
                     .copied()
                     .unwrap_or("a lane mask from a carry")
             }),
+            // SCC of a mask operation: whether some lane of the wave has the bit. Its own block
+            // asks, where that is every lane.
+            Atom::Uniform(v)
+                if self.x.st.scc_some.contains_key(&v)
+                    && matches!(self.vals.get(&v), None | Some(Val::Missing(_)))
+                    && self.every_lane.as_ref().is_some_and(|all| self.def_block.get(&v).is_some_and(|&b| all[b])) =>
+            {
+                let x = self.scc_some(v)?;
+                self.vals.insert(v, Val::Bit(x));
+                Ok(x)
+            }
             Atom::Uniform(v) => match self.get(v)? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
@@ -5380,17 +5414,6 @@ impl<'a> Lower<'a> {
                 Ok(v)
             }
             // shortcut: "some lane of the quad is set" is taken as true: the
-            // SCC of a mask operation: whether some lane of the wave has the bit. Its own block
-            // asks, where that is every lane.
-            Atom::Uniform(v)
-                if self.x.st.scc_some.contains_key(&v)
-                    && matches!(self.vals.get(&v), None | Some(Val::Missing(_)))
-                    && self.every_lane.as_ref().is_some_and(|all| self.def_block.get(&v).is_some_and(|&b| all[b])) =>
-            {
-                let x = self.scc_some(v)?;
-                self.vals.insert(v, Val::Bit(x));
-                Ok(x)
-            }
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
@@ -6148,29 +6171,6 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(at, pred::NE, t, z)
     }
 
-    /// The value of the high dword of the wave64 register pair whose low
-    /// dword holds `lo` (none in wave32).
-    fn pair_high(&self, lo: Value) -> Option<Value> {
-        if !self.x.native.wave64 {
-            return None;
-        }
-        let p = self.x.p;
-        let pick = |reg: Reg| match reg {
-            Reg::S(c) => Some(Reg::S(c + 1)),
-            _ => None,
-        };
-        if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
-            let h = pick(reg)?;
-            return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
-        }
-        if let Some(&(b, i)) = self.phi_at.get(&lo) {
-            let h = pick(p.blocks[b].phis[i].reg)?;
-            return p.blocks[b]
-                .phis
-                .iter()
-                .find(|q| q.reg == h)
-                .map(|q| q.value);
-        }
     /// This lane's bit of the mask that is `inst`'s third source (a select's, a carry-in);
     /// `untracked` for one without a form.
     fn mask_operand(&mut self, inst: &Inst, untracked: Why) -> Result<V, Why> {
@@ -6225,6 +6225,29 @@ impl<'a> Lower<'a> {
         Ok(self.lane_bit(c, lo, hi))
     }
 
+    /// The value of the high dword of the wave64 register pair whose low
+    /// dword holds `lo` (none in wave32).
+    fn pair_high(&self, lo: Value) -> Option<Value> {
+        if !self.x.native.wave64 {
+            return None;
+        }
+        let p = self.x.p;
+        let pick = |reg: Reg| match reg {
+            Reg::S(c) => Some(Reg::S(c + 1)),
+            _ => None,
+        };
+        if let Some(&(reg, _)) = p.inputs.iter().find(|i| i.1 == lo) {
+            let h = pick(reg)?;
+            return p.inputs.iter().find(|i| i.0 == h).map(|i| i.1);
+        }
+        if let Some(&(b, i)) = self.phi_at.get(&lo) {
+            let h = pick(p.blocks[b].phis[i].reg)?;
+            return p.blocks[b]
+                .phis
+                .iter()
+                .find(|q| q.reg == h)
+                .map(|q| q.value);
+        }
         let b = *self.def_block.get(&lo)?;
         let inst = p.blocks[b]
             .insts
@@ -6275,18 +6298,39 @@ impl<'a> Lower<'a> {
         let Some(new) = inst.write(reg) else { return };
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
-                let old = match inst.read(reg).map(|o| self.i32_of(o)) {
-                    Some(Ok(o)) => o,
-                    // The validator refuses reads of undef.
-                    _ => self.s.m.i32(0),
-                };
+                let old = self.old_value(inst, reg);
                 let v = self.s.m.select(self.cur, g, x, old);
                 self.s.m.tag(v, Tag::Guard);
                 v
             }
             _ => x,
         };
-        self.vals.insert(new, Val::I32(x));
+        let val = match self.formless.take() {
+            Some(why) => Val::Missing(why),
+            None => Val::I32(x),
+        };
+        self.vals.insert(new, val);
+    }
+
+    /// What `reg` holds before `inst`, some of which it keeps; 0 for nothing (the validator
+    /// refuses reads of undef). For a value that has no form too, but a folded program's result
+    /// then has none either ([`Self::formless`], [`strict_values`]).
+    fn old_value(&mut self, inst: &Inst, reg: Reg) -> V {
+        let Some(old) = inst.read(reg) else {
+            return self.s.m.i32(0);
+        };
+        match self.i32_of(old) {
+            Ok(x) => x,
+            Err(_) => {
+                if strict_values()
+                    && let Some(&Val::Missing(why)) = self.vals.get(&old)
+                    && !self.dead(old, &mut Vec::new())
+                {
+                    self.formless = Some(why);
+                }
+                self.s.m.i32(0)
+            }
+        }
     }
 
     /// The SDWA destination selection: a byte or word, and what the other
@@ -6318,10 +6362,7 @@ impl<'a> Lower<'a> {
         if unused != 2 {
             return field;
         }
-        let old = match inst.read(reg).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) => o,
-            _ => self.s.m.i32(0),
-        };
+        let old = self.old_value(inst, reg);
         let keep = self.s.m.i32(!((((1u64 << width) - 1) as u32) << at));
         let old = self.s.m.bin(c, Bin::And, old, keep);
         self.s.m.bin(c, Bin::Or, old, field)
@@ -7441,6 +7482,7 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
+        self.formless = None;
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -11628,10 +11670,7 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
-            _ => self.s.m.i32(0),
-        };
+        let old = if keep { self.old_value(inst, Reg::V(reg)) } else { self.s.m.i32(0) };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
         let x = self.s.m.bin(c, Bin::And, x, low);
         let r = if sext {
@@ -13105,10 +13144,7 @@ impl<'a> Lower<'a> {
     /// results keep the register's high half (GFX10).
     fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) => o,
-            _ => self.s.m.i32(0),
-        };
+        let old = self.old_value(inst, Reg::V(reg));
         let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
         let old = self.s.m.bin(c, Bin::And, old, high);
         let x = self.s.m.bin(c, Bin::And, x, low);
@@ -15130,8 +15166,8 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some())
-            // (a folded program has other forms behind it: no silent zero)
-            || FOLDED.get();
+            // (a folded program asks first: `emit` then takes it with the zeros, and says so)
+            || strict_values();
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
