@@ -86,3 +86,89 @@ fn a_build_that_panics_lets_its_waiters_go() {
     p.make_with(|| panic!("on purpose"));
     assert!(matches!(p.made.get(), Some(None)));
 }
+
+/// A compute pipeline that takes longer than the frame may wait: the dispatch
+/// comes back without it in that time, whoever makes it, and the next one of
+/// the frame does not wait. (Run of 2026-11-29: the driver took more than 30 s
+/// over one, and the title's watchdog ended the game.)
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn stuck_child() {
+    assert_eq!(compute_waits_most(), Duration::from_millis(300), "asked for by the parent");
+    let new = || Arc::new(Pending::new(Vec::new(), None));
+    let (stuck, after) = (new(), new());
+    assert!(QUEUE.lock().unwrap().claim(&stuck));
+    let maker = stuck.clone();
+    let (begun, wait_begun) = std::sync::mpsc::channel();
+    let making = std::thread::spawn(move || {
+        maker.make_with(|| {
+            begun.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            None
+        });
+    });
+    wait_begun.recv().unwrap();
+    let began = Instant::now();
+    assert!(ready(&stuck).is_none());
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(290) && took < Duration::from_secs(3), "{took:?}");
+    assert!(stuck.made.get().is_none());
+    assert!(!compute_room(crate::frame::current()));
+    making.join().unwrap();
+    assert!(stuck.made.get().is_some());
+    // The next frame waits again, for one made at once beside it.
+    crate::frame::test_advance();
+    let began = Instant::now();
+    let _ = ready(&after);
+    assert!(after.made.get().is_some() && began.elapsed() < Duration::from_millis(290));
+}
+
+#[test]
+fn a_frame_is_not_held_by_one_pipeline() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "pipeline::make::review_geom::stuck_child", "--ignored", "--nocapture"])
+        .env("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "300")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+/// One taken to be made beside is no worker's any more, whatever list it was
+/// in, and one a worker has is not taken.
+#[test]
+fn a_pipeline_is_claimed_once() {
+    let new = || Arc::new(Pending::new(Vec::new(), None));
+    let (fresh, early, asked, promoted, other) = (new(), new(), new(), new(), new());
+    let mut queue = Queue::new();
+    WAITING.fetch_add(8, Ordering::Relaxed); // (claims count down)
+    queue.push_as(&early, EARLY, true);
+    queue.push_as(&asked, REQUESTED, false);
+    queue.push_as(&promoted, EARLY, false);
+    queue.push_as(&promoted, REQUESTED, false);
+    queue.push_as(&other, REQUESTED, false);
+    for p in [&fresh, &early, &asked, &promoted] {
+        assert!(queue.claim(p));
+        assert!(!queue.claim(p));
+        assert_eq!(queue.push_as(p, REQUESTED, false), None);
+    }
+    assert!(Arc::ptr_eq(&queue.pop(false, 4).unwrap(), &other));
+    assert!(!queue.claim(&other), "a worker's");
+    assert!(queue.pop(false, 4).is_none());
+    assert_eq!(queue.slow_now, 0);
+    WAITING.fetch_sub(8 - 3, Ordering::Relaxed);
+}
+
+/// The waits of a title frame that brings no present end well before its
+/// 30 s watchdog, however many of them have a budget of their own left.
+#[test]
+fn waits_end_when_nothing_was_presented_for_long() {
+    let limit = Duration::from_secs(15);
+    assert_eq!(held_left(limit, 0, 1_000_000), Duration::MAX, "nothing presented yet");
+    assert_eq!(held_left(limit, 5_001, 5_000), limit);
+    assert_eq!(held_left(limit, 5_001, 19_000), Duration::from_secs(1));
+    assert_eq!(held_left(limit, 5_001, 20_000), Duration::ZERO);
+    assert_eq!(held_left(limit, 5_001, 900_000), Duration::ZERO);
+    assert_eq!(held_left(Duration::MAX, 5_001, 900_000), Duration::MAX - Duration::from_millis(895_000));
+    assert_eq!(held_left(limit, 9_001, 3_000), limit, "a present meanwhile");
+}
