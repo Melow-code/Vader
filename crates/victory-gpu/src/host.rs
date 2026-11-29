@@ -2987,6 +2987,9 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Title textures the list copies or resolves into
+    /// (`crate::texture::copies_submitted`).
+    copied_into: Vec<usize>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -6703,6 +6706,9 @@ impl Host {
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
+            // (Its own uploads come before its copies, those of the lists
+            // behind it after.)
+            crate::texture::copies_submitted(&list.deferred().copied_into);
             if let Some(prelude) = list.prelude(&uploads, this_submission) {
                 lists.push(Some(prelude));
             }
@@ -8861,6 +8867,14 @@ impl HostList {
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
         self.has_prelude_uploads.store(true, Ordering::Relaxed);
+    }
+
+    /// The list records a copy or resolve into the title's texture `resource`.
+    pub(crate) fn copies_into(&self, resource: usize) {
+        let mut deferred = self.deferred();
+        if !deferred.copied_into.contains(&resource) {
+            deferred.copied_into.push(resource);
+        }
     }
 
     /// At submission, after the list's steps: the textures whose upload its

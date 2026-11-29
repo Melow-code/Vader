@@ -667,7 +667,12 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
 /// A host copy or resolve writes `resource`.
-pub(crate) fn host_written(resource: This) {
+pub(crate) fn host_written(list: &HostList, resource: This) {
+    list.copies_into(resource as usize);
+    host_written_by(resource);
+}
+
+fn host_written_by(resource: This) {
     let new = {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
@@ -699,7 +704,7 @@ static COPY_ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(
 /// The title records a copy or resolve into `resource` ([`COPY_ASKED`]);
 /// buffers are left out.
 /// Off unless `VICTORY_COPY_ASKED=1`: the check at submission
-/// ([`prelude_recheck`], off as well) covers the uploads the game's settings
+/// ([`prelude_recheck`]) covers the uploads the game's settings
 /// make (`VICTORY_PRELUDE_UPLOADS=1`), and this one also holds back a list that
 /// samples the texture before the copy, which then shows it unfilled.
 pub(crate) fn copy_asked(resource: This) {
@@ -789,7 +794,7 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    for written in [&HOST_WRITTEN, &COPY_ASKED] {
+    for written in [&HOST_WRITTEN, &HOST_SUBMITTED, &COPY_ASKED] {
         let mut set = written.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = set.as_mut() {
             set.remove(&resource);
@@ -1158,13 +1163,56 @@ fn is_host_written(resource: usize) -> bool {
     HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
 }
 
-/// `VICTORY_PRELUDE_RECHECK=1`: a prelude upload is checked again at
-/// submission for a host write made after its list was recorded. Off: the
-/// write is noted when its copy is recorded, not when it is submitted, so the
-/// check also leaves out uploads that must come before that copy.
-fn prelude_recheck() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
+/// Of [`HOST_WRITTEN`], those whose copy was submitted, by the list that
+/// records it ([`copies_submitted`]).
+static HOST_SUBMITTED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// A list that copies or resolves into `resources` is submitted: the uploads
+/// of lists behind it must not go over what it wrote ([`left_out`]).
+pub(crate) fn copies_submitted(resources: &[usize]) {
+    if resources.is_empty() {
+        return;
+    }
+    HOST_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).extend(resources);
+}
+
+fn is_host_submitted(resource: usize) -> bool {
+    HOST_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+}
+
+/// `VICTORY_PRELUDE_RECHECK`: a prelude upload is checked again at submission
+/// for a host write. Unset: one whose list was submitted ahead of this one.
+/// `1`: one recorded, in any list (Neo's main; it also leaves out uploads that
+/// must come before that copy). `0`: not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recheck {
+    Submitted,
+    Recorded,
+    Off,
+}
+
+fn prelude_recheck() -> Recheck {
+    static ON: std::sync::OnceLock<Recheck> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_recheck(std::env::var("VICTORY_PRELUDE_RECHECK").ok().as_deref()))
+}
+
+fn parse_recheck(set: Option<&str>) -> Recheck {
+    match set {
+        Some("0") => Recheck::Off,
+        Some("1") => Recheck::Recorded,
+        _ => Recheck::Submitted,
+    }
+}
+
+/// Whether the upload of `resource` is left out at submission: the host wrote
+/// it ([`HOST_WRITTEN`], which [`forget`] clears with the texture) and, unless
+/// `rule` asks for less, that write was submitted ahead.
+fn left_out(rule: Recheck, resource: usize) -> bool {
+    match rule {
+        Recheck::Off => false,
+        Recheck::Recorded => is_host_written(resource),
+        Recheck::Submitted => is_host_written(resource) && is_host_submitted(resource),
+    }
 }
 
 impl PreludeUpload {
@@ -1187,7 +1235,7 @@ impl PreludeUpload {
         // uploads a host-written texture): a character's baked skin drawn as
         // coloured specks or a blue face for a whole scene, in about half the
         // runs (the diner's bartender).
-        if prelude_recheck() && is_host_written(self.resource) {
+        if left_out(prelude_recheck(), self.resource) {
             static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SKIPPED.fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -3156,3 +3204,84 @@ mod partial_tests {
 
 #[cfg(all(test, windows))]
 mod review_geom;
+
+#[cfg(all(test, windows))]
+mod review_base {
+    //! Review of work/vader-base: the order of prelude uploads and copies.
+    use super::*;
+
+    #[test]
+    fn the_check_at_submission_goes_by_what_was_submitted() {
+        let texture = 0x7e57_0000_2000usize;
+        // (No texture: noted as `host_written_by` does.)
+        HOST_WRITTEN.lock().unwrap().get_or_insert_with(Default::default).insert(texture);
+        // Recorded, not submitted: an upload that must come before it stays.
+        assert!(!left_out(parse_recheck(None), texture));
+        assert!(left_out(parse_recheck(Some("1")), texture), "Neo's form");
+        assert!(!left_out(parse_recheck(Some("0")), texture));
+        copies_submitted(&[texture]);
+        assert!(left_out(parse_recheck(None), texture));
+        assert!(!left_out(parse_recheck(Some("0")), texture));
+        // Gone with the texture, also if its list is submitted only then.
+        forget(texture);
+        assert!(!left_out(parse_recheck(None), texture));
+        copies_submitted(&[texture]);
+        assert!(!left_out(parse_recheck(None), texture));
+        forget(texture);
+    }
+
+    /// A title texture of 256x256 BC3 in memory of its own.
+    fn title_texture() -> This {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x1_0001, 77, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        // SAFETY: just made, `whole` bytes.
+        unsafe { at.cast::<u8>().write_bytes(0x5a, whole) };
+        crate::resource::texture_at(at as u64, &desc).expect("a title texture")
+    }
+
+    /// A list that samples a texture (its upload on its prelude) and one that
+    /// copies into it, recorded in this order, sent in either and in one
+    /// submission or two: the upload is left out only behind the copy.
+    #[test]
+    fn a_prelude_upload_is_left_out_only_behind_the_copy() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        for (copy_first, together) in [(true, true), (true, false), (false, true), (false, false)] {
+            let texture = title_texture();
+            let copy = crate::resource::host_copy(texture).expect("a host copy");
+            let staging = staging(texture, &copy, 0).expect("a staging buffer");
+            let samples = host.new_list().unwrap();
+            samples.defer_prelude_upload(PreludeUpload {
+                staging: staging.clone(),
+                copy,
+                on_demand: None,
+                resource: texture as usize,
+            });
+            samples.close();
+            let copies = host.new_list().unwrap();
+            // (Recorded, as `copy_texture_region` notes it: before either is sent.)
+            host_written(&copies, texture);
+            copies.close();
+            let order: [&HostList; 2] = if copy_first { [&copies, &samples] } else { [&samples, &copies] };
+            if together {
+                host.execute(&order);
+            } else {
+                order.iter().for_each(|l| host.execute(&[*l]));
+            }
+            let uploaded = staging.uploaded.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(uploaded, !copy_first, "copy first {copy_first}, in one submission {together}");
+            // Sent again after the copy, the upload stays out.
+            staging.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            host.execute(&[&samples]);
+            assert!(staging.dirty.load(std::sync::atomic::Ordering::Relaxed), "not claimed behind the copy");
+            forget(texture as usize);
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+}
