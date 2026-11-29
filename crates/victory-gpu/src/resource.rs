@@ -3383,6 +3383,50 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
     out
 }
 
+/// [`oldest_covering`], of the oldest that cover four times `need`, those
+/// whose going leaves the least in their block (`blocks`: each copy's, if it
+/// lies in one; `held`: the bytes in each block). A block with nothing in it
+/// any more is memory the card has back; holes all over the blocks are not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sparsest_covering(
+    copies: Vec<(usize, u64, u64)>,
+    blocks: &std::collections::HashMap<usize, usize>,
+    held: &[u64],
+    need: u64,
+) -> Vec<usize> {
+    let bytes_of: std::collections::HashMap<usize, u64> = copies.iter().map(|&(at, _, bytes)| (at, bytes)).collect();
+    let mut left: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let old = oldest_covering(copies.clone(), need.saturating_mul(4));
+    for at in &old {
+        if let Some(&block) = blocks.get(at) {
+            let left = left.entry(block).or_insert_with(|| held.get(block).copied().unwrap_or(0));
+            *left = left.saturating_sub(bytes_of[at]);
+        }
+    }
+    let used: std::collections::HashMap<usize, u64> = copies.iter().map(|&(at, used, _)| (at, used)).collect();
+    let mut old: Vec<(u64, usize, u64, usize)> = old
+        .into_iter()
+        .map(|at| match blocks.get(&at) {
+            Some(block) => (left[block], *block, used[&at], at),
+            // (An allocation of its own is all the card's again.)
+            None => (0, usize::MAX, used[&at], at),
+        })
+        .collect();
+    old.sort_unstable();
+    let mut sum = 0u64;
+    let mut out: Vec<usize> = old
+        .into_iter()
+        .take_while(|&(.., at)| {
+            let more = sum < need;
+            sum += bytes_of[&at];
+            more
+        })
+        .map(|(.., at)| at)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// With [`slot_evict_settings`], under pressure: lets go of idle host
 /// copies of textures the title fills that only title slots hold, the ones
 /// a draw reads through a table (`crate::descriptor::evictable_slots`).
@@ -3523,7 +3567,21 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
+    let chosen = if crate::pool::tight() && need != u64::MAX {
+        let blocks = copies
+            .iter()
+            .filter_map(|&(at, ..)| {
+                // SAFETY: as above (the table is held).
+                let r = unsafe { &*(at as *const Resource) };
+                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                Some((at, crate::pool::block_of(&made.as_ref()?.0.texture)?))
+            })
+            .collect();
+        sparsest_covering(copies, &blocks, &crate::pool::blocks_held(), need)
+    } else {
+        oldest_covering(copies, need)
+    };
+    for at in chosen {
         // SAFETY: as above (the table is held).
         let r = unsafe { &*(at as *const Resource) };
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
@@ -4991,6 +5049,25 @@ mod tests {
         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    /// Of the oldest, those go whose block has the least left; never a copy
+    /// younger than the oldest that cover four times the need.
+    #[test]
+    fn copies_in_the_emptiest_blocks_go_first() {
+        // (Address, last use, bytes.) Block 0 is full of others, block 1 holds
+        // these two alone, block 2 a little more.
+        let copies = vec![(1, 10, 8), (2, 11, 8), (3, 12, 8), (4, 13, 8), (5, 14, 8), (6, 99, 8)];
+        let blocks = [(1, 0), (2, 1), (3, 0), (4, 1), (5, 2), (6, 3)].into();
+        let held = [60, 16, 20, 8];
+        assert_eq!(sparsest_covering(copies.clone(), &blocks, &held, 9), vec![2, 4]);
+        // The youngest, alone in its block, is not among the oldest 32 bytes.
+        assert_eq!(sparsest_covering(copies.clone(), &blocks, &held, 8), vec![2]);
+        // All of them, and an allocation of its own first.
+        assert_eq!(sparsest_covering(copies.clone(), &blocks, &held, 1000).len(), 6);
+        let own = std::collections::HashMap::from([(1, 0), (2, 1), (4, 1), (5, 2)]);
+        assert_eq!(sparsest_covering(copies.clone(), &own, &held, 8), vec![3]);
+        assert_eq!(sparsest_covering(copies, &own, &held, 0), Vec::<usize>::new());
     }
 
     /// A slot's table stamp is the frame plus one in 31 bits: "seen since

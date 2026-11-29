@@ -144,6 +144,9 @@ pub struct Keeps {
     /// The most of the card's budget kept for render targets not made yet
     /// while nothing is known of this resolution's, in percent.
     pub targets_percent: u64,
+    /// Textures are cut from the narrowest range they fit in, and of idle ones
+    /// those in the emptiest blocks go first (`VICTORY_POOL_TIGHT`).
+    pub tight_blocks: bool,
     /// Physical memory under which uploads nobody waits for are rationed.
     pub physical_floor_mb: u64,
 }
@@ -191,6 +194,7 @@ impl Keeps {
                 Card::Middle => 40,
                 Card::Large => 100,
             },
+            tight_blocks: !matches!(card, Card::Large),
             physical_floor_mb: match ram {
                 Ram::Small => 768,
                 Ram::Middle => 1024,
@@ -217,11 +221,11 @@ const NVIDIA: u32 = 0x10de;
 /// The host device is on a card with so much memory of its own, of a maker.
 pub(crate) fn card_is(bytes: u64, vendor: u32) {
     CARD.store(bytes, Ordering::Relaxed);
+    VENDOR.store(u64::from(vendor), Ordering::Relaxed);
     let (ram, card) = classes();
     tracing::info!(
         ram_mb = total_ram() / MIB,
         card_mb = bytes / MIB,
-    VENDOR.store(u64::from(vendor), Ordering::Relaxed);
         "memory profile (VICTORY_MEMORY_PROFILE=auto, off, <ram GB> or <ram GB>/<card GB>): ram {ram:?}, card {card:?}: {:?}",
         keeps()
     );
@@ -229,10 +233,6 @@ pub(crate) fn card_is(bytes: u64, vendor: u32) {
     crate::memwatch::start();
 }
 
-fn asked() -> Asked {
-    static ASKED: OnceLock<Asked> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let Some(text) = std::env::var("VICTORY_MEMORY_PROFILE").ok() else { return Asked::Auto };
 /// Whether textures of 64 KiB and less lie at multiples of 4 KiB in their
 /// block (`VICTORY_POOL_SMALL`; else so).
 ///
@@ -248,6 +248,10 @@ fn small_placement_on(card: Card, vendor: u32) -> bool {
     vendor == NVIDIA && card != Card::Large
 }
 
+fn asked() -> Asked {
+    static ASKED: OnceLock<Asked> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let Some(text) = std::env::var("VICTORY_MEMORY_PROFILE").ok() else { return Asked::Auto };
         Asked::parse(&text).unwrap_or_else(|| {
             tracing::warn!(text, "VICTORY_MEMORY_PROFILE not understood: auto");
             Asked::Auto

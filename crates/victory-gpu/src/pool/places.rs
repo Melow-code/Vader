@@ -233,7 +233,7 @@ impl<B: Clone> Pool<B> {
 
 impl Ranges {
     /// The lowest place in the range at `start`.
-    fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
+    pub(super) fn take_in(&mut self, start: u64, len: u64, align: u64) -> Option<u64> {
         let size = *self.0.get(&start)?;
         let at = start.next_multiple_of(align);
         if at + len > start + size {

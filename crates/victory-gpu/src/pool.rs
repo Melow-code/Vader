@@ -62,6 +62,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
+        pool.tight = tight();
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
@@ -250,6 +251,8 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     budget: &'static AtomicUsize,
+    /// Whether pieces are cut from the narrowest range they fit in.
+    tight: bool,
     retry_growth_at: u64,
     /// Bytes of pieces that came free since the start ([`places::freed`]).
     freed: u64,
@@ -268,7 +271,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_budget(most: usize, budget: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, retry_growth_at: 0, freed: 0, added: 0, no_place: [None; 4], making_ahead: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, budget, tight: false, retry_growth_at: 0, freed: 0, added: 0, no_place: [None; 4], making_ahead: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -325,13 +328,17 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        if self.tight {
+            found = self.cut_tight(len, align, ripe);
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -345,6 +352,27 @@ impl<B: Clone> Pool<B> {
             self.free_bytes -= len;
         }
         Some(found)
+    }
+
+    /// The narrowest range of a ripe block that `len` bytes fit in, an empty
+    /// block only if no other has one.
+    ///
+    /// A model of blocks that fill and empty (`tight_blocks_hold_fewer_holes`)
+    /// has an eighth less in holes than with the first range that fits. Blocks
+    /// of their own for small and for large textures came out worse than
+    /// either there, and the fullest block first as well.
+    fn cut_tight(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
+        let mut best: Option<(u64, usize, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
+            for (&start, &size) in &block.free.0 {
+                if start.next_multiple_of(align) + len <= start + size && best.is_none_or(|b| (size, i, start) < b) {
+                    best = Some((size, i, start));
+                }
+            }
+        }
+        let (_, i, start) = best?;
+        Some((i, self.blocks[i].as_mut()?.free.take_in(start, len, align)?))
     }
 
     /// Whether a block may be made now: a failed 64 MiB block must not
@@ -595,6 +623,35 @@ fn take_from<B: Clone + 'static>(
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the texture blocks are kept tight (`VICTORY_POOL_TIGHT`, 1 or 0;
+/// else as the memory profile says: on cards under 13 GiB).
+pub(crate) fn tight() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::memprofile::on_or("VICTORY_POOL_TIGHT", crate::memprofile::keeps().tight_blocks))
+}
+
+/// The bytes held in each texture block, pieces that rest among them.
+pub(crate) fn blocks_held() -> Vec<u64> {
+    let p = lock(&TEXTURES);
+    p.blocks.iter().map(|b| b.as_ref().map_or(0, |b| BLOCK - b.free.0.values().sum::<u64>())).collect()
+}
+
+/// The texture block `texture` was cut from.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    if !on() {
+        return None;
+    }
+    let mut object: Option<IUnknown> = None;
+    let mut size = size_of::<Option<IUnknown>>() as u32;
+    // SAFETY: the data kept under the key is an interface of ours, which the
+    // call gives with a reference of its own.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast())) }.ok()?;
+    let object = object?;
+    // SAFETY: as [`give_back_to`] made it, alive while `object` is.
+    let made = unsafe { &*object.as_raw().cast::<Reclaim>() };
+    std::ptr::eq(made.to, &TEXTURES).then_some(made.piece.block)
+}
 
 /// Free bytes available for placement in existing texture blocks.
 /// Returned pieces begin contributing when reclaim makes their ranges reusable.
@@ -1514,6 +1571,94 @@ mod tests {
     #[test]
     fn textures_are_counted_by_their_piece() {
         assert_eq!([0x1_0000, 0x1_0001, 0x4_0000, 0x10_0000, 0x40_0000, 0x40_0001].map(class), [0, 1, 1, 2, 3, 4]);
+    }
+
+    /// A MODEL of the texture blocks, not a measurement: textures of the sizes
+    /// and the share of them a card showed ([`stats_on`]) come and go, and a
+    /// scene's go at once now and then. The holes, in MiB, on average.
+    fn holes_of(tight: bool, seed: u64) -> u64 {
+        let mut x = seed;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.tight = tight;
+        let (mut live, mut held, mut holes, mut looks) = (Vec::<Piece>::new(), 0u64, 0u64, 0u64);
+        let target = 700 << 20;
+        for step in 0..24_000u64 {
+            let now = step * (REST + 1);
+            if step % 4_000 == 3_999 {
+                let n = live.len();
+                let mut kept = Vec::new();
+                for (i, piece) in live.drain(..).enumerate() {
+                    if below(100) < if i < n * 6 / 10 { 70 } else { 15 } {
+                        held -= piece.len;
+                        pool.give(piece, now);
+                    } else {
+                        kept.push(piece);
+                    }
+                }
+                live = kept;
+            }
+            let len = if below(100) < 84 {
+                64 << 10
+            } else {
+                [128u64, 192, 256, 384, 704, 704, 1408, 1408, 2816, 320][below(10) as usize] << 10
+            };
+            while held + len > target {
+                let piece = live.remove(below((live.len() as u64 / 8).max(1)) as usize);
+                held -= piece.len;
+                pool.give(piece, now);
+            }
+            let (piece, ..) = pool.take(len, 64 << 10, now, || Some(0)).unwrap();
+            held += len;
+            live.push(piece);
+            if step > 8_000 && step % 200 == 0 {
+                holes += (pool.blocks() as u64 * BLOCK - held) >> 20;
+                looks += 1;
+            }
+        }
+        holes / looks
+    }
+
+    #[test]
+    fn tight_blocks_hold_fewer_holes() {
+        let seeds = [88_172_645_463_325_252, 12_345, 999_331, 777];
+        let [first, tight] = [false, true].map(|t| seeds.iter().map(|&s| holes_of(t, s)).sum::<u64>() / 4);
+        eprintln!("holes, a model: the first range {first} MiB, the narrowest {tight} MiB");
+        assert!(tight * 100 <= first * 95, "{tight} of {first}");
+    }
+
+    #[test]
+    fn the_narrowest_range_is_taken_and_an_empty_block_last() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.tight = true;
+        let m = 1 << 20;
+        let take = |pool: &mut Pool<u32>, len, now| pool.take(len, 64 << 10, now, || Some(0)).unwrap().0;
+        let a: Vec<Piece> = (0..16).map(|_| take(&mut pool, 4 * m, 0)).collect();
+        let b: Vec<Piece> = (0..8).map(|_| take(&mut pool, 8 * m, 0)).collect();
+        assert_eq!(pool.blocks(), 2);
+        // Holes of 8 MiB in the first block, of 4 in the first as well, of 8 in
+        // the second.
+        for piece in [a[2], a[3], a[8], b[1]] {
+            pool.give(piece, 0);
+        }
+        let now = REST + 1;
+        let one = take(&mut pool, 3 * m, now);
+        assert_eq!((one.block, one.start), (a[8].block, a[8].start));
+        let two = take(&mut pool, 8 * m, now);
+        assert_eq!((two.block, two.start), (a[2].block, a[2].start));
+        // An empty block beside a wider hole: the hole.
+        pool.add(0, 0);
+        let three = take(&mut pool, 6 * m, now);
+        assert_eq!((three.block, three.start), (b[1].block, b[1].start));
+        // Pieces that rest are not there yet, and a hole too small is none.
+        pool.give(three, now);
+        let four = take(&mut pool, 6 * m, now);
+        assert!(four.block > b[1].block, "{four:?}");
     }
 
     #[test]

@@ -33,7 +33,7 @@ fn a_large_pc_keeps_what_it_kept() {
     let k = Keeps::of(Ram::Large, Card::Large);
     assert_eq!((k.upload_pool_mb, k.buffers_ahead, k.send_mb, k.send_card_mb, k.exact_pool_mb), (1024, 4096, 768, 256, 320));
     assert_eq!((k.staging_blocks, k.scratch_mb, k.buffer_pool, k.windows_bar_mb), (8, 1024, true, 0));
-    assert!(!k.pageable_mirrors && !k.trim_lists && !k.slot_evict);
+    assert!(!k.tight_blocks && !k.pageable_mirrors && !k.trim_lists && !k.slot_evict);
     assert_eq!(k.targets_percent, 100);
 }
 
