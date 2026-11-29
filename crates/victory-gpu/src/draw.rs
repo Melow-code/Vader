@@ -7406,3 +7406,6 @@ mod zero_alloc_tests {
 mod review_geom;
 #[cfg(all(test, windows))]
 mod review_room;
+
+#[cfg(all(test, windows))]
+pub(crate) mod review_mem;

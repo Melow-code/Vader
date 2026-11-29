@@ -266,6 +266,9 @@ pub(crate) fn coverage_is_the_rasterizers(alpha: bool, mask: u32, samples: u32) 
 }
 
 #[cfg(test)]
+mod review_mem;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
