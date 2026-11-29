@@ -854,3 +854,29 @@ fn hashes_for_comparing() {
         println!("HASH {seed} {} {} {}", h(before(&n)), h(whole(&n)), h(alone(&n)));
     }
 }
+
+#[test]
+fn show_seed() {
+    let Ok(x) = std::env::var("REVIEW_FOLD_SHOW") else { return };
+    for seed in x.split(',').map(|s| s.parse().unwrap()) {
+        let (list, threads, _) = program(seed);
+        println!("SEED {seed} {threads}");
+        for i in &list {
+            println!("  {i:?}");
+        }
+    }
+}
+
+/// What the forms without the fold are given anew (a carry-in on a constant) is left to the fold:
+/// where lanes part they are not the console's, and these programs did not translate in them.
+#[test]
+fn a_constant_mask_is_left_to_the_fold() {
+    for body in [
+        [I::Ci { op: 0, d: 2, co: 22, a: 1, b: 2, ci: M::K(9) }],
+        [I::Cnd { d: 2, a: 1, b: 3, m: M::K(-14) }],
+    ] {
+        let n = native(&body, 64);
+        assert!(before(&n).is_err(), "{body:?}");
+        run(&body, 96, &KS);
+    }
+}
