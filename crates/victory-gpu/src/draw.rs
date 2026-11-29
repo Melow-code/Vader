@@ -995,7 +995,13 @@ static PLACES_THROUGH: AtomicBool = AtomicBool::new(true);
 /// each turn. (The first of them alone, always the same, would keep those
 /// behind them from places they fit in.)
 fn looks_in_turn(index: u32, turn: u32, parts: u32) -> bool {
-    let mixed = |n: u32| n.wrapping_mul(0x9e37_79b1) >> 12;
+    // (MurmurHash3's last step: neighbours and every so many in a row fall
+    // evenly, whatever the parts.)
+    let mixed = |n: u32| {
+        let n = (n ^ n >> 16).wrapping_mul(0x85eb_ca6b);
+        let n = (n ^ n >> 13).wrapping_mul(0xc2b2_ae35);
+        n ^ n >> 16
+    };
     parts <= 1 || mixed(index) % parts == mixed(turn) % parts
 }
 
@@ -3618,7 +3624,9 @@ impl State {
         // Textures of this pass that found no place: past these the rest
         // are held without looking for one.
         let mut no_place = 0;
-        const NO_PLACE_MOST: u32 = 128;
+        // (Twice the looks a pass is cut to below, so that the slots of one
+        // turn never outnumber it by much and keep the last of them out.)
+        const NO_PLACE_MOST: u32 = 256;
         static PLACES_TURN: AtomicU32 = AtomicU32::new(0);
         let turn = PLACES_TURN.load(Ordering::Relaxed);
         before(0, || {
@@ -3767,7 +3775,7 @@ impl State {
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
         let looked_for_places = places;
-        let parts = (on_time as u32).min(1024).div_ceil(NO_PLACE_MOST);
+        let parts = (on_time as u32).min(1024).div_ceil(NO_PLACE_MOST / 2);
         let mut behind = due.len();
         // (As many as were asked for: there may be more.)
         let all_due = behind < 4096;
