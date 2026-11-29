@@ -1141,9 +1141,6 @@ mod tests {
         assert!(matches!(bad.made.get(), Some(None)));
     }
 
-    /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
-    /// is never queued, so never made: it is counted as left out, and named so, not as
-    /// "being made" (some 630 indirect dispatches a frame were, in every gameplay frame).
     /// Why a pipeline has no host pipeline, for the lines that name drops.
     #[test]
     fn a_pipeline_that_is_not_made_says_why() {
@@ -1165,6 +1162,9 @@ mod tests {
         assert_eq!((unmade(&panicked), unmade_more(&panicked)), (Some(Why::Refused), "its making panicked".to_owned()));
     }
 
+    /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
+    /// is never queued, so never made: it is counted as left out, and named so, not as
+    /// "being made" (some 630 indirect dispatches a frame were, in every gameplay frame).
     #[test]
     fn pipelines_left_out_are_counted_and_never_queued() {
         let mut p = Pending::new(Vec::new(), None);
