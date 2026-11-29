@@ -123,6 +123,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            #[cfg(windows)]
+            if prebuilt_check::on() {
+                prebuilt_check::came(bytes);
+            }
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -965,6 +969,8 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 mod library;
+#[cfg(windows)]
+pub(crate) mod prebuilt_check;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]

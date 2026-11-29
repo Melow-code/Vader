@@ -11375,6 +11375,7 @@ impl Meter {
             );
             crate::drops::line(frames);
             crate::copytop::line(frames);
+            crate::pipeline::prebuilt_check::line();
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
