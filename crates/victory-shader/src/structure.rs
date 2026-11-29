@@ -143,13 +143,14 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        // (a condition over many compares has 100,000 nodes and more)
+        let mut seen: HashSet<Bool, BuildHasherDefault<Fx>> = HashSet::default();
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
             if !vars.contains(&v) {
                 vars.push(v);
             }
@@ -216,6 +217,10 @@ impl Bools {
 
         let mut pending: Vec<Branch> = Vec::new();
         'descend: loop {
+            // (the caller fails: no use in the rest, which can take minutes)
+            if self.overflow {
+                return Bool::FALSE;
+            }
             let Some(mut result) = self.known_ite(f, g, h) else {
                 let top = |b: Bool| self.nodes[b.0 as usize].0;
                 let variable = top(f).min(top(g)).min(top(h));
