@@ -179,7 +179,7 @@ pub fn run(
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)
-            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+            .map_err(|e| if build.is_some() { e } else { e.context(changed_copy(exe)) })?;
         // The display mode reported to the title stays the 3840x2160 default
         // (`dxgi::display_size`), as on Series S: the output is 1440p from the
         // title's own settings (`native_1440p::prepare`).
@@ -352,6 +352,9 @@ pub fn run(
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &watched };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
+        show_keys_in_prompts(&image, build);
+    }
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
@@ -398,6 +401,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+    unsafe { victory_hle::mousehook::install(image.base()) };
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -418,6 +423,39 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Key caps of the running layout in the title's prompts, where the start
+/// plays with the keyboard and mouse (`gameinput::key_prompts`); otherwise
+/// nothing of the title is touched.
+#[cfg(windows)]
+fn show_keys_in_prompts(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    use victory_hle::modules::gameinput;
+    let variants = match gameinput::key_prompts() {
+        Ok(variants) => variants,
+        Err(why) => {
+            println!("prompts        gamepad pictures: {why}");
+            return;
+        }
+    };
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        return;
+    };
+    let sets = variants.len();
+    let caps = victory_game::prompts::hook::KeyCaps {
+        variants,
+        pick: gameinput::key_prompt_set,
+    };
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts, caps) } {
+        Ok(()) => println!("prompts        keyboard keys: hook placed ({sets} set(s) of keys)"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
