@@ -1865,7 +1865,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && !crate::pool::places::active() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1908,6 +1908,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             },
         };
         let Some(texture) = texture else {
+            // (No place in a block now is no refusal by the host.)
+            if crate::pool::places::active() {
+                return None;
+            }
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -2400,6 +2404,27 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
         ]
         .map(|bytes| bytes >> 20),
     )
+}
+
+/// Whether textures of the queue may be placed in what is free inside blocks
+/// now that [`room`] says no ([`crate::pool::places`]): up to 4 % of the
+/// budget past the line, as [`room`] weighs it, which is short of where
+/// [`let_go_idle`] begins to take copies idle 1.5 s instead of 5 s
+/// (`crate::host::vram_keep_below`).
+#[cfg(windows)]
+pub(crate) fn places_open(memory: Option<[u64; 4]>) -> bool {
+    if !crate::pool::places::on() || texture_budget_limit().is_some() {
+        return false;
+    }
+    let Some([budget, used, ..]) = memory else { return false };
+    let weighed =
+        used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    places_below(budget, weighed, room_line(budget))
+}
+
+#[cfg(any(windows, test))]
+fn places_below(budget: u64, weighed: u64, line: u64) -> bool {
+    weighed < line + budget / 100 * 4
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3630,6 +3655,51 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// What [`place_copy`] came to.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PlaceCopy {
+    /// The host copy is there, with the level asked for.
+    There,
+    /// It was made in a place of a block.
+    Made,
+    /// No place for it now.
+    Short,
+    /// Not for this way: the queue's rule decides.
+    Other,
+}
+
+/// For a texture the title fills, viewed from level `first`, with the card at
+/// the queue's line: its host copy, as it is or made in a place that is free
+/// in a block there is ([`crate::pool::places`]; the caller's scope). A copy
+/// with fewer levels is not replaced here: it goes on being shown.
+#[cfg(windows)]
+pub(crate) fn place_copy(this: This, first: u32, scope: &crate::pool::places::Scope) -> PlaceCopy {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !title_fills(this) || crate::tiles::wanted() {
+        return PlaceCopy::Other;
+    }
+    let r = resource(this);
+    {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, _)) = made.as_ref() {
+            let has = host.tiled.is_none() && (host.base == 0 || host.base <= base_level(&r.desc, first));
+            return if has { PlaceCopy::There } else { PlaceCopy::Other };
+        }
+        if r.host.refused.load(Relaxed) {
+            return PlaceCopy::Other;
+        }
+        if r.host.placed.load(Relaxed) && held_only() {
+            r.host.wanted.fetch_min(first, Relaxed);
+        }
+    }
+    match hosted(this, true) {
+        Some(_) => PlaceCopy::Made,
+        None if scope.short() => PlaceCopy::Short,
+        None => PlaceCopy::Other,
+    }
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
@@ -3772,6 +3842,12 @@ fn host_texture_as(
             });
             return Some((t, true));
         }
+    }
+    // Only a place in a block there is will do for this thread now: nothing
+    // of its own is made for it.
+    if crate::pool::places::active() {
+        crate::pool::places::mark_short();
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -6170,6 +6246,22 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(under_line(line, 12_000 * MIB, 256 * MIB));
         assert!(!under_line(line, 13_300 * MIB, 64 * MIB));
         assert!(!under_line(0, 0, 1));
+    }
+
+    /// Places in blocks are used a little past the line, and never where the
+    /// sweep would begin to take copies idle for 1.5 s.
+    #[test]
+    fn places_stop_short_of_the_sweeps_short_band() {
+        const MIB: u64 = 1 << 20;
+        let budget = 10_019 * MIB;
+        let line = line_for(budget);
+        // The end of the log of run 2: 9,248 MB weighed.
+        assert!(places_below(budget, 9_248 * MIB, line));
+        for weighed in (0..12_000).map(|mb| mb * MIB) {
+            if places_below(budget, weighed, line) {
+                assert_ne!(crate::host::vram_keep_below(budget, weighed, line).0, 1_500, "{weighed}");
+            }
+        }
     }
 
     /// The room kept for render targets goes once the world's targets are

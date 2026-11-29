@@ -10936,6 +10936,17 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < effective { "room" } else { "no room, new textures wait" }
                     );
+                    let [free, wide, empty, resting] = crate::pool::places::census().map(|b| b >> 20);
+                    let [placed, bytes, none] = crate::pool::places::placed();
+                    let [made, there] = crate::draw::HEAP_TEXTURES_PLACED.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "the free part of the texture blocks: {free} MB in blocks with textures in them ({wide} MB of it in ranges of 1 MiB and \
+                         more), {empty} MB in blocks with nothing in them, {resting} MB resting; since the start with the card at its line \
+                         (VICTORY_TEXTURE_PLACES={}): {placed} textures cut from blocks there were ({} MB), {none} found no place, {made} \
+                         slots served so and {there} whose texture was there",
+                        u8::from(crate::pool::places::on()),
+                        bytes >> 20,
+                    );
                 }
                 // What the sweep let go to keep that room (`crate::resource::let_go_idle`).
                 {

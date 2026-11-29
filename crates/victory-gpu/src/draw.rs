@@ -965,6 +965,41 @@ mod heap_range_tests {
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+/// Slots served with the card at its line because their texture was cut from
+/// a place in a block there is, and because its host copy was there already,
+/// since the start ([`crate::pool::places`]).
+pub(crate) static HEAP_TEXTURES_PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether pieces of the texture blocks came free since this last said so,
+/// at most once a second: slots held for want of a place are looked at again.
+fn places_news() -> bool {
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms();
+    let since = LAST[0].load(Ordering::Relaxed);
+    if now < since + 1000 || LAST[0].compare_exchange(since, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return false;
+    }
+    let freed = crate::pool::places::freed();
+    LAST[1].swap(freed, Ordering::Relaxed) != freed
+}
+
+/// [`crate::resource::place_copy`] of the texture view a slot holds.
+fn place_slot(held: Option<&View>, scope: &crate::pool::places::Scope) -> crate::resource::PlaceCopy {
+    match held {
+        Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            match crate::resource::texture_at(address, resource) {
+                Some(this) => crate::resource::place_copy(this, crate::resource::first_mip(desc), scope),
+                None => crate::resource::PlaceCopy::Other,
+            }
+        }
+        Some(View::Shader(object, _)) if crate::resource::buffer_bytes(*object as This).is_none() => {
+            crate::resource::place_copy(*object as This, 0, scope)
+        }
+        _ => crate::resource::PlaceCopy::Other,
+    }
+}
+
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3556,10 +3591,22 @@ impl State {
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
+        // With the card at the line: textures that fit in what is free
+        // inside the blocks there are (`crate::pool::places`). Not for a
+        // bake, which reads them in the draw that is being recorded.
+        let mut places = !room
+            && !baking
+            && sync.is_none()
+            && PASS_BUDGET.get().is_none_or(|(_, _, bake)| !bake)
+            && crate::resource::places_open(memory);
+        // Textures of this pass that found no place: past these the rest
+        // are held without looking for one.
+        let mut no_place = 0;
+        const NO_PLACE_MOST: u32 = 256;
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
-            if room {
+            if room || (places && places_news()) {
                 host.texture_slots_room(frame);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
@@ -3833,6 +3880,7 @@ impl State {
                 tells.tell(index, write, Told::Done(None));
                 continue;
             }
+            let mut scope: Option<crate::pool::places::Scope> = None;
             // From here on a host texture is made: not without room. The
             // slot stays due.
             // Not so a slot already made from this very view: its host
@@ -3849,7 +3897,27 @@ impl State {
             if !room {
                 let made = rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 let has_its_texture = reupload_when_full() && made;
-                if !has_its_texture {
+                // (Told to the rest of this slot's turn: what is made in it
+                // is cut from a place there is, or not made.)
+                if !has_its_texture && places && no_place < NO_PLACE_MOST {
+                    scope = Some(crate::pool::places::Scope::enter());
+                }
+                let way = scope.as_ref().map(|scope| rest(6, || place_slot(held.as_ref(), scope)));
+                if way == Some(crate::resource::PlaceCopy::Short) {
+                    no_place += 1;
+                }
+                let placed_there = matches!(
+                    way,
+                    Some(crate::resource::PlaceCopy::There | crate::resource::PlaceCopy::Made)
+                );
+                if placed_there {
+                    HEAP_TEXTURES_PLACED[usize::from(way == Some(crate::resource::PlaceCopy::There))]
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // Admitted below, it is made as any other.
+                    scope = None;
+                }
+                if !has_its_texture && !placed_there {
                     // A slot with no host texture at all is the black face:
                     // `reupload_when_full` cannot help it. Admit a bounded
                     // number of first uploads just over the line, up to the
@@ -3887,7 +3955,7 @@ impl State {
                             "a first host texture was admitted just over the room line (black face fix)"
                         );
                     }
-                } else {
+                } else if has_its_texture {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(500) {
                         tracing::info!(
@@ -3959,6 +4027,16 @@ impl State {
                 }
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
+            // Its place went between the look and here (another thread let
+            // the copy go): held, as one that found none.
+            if texture.is_none() && scope.as_ref().is_some_and(crate::pool::places::Scope::short) {
+                no_place += 1;
+                refused += 1;
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                continue;
+            }
+            drop(scope);
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -4136,9 +4214,15 @@ impl State {
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if first_upload || (room && since_asked >= 32 << 20) {
+            if first_upload || ((room || places) && since_asked >= 32 << 20) {
                 since_asked = 0;
-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                let memory = crate::host::host().and_then(|h| h.video_memory());
+                if first_upload || room {
+                    room = rest(6, || crate::resource::room(memory));
+                }
+                if places {
+                    places = rest(6, || crate::resource::places_open(memory));
+                }
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

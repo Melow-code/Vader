@@ -243,6 +243,8 @@ struct Pool<B> {
     spare: usize,
     most: usize,
     retry_growth_at: u64,
+    /// Bytes of pieces that came free since the start ([`places::freed`]).
+    freed: u64,
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
@@ -250,7 +252,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, making_ahead: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, freed: 0, making_ahead: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -419,6 +421,7 @@ impl<B: Clone> Pool<B> {
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 self.free_bytes += piece.len;
+                self.freed += piece.len;
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -1039,8 +1042,9 @@ pub(crate) unsafe fn texture(
     } else {
         0
     };
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = take_from(&TEXTURES, info.SizeInBytes, info.Alignment.max(1), Ripe::now, || {
+    let block = || {
+        #[cfg(test)]
+        places_tests::BLOCKS_MADE.set(places_tests::BLOCKS_MADE.get() + 1);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -1060,7 +1064,14 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    };
+    let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = if places::active() {
+        places::take_there(&TEXTURES, len, align, Ripe::now())?
+    } else {
+        take_from(&TEXTURES, len, align, Ripe::now, block)?
+    };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1863,5 +1874,9 @@ mod tests {
     }
 }
 
+pub(crate) mod places;
+
+#[cfg(all(test, windows))]
+mod places_tests;
 #[cfg(all(test, windows))]
 mod review_geom;
