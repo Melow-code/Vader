@@ -1238,3 +1238,16 @@ fn a_count_of_exec_before_a_cmpx_is_of_the_lanes_before_it() {
         [t, t + 2 + if t < s0 { 40 } else { 0 }, t + 3, t + 4, 1, 2]
     });
 }
+
+/// The first lane where EXEC is empty is lane 0.
+#[test]
+fn the_first_lane_of_an_empty_exec_is_lane_0() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_lt_u32", sgpr(0), 0);
+    c.a.vop1("v_readfirstlane_b32", 12, vgpr(1));
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[63], [40], [3]], |&[s0], t| {
+        [t + 1, t + 2, t + 3, t + 4, if s0 >= 63 { 1 } else { s0 + 2 }, 2]
+    });
+}

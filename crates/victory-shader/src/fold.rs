@@ -1058,6 +1058,9 @@ impl Fold<'_> {
                 self.out.based(0, nb);
                 self.out.vop1("v_readfirstlane_b32", t1, vgpr(reg));
                 self.save(live);
+                // (EXEC 0: the console reads lane 0)
+                self.out.sopc("s_cmp_lg_u32", sgpr(e + 1), int(0));
+                self.out.sop2("s_cselect_b32", t1, sgpr(t1), sgpr(t0));
                 self.out.sopc("s_cmp_lg_u32", sgpr(e), int(0));
                 self.out.sop2("s_cselect_b32", d, sgpr(t0), sgpr(t1));
                 self.restore(live);
