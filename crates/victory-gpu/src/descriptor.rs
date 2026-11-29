@@ -1634,6 +1634,15 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Tests: the slot at `handle` waits for `resource` as [`mirror`] would have
+/// it, and whether that making is to be seen to (or has been).
+#[cfg(all(windows, test))]
+pub(crate) fn waits_and_is_seen_to(resource: usize, handle: u64) -> bool {
+    wait_for(resource, handle);
+    let noted = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()).contains(&resource);
+    noted || !WAITING.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&resource)
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.

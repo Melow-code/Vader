@@ -4746,6 +4746,39 @@ mod tests {
         assert_eq!(targets_kept(8192 * MIB, 2048 * MIB, 20_000, 20_000), 0);
     }
 
+    /// A slot written with a view of a small unordered-access texture is
+    /// made when the next submission runs, also if another thread made the
+    /// texture between the look at it and the note (the copy is there and its
+    /// making has been taken by then).
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_of_a_texture_made_meanwhile_is_seen_to() {
+        if crate::host::host().is_none() || !lazy() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let make = |flags| {
+            let desc = ResourceDesc { flags, ..texture(64, 64, 57, 1) };
+            let mut made = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x8, null.cast(), &RESOURCE_IIDS[0], &mut made), S_OK);
+            made
+        };
+        // Not made yet: made by the write of its view.
+        let table = make(0x4);
+        assert!(host_waits(table));
+        assert!(crate::descriptor::waits_and_is_seen_to(table as usize, 0x10));
+        assert!(!host_waits(table));
+        // Made, and that making taken, before the slot was noted.
+        let table = make(0x4);
+        assert!(host_copy(table).is_some());
+        crate::descriptor::make_waiting();
+        assert!(crate::descriptor::waits_and_is_seen_to(table as usize, 0x10));
+        // A target waits for the list that binds it.
+        let target = make(0x5);
+        assert!(!crate::descriptor::waits_and_is_seen_to(target as usize, 0x10));
+        assert!(host_waits(target));
+    }
+
     /// All the levels, slices and samples of a texture count against the
     /// size, a format of no known size and the sum never wrap past it.
     #[test]
