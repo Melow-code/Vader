@@ -1369,6 +1369,8 @@ struct Hosted {
     /// had): asked for again on a use after [`NO_ROOM_AGAIN_MS`]
     /// ([`NoTexture::ForNow`]).
     no_room: std::sync::atomic::AtomicU64,
+    /// How often in a row the card had none ([`no_room_wait_ms`]).
+    no_room_times: std::sync::atomic::AtomicU32,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1878,7 +1880,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The card had no room for it a moment ago: not asked again on every
         // use. (A place in a block there is takes no room: that is asked.)
         let no_room = r.host.no_room.load(Relaxed);
-        if no_room != 0 && !crate::pool::places::active() && !crate::host::long_ago(no_room, NO_ROOM_AGAIN_MS, 0) {
+        if no_room != 0
+            && !crate::pool::places::active()
+            && (!crate::host::long_ago(no_room, no_room_wait_ms(r.host.no_room_times.load(Relaxed)), 0)
+                || no_room_pause(NO_ROOM_LAST.load(Relaxed), crate::host::coarse_ms()))
+        {
             return None;
         }
         let clear = r
@@ -1949,6 +1955,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // run (a placed texture's resource stays for the run).
             Err(NoTexture::ForNow) if no_room_again() => {
                 r.host.no_room.store(crate::host::moment().max(1), Relaxed);
+                r.host.no_room_times.fetch_add(1, Relaxed);
+                NO_ROOM_LAST.store(crate::host::coarse_ms().max(1), Relaxed);
                 NOT_MADE_FOR_NOW.fetch_add(1, Relaxed);
                 return None;
             }
@@ -1958,6 +1966,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         };
         if r.host.no_room.swap(0, Relaxed) != 0 {
+            r.host.no_room_times.store(0, Relaxed);
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
         r.host.twin_tried.store(false, Relaxed);
@@ -3921,8 +3930,29 @@ enum NoTexture {
 
 /// How long a texture the card had no room for waits before it is asked for
 /// again ([`Hosted::no_room`]): each ask is a `CreateCommittedResource`.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const NO_ROOM_AGAIN_MS: u64 = 1000;
+
+/// The wait after `times` failures in a row: twice as long each time, 32
+/// seconds at most. A failure stops every upload for half a second
+/// (`crate::residency::allocation_error`): one texture the card can never
+/// hold, asked for each second, took half of all the time there is for them.
+#[cfg(any(windows, test))]
+fn no_room_wait_ms(times: u32) -> u64 {
+    NO_ROOM_AGAIN_MS << times.saturating_sub(1).min(5)
+}
+
+/// When a texture last found no room (`crate::host::coarse_ms`; 0: never).
+#[cfg(windows)]
+static NO_ROOM_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether those that wait for room are not asked for at `now`, half a
+/// second after one found none at `last`: thousands waiting would each make
+/// a creation fail in the same frame.
+#[cfg(any(windows, test))]
+fn no_room_pause(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < 500
+}
 
 /// Whether a texture the card had no room for is asked for again
 /// (`VICTORY_NO_ROOM_AGAIN=0`: refused for the run, as before).
@@ -4286,6 +4316,7 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             no_room: std::sync::atomic::AtomicU64::new(0),
+            no_room_times: std::sync::atomic::AtomicU32::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),

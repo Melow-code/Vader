@@ -252,3 +252,34 @@ fn the_sweeps_cursor_never_stays_past_the_end() {
     assert_eq!(sweep_batch(&all, 0, usize::MAX, true).count(), all.len());
     assert_eq!(sweep_batch(&all, 0, 0, true).count(), 0);
 }
+
+/// One asked for in vain several times waits longer each time, and is made on
+/// the first use after that; then it counts anew.
+#[test]
+fn a_texture_asked_for_in_vain_waits_longer() {
+    use std::sync::atomic::Ordering::Relaxed;
+    assert_eq!([0, 1, 2, 3, 6, 7, u32::MAX].map(no_room_wait_ms), [1000, 1000, 2000, 4000, 32_000, 32_000, 32_000]);
+    if crate::host::host().is_none() {
+        return;
+    }
+    let this = made(&desc(3, (4, 4, 1), 28, 1, 1, 0), 0);
+    let r = resource(this);
+    *r.host.made.lock().unwrap() = None;
+    r.host.no_room.store(crate::host::moment().max(1), Relaxed);
+    r.host.no_room_times.store(2, Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    assert!(hosted(this, true).is_none(), "asked again after a second although it failed twice");
+    assert!(waits_for_room(this));
+    std::thread::sleep(std::time::Duration::from_millis(1700));
+    assert!(hosted(this, true).is_some());
+    assert_eq!((r.host.no_room.load(Relaxed), r.host.no_room_times.load(Relaxed)), (0, 0));
+    resource_release(this);
+}
+
+/// Those that wait are not asked for within half a second of a failure.
+#[test]
+fn a_failure_pauses_every_ask_for_room() {
+    assert!(!no_room_pause(0, 100));
+    assert!(no_room_pause(1_000, 1_000) && no_room_pause(1_000, 1_499));
+    assert!(!no_room_pause(1_000, 1_500));
+}
