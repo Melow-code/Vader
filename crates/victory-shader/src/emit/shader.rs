@@ -549,7 +549,9 @@ impl Shader {
         let block = self.entry;
         let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, no, no]);
         let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RAW_BUFFERS | flags::RESOURCE_HEAP;
+        // (Not `RAW_BUFFERS`: the validator counts declared ranges for that,
+        // not views picked from the heap.)
+        self.flags |= flags::RESOURCE_HEAP;
         self.feedback = Some(h);
         h
     }
