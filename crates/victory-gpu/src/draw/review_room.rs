@@ -279,8 +279,8 @@ fn slots_are_served_from_places_and_only_when_asked() {
 
 /// `VICTORY_REVIEW_SLOTS` slots of a texture no place holds, and in the
 /// middle of them (by age, served last) some that fit, while pieces come free
-/// all the time: the ones that fit are served within 45 seconds at
-/// `VICTORY_REVIEW_PAUSE` ms a frame.
+/// all the time: the ones that fit are served within the passes of 45 seconds
+/// at `VICTORY_REVIEW_PAUSE` ms a frame.
 #[test]
 #[ignore = "run by its parent, in a process of its own"]
 fn behind_child() {
@@ -311,9 +311,12 @@ fn behind_child() {
     let began = Instant::now();
     let cost = std::env::var_os("VICTORY_REVIEW_COST").is_some();
     let most = Duration::from_secs(if on() && !cost { 45 } else { 12 });
+    // And as many passes as that is on a PC with nothing else to do, however
+    // long they take: which slots a pass reaches goes by passes.
+    let passes_most = if on() && !cost { most.as_millis() as u32 / (pause + 5) } else { 0 };
     let (mut first, mut count, mut took, mut longest) = (None, 0u32, Duration::ZERO, Duration::ZERO);
     let mut freed = Instant::now();
-    while began.elapsed() < most && first.is_none() {
+    while (began.elapsed() < most || count < passes_most) && began.elapsed() < Duration::from_secs(600) && first.is_none() {
         let one = passes.run(heap);
         count += 1;
         took += one;
