@@ -281,7 +281,9 @@ fn recycled_child() {
     let gone = rig.image;
     slot::<extern "system" fn(This) -> u32>(gone, 0x10)(gone);
     let mut made = Vec::new();
-    while made.last() != Some(&gone) && made.len() < 256 {
+    // (Windows's heap hands free blocks of one size out at random: until they
+    // are all taken.)
+    while made.last() != Some(&gone) && made.len() < 20_000 {
         made.push(other());
     }
     assert_eq!(made.last(), Some(&gone), "no texture came to lie at the released one's address");
