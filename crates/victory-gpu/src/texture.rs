@@ -698,8 +698,14 @@ static COPY_ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(
 
 /// The title records a copy or resolve into `resource` ([`COPY_ASKED`]);
 /// buffers are left out.
+/// Off unless `VICTORY_COPY_ASKED=1`: the check at submission
+/// ([`prelude_recheck`]) covers the uploads the game's settings make
+/// (`VICTORY_PRELUDE_UPLOADS=1`), and this one also holds back a list that
+/// samples the texture before the copy, which then shows it unfilled.
 pub(crate) fn copy_asked(resource: This) {
-    if crate::resource::texture_memory(resource).is_some() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| cfg!(test) || std::env::var_os("VICTORY_COPY_ASKED").is_some_and(|v| v == "1"));
+    if on && crate::resource::texture_memory(resource).is_some() {
         note_copy_asked(resource as usize);
     }
 }
