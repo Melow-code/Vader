@@ -1420,3 +1420,32 @@ fn a_lane_write_behind_a_skip_left_out_is_known() {
     assert!(p.idle.is_empty());
     assert_eq!(crate::ir::without_skips(&p, false).expect("the skip is left out").idle.len(), 1);
 }
+
+/// A mask's dword that only a join of joins reads is the number it is, not a zero.
+#[test]
+fn a_masks_dword_through_two_joins_is_its_number() {
+    let mut c = first_four();
+    c.a.vop3("v_mbcnt_lo_u32_b32", 3, 0, &[int(-1), int(0)]);
+    c.a.vop3("v_cmp_lt_u32", 20, 0, &[sgpr(0), vgpr(0)]);
+    c.a.sopc("s_cmp_eq_u32", sgpr(1), int(7));
+    c.branch("s_cbranch_scc1", "a");
+    c.a.sopc("s_cmp_eq_u32", sgpr(2), int(9));
+    c.branch("s_cbranch_scc1", "b");
+    c.a.sopc("s_cmp_eq_u32", sgpr(3), int(1));
+    c.a.sop2("s_cselect_b32", 12, sgpr(21), int(-11));
+    c.label("b");
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("a");
+    check_translated(c, &[[45, 0, 0, 1], [3, 0, 0, 0], [45, 7, 0, 1], [45, 0, 9, 1]], |&[s0, s1, s2, s3], t| {
+        let high = (32..64).filter(|&l| s0 < l).fold(0u32, |m, l| m | 1 << (l - 32));
+        let joined = s1 == 7 || s2 == 9;
+        [
+            t + 1,
+            t + 2 + if s1 == 7 { 0 } else { 40 },
+            t.min(32),
+            t + 4,
+            if joined { 1 } else if s3 == 1 { high } else { -11i32 as u32 },
+            2,
+        ]
+    });
+}

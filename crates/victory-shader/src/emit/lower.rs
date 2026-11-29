@@ -15097,7 +15097,9 @@ impl<'a> Lower<'a> {
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some())
+            // (a folded program has other forms behind it: no silent zero)
+            || FOLDED.get();
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
