@@ -2453,10 +2453,58 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
     Some((at as u64, len as u64))
 }
 
+/// How many more places of a texture's memory [`fingerprint`] reads, 256
+/// bytes each, spread over its 64 KiB steps (`VICTORY_HEAP_PRINT_SPREAD=
+/// <places>`, `1`: 64; unset or 0: none, as before).
+///
+/// Its three windows are 48 KiB of a texture: of one of 2 MiB with all its
+/// levels the smallest levels, and the largest twice. The level between them
+/// and most of the largest are never looked at: what the title writes there
+/// after the upload, with nothing to tell of it, stays as it was on the card,
+/// zeros or another texture's bytes, in the square tiles the console lays a
+/// texture out in. (The larger the texture, the more of it: a head's before
+/// a hand's.)
+///
+/// Off unless asked for: not looked at in the title. A look then makes up to
+/// that many more calls into the kernel, and a texture the title keeps
+/// painting between the windows goes up again at every look.
+fn print_spread() -> usize {
+    static SPREAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SPREAD.get_or_init(|| spread_of(std::env::var("VICTORY_HEAP_PRINT_SPREAD").ok().as_deref()))
+}
+
+/// [`print_spread`] as the variable says it.
+fn spread_of(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(1) => 64,
+        Some(places) => places.min(1024),
+        None => 0,
+    }
+}
+
+/// Bytes a spread place reads, and the step the places lie in.
+const SPREAD_BYTES: usize = 256;
+const SPREAD_STEP: usize = 64 << 10;
+
+/// Where the spread places of `len` bytes lie: the middle of each whole
+/// 64 KiB step, or of `most` steps at even distances where there are more.
+fn spread_places(len: usize, most: usize) -> impl Iterator<Item = usize> {
+    let steps = len / SPREAD_STEP;
+    let places = steps.min(most);
+    (0..places).map(move |i| i * steps / places * SPREAD_STEP + SPREAD_STEP / 2)
+}
+
+/// Whether two fingerprints of one texture differ in what the spread places
+/// read alone: a change the three windows did not see.
+pub(crate) fn spread_alone(now: u64, then: u64) -> bool {
+    print_spread() != 0 && now as u32 == then as u32 && now >> 32 != then >> 32
+}
+
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
-/// (a texture streams in whole mips; the small ones lie first). Read
-/// through the kernel, so pages not there count as zeros.
+/// (a texture streams in whole mips; the small ones lie first), and of the
+/// spread places if asked for ([`print_spread`]). Read through the kernel,
+/// so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2464,7 +2512,7 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         read.resize(3 * FINGERPRINT_WINDOW, 0);
-        fingerprint_by(len as usize, |from, bytes| {
+        fingerprint_by(len as usize, print_spread(), |from, bytes| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             digest(&read[..bytes]).0
@@ -2474,26 +2522,80 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 
 /// The [`fingerprint`] of title memory that held `bytes`.
 pub(crate) fn fingerprint_of(bytes: &[u8]) -> u64 {
-    fingerprint_by(bytes.len(), |from, len| digest(&bytes[from..from + len]).0)
+    fingerprint_by(bytes.len(), print_spread(), |from, len| digest(&bytes[from..from + len]).0)
 }
 
 const FINGERPRINT_WINDOW: usize = 16 << 10;
 
 /// [`fingerprint`] of `len` bytes, the digest of those from an offset on as
-/// `digest` (offset, bytes) says.
-fn fingerprint_by(len: usize, mut digest: impl FnMut(usize, usize) -> u128) -> u64 {
+/// `digest` (offset, bytes) says. With up to `spread` spread places the low
+/// half is the three windows' and the high half the places'
+/// ([`spread_alone`]).
+fn fingerprint_by(len: usize, spread: usize, mut digest: impl FnMut(usize, usize) -> u128) -> u64 {
     const WINDOW: usize = FINGERPRINT_WINDOW;
-    let mut print = 0u128;
-    let mut take = |from: usize, bytes: usize| print = print.rotate_left(37) ^ digest(from, bytes);
+    let mut take = |print: u128, from: usize, bytes: usize| print.rotate_left(37) ^ digest(from, bytes);
+    let fold = |print: u128| print as u64 ^ (print >> 64) as u64;
     if len <= 3 * WINDOW {
-        take(0, len);
-    } else {
-        take(0, WINDOW);
-        take((len / 2) & !0xfff, WINDOW);
-        take(len - WINDOW, WINDOW);
+        return fold(take(0, 0, len)) | 1;
     }
-    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    let mut print = take(0, 0, WINDOW);
+    print = take(print, (len / 2) & !0xfff, WINDOW);
+    print = take(print, len - WINDOW, WINDOW);
+    if spread == 0 {
+        return fold(print) | 1;
+    }
+    let wide = spread_places(len, spread).fold(0, |wide, from| take(wide, from, SPREAD_BYTES));
+    (fold(print) & 0xffff_ffff | fold(wide) << 32) | 1
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::*;
+
+    fn print(bytes: &[u8], spread: usize) -> u64 {
+        fingerprint_by(bytes.len(), spread, |from, len| digest(&bytes[from..from + len]).0)
+    }
+
+    #[test]
+    fn the_spread_is_what_the_variable_says() {
+        for (value, places) in [(None, 0), (Some("0"), 0), (Some("1"), 64), (Some(" 7 "), 7), (Some("9999"), 1024), (Some("x"), 0)] {
+            assert_eq!(spread_of(value), places, "{value:?}");
+        }
+    }
+
+    /// The places lie in different steps, in bounds, over the whole span.
+    #[test]
+    fn spread_places_cover_the_texture() {
+        for (len, most) in [(0, 64), (SPREAD_STEP - 1, 64), (SPREAD_STEP, 64), (2 << 20, 64), (2 << 20, 5), (16 << 20, 64)] {
+            let places: Vec<usize> = spread_places(len, most).collect();
+            assert_eq!(places.len(), (len / SPREAD_STEP).min(most));
+            assert!(places.windows(2).all(|w| w[0] / SPREAD_STEP < w[1] / SPREAD_STEP));
+            assert!(places.iter().all(|at| at + SPREAD_BYTES <= len));
+            if let Some(last) = places.last() {
+                assert!(len - last <= 2 * len / places.len().max(1) + SPREAD_STEP, "{len} {most}");
+            }
+        }
+    }
+
+    /// A change between the three windows is seen by the spread places
+    /// alone; without them the fingerprint is what it was.
+    #[test]
+    fn a_change_between_the_windows_is_seen_by_the_spread_places() {
+        let before: Vec<u8> = (0..2usize << 20).map(|i| ((i * 7) >> 3) as u8).collect();
+        let mut after = before.clone();
+        after[10 * SPREAD_STEP..11 * SPREAD_STEP].fill(0xee);
+        assert_eq!(print(&before, 0), print(&after, 0), "the windows do not read there");
+        let (a, b) = (print(&before, 64), print(&after, 64));
+        assert_ne!(a, b);
+        assert_eq!(a as u32, b as u32, "the windows' half");
+        assert_eq!(a as u32, print(&before, 0) as u32 | 1, "the same windows with the places and without");
+        // What the windows see is in their half, and all of a small texture.
+        after = before.clone();
+        after[3] ^= 1;
+        assert_ne!(print(&before, 64) as u32, print(&after, 64) as u32);
+        let small = &before[..48 << 10];
+        assert_eq!(print(small, 64), print(small, 0));
+    }
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its

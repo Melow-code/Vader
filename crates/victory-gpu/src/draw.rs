@@ -3891,6 +3891,7 @@ impl State {
                         bytes = len,
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks = look,
+                        spread_alone = crate::texture::spread_alone(looked, print),
                         changed = n + 1,
                         "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     );
