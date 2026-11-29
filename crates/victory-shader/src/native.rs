@@ -859,7 +859,7 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -890,7 +890,7 @@ mod tests {
     }
 
     /// FSSM blob with `programs` as (stage, code) pairs.
-    fn fssm(programs: &[(HwStage, &[u8])]) -> Vec<u8> {
+    pub(crate) fn fssm(programs: &[(HwStage, &[u8])]) -> Vec<u8> {
         let mut payload = GRAPHICS_SLOT_COUNT.to_le_bytes().to_vec();
         payload.resize(slot(HwStage::Cs) + 8, 0);
         for (_, at) in SLOTS {
@@ -918,7 +918,7 @@ mod tests {
         out
     }
 
-    fn xbch(unpacked: &[u8]) -> Vec<u8> {
+    pub(crate) fn xbch(unpacked: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; zlib_rs::compress_bound(unpacked.len())];
         let (stream, rc) =
             zlib_rs::compress_slice(&mut buf, unpacked, zlib_rs::DeflateConfig::new(6));
@@ -932,7 +932,7 @@ mod tests {
     }
 
     /// `DXIL` part data: program header, XDAT index, then the blobs.
-    fn part(blobs: &[(u32, &[u8])]) -> Vec<u8> {
+    pub(crate) fn part(blobs: &[(u32, &[u8])]) -> Vec<u8> {
         let mut out = vec![0u8; XDAT_OFFSET];
         out.extend_from_slice(b"XDAT");
         out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());

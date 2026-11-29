@@ -4245,3 +4245,128 @@ mod tests {
         assert_eq!(native.buttons, A);
     }
 }
+
+#[cfg(test)]
+mod review_neo147 {
+    //! Review of work/vader-neo147: with `VICTORY_NATIVE_MOUSE` unset the pads
+    //! are what they were at 889501b2f.
+    use super::*;
+
+    /// `fallback_with` at 889501b2f, word for word.
+    fn before(keys: &[KeyState], given: &[(u8, PadKey)]) -> PadState {
+        let placed = |vk: u8| keys.iter().any(|k| pad_key(k) == vk);
+        let held = |vk: u8| {
+            keys.iter().any(|k| match pad_key(k) {
+                0 => k.virtual_key == vk,
+                place => place == vk,
+            })
+        };
+        let on = |vk: u8| {
+            if placed(vk) && !given.iter().any(|(k, _)| *k == vk) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        const BUTTONS: [(u8, u32); 14] = [
+            (0x1B, MENU),
+            (0x09, VIEW),
+            (0x0D, A),
+            (0x08, B),
+            (b'X', X),
+            (b'Y', Y),
+            (0x26, UP),
+            (0x28, DOWN),
+            (0x25, LEFT),
+            (0x27, RIGHT),
+            (b'Q', LEFT_SHOULDER),
+            (b'E', RIGHT_SHOULDER),
+            (b'F', LEFT_STICK),
+            (b'H', RIGHT_STICK),
+        ];
+        let mut pad = PadState {
+            buttons: BUTTONS.iter().filter(|(vk, _)| on(*vk) != 0.0).fold(0, |all, (_, bit)| all | bit),
+            left_trigger: on(b'Z'),
+            right_trigger: on(b'C'),
+            left_x: on(b'D') - on(b'A'),
+            left_y: on(b'W') - on(b'S'),
+            right_x: on(b'L') - on(b'J'),
+            right_y: on(b'I') - on(b'K'),
+        };
+        for (_, key) in given.iter().filter(|(vk, _)| held(*vk)) {
+            match key {
+                PadKey::Button(bit) => pad.buttons |= bit,
+                PadKey::LeftTrigger => pad.left_trigger = 1.0,
+                PadKey::RightTrigger => pad.right_trigger = 1.0,
+            }
+        }
+        pad
+    }
+
+    fn bits(p: PadState) -> [u32; 7] {
+        let f = f32::to_bits;
+        [p.buttons, f(p.left_trigger), f(p.right_trigger), f(p.left_x), f(p.left_y), f(p.right_x), f(p.right_y)]
+    }
+
+    fn random() -> impl FnMut() -> u32 {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u32
+        }
+    }
+
+    #[test]
+    fn the_stand_in_pad_is_as_before_with_the_switch_unset() {
+        let mut next = random();
+        for given in [vec![], parse_pad_keys("pc")] {
+            for _ in 0..20_000 {
+                let n = next() % 6;
+                let keys: Vec<_> = (0..n)
+                    .map(|_| KeyState { scan_code: next() % 0x180, virtual_key: next() as u8, ..Default::default() })
+                    .collect();
+                assert_eq!(bits(fallback_seated(&keys, &given, VehicleSeat::None, false)), bits(before(&keys, &given)), "{keys:?}");
+            }
+        }
+    }
+
+    /// What a pad gives goes through the new overlay to the bit, one pad or each its own.
+    #[test]
+    fn an_empty_overlay_changes_no_pad() {
+        let mut next = random();
+        let axis = |n: u32| n as i32 as f32 / 2_147_483_648.0;
+        for _ in 0..20_000 {
+            let p = PadState {
+                buttons: next() & 0xFFFF,
+                left_trigger: axis(next()).abs(),
+                right_trigger: axis(next()).abs(),
+                left_x: axis(next()),
+                left_y: axis(next()),
+                right_x: axis(next()),
+                right_y: -0.0,
+            };
+            let o = PadOverlay::default();
+            assert_eq!(bits(apply_trigger_overrides(merged(p, o.pad), o.lt_override, o.rt_override)), bits(p));
+        }
+    }
+
+    /// The prompts' and the mouse's defaults are off (the tests run without the switches).
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_asked_for_by_default() {
+        for name in ["VICTORY_NATIVE_MOUSE", "VICTORY_PROMPTS", "VICTORY_PAD_KEYS", "VICTORY_MNK_BINDINGS"] {
+            assert!(std::env::var_os(name).is_none(), "{name}");
+        }
+        assert!(key_prompts().is_err());
+        assert!(!native_mouse_enabled() && !mouse_captured());
+        // The window messages that now always come here do nothing.
+        on_window_unfocused(std::ptr::null_mut());
+        on_lbutton_up();
+        assert!(!on_client_lbutton_down(std::ptr::null_mut()));
+        refresh_cursor_clip(std::ptr::null_mut());
+        assert_eq!(crate::mousehook::last_seat(), crate::mousehook::VehicleSeat::None);
+        assert!(!crate::mousehook::is_radial_wheel_active());
+    }
+}
