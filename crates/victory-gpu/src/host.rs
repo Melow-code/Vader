@@ -13749,7 +13749,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
 /// A composer refused in [`Host::present_planes`]: the base plane alone is
 /// shown by the same call, which does not wait for its own lock.
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 mod present_lock_tests {
     use super::*;
     use crate::compose::refuse;
@@ -13779,6 +13779,225 @@ mod present_lock_tests {
         }
         .unwrap();
         made.unwrap()
+    }
+
+    /// Presents, and resizes refused because a back buffer was still held.
+    static SHOWN: AtomicU32 = AtomicU32::new(0);
+    static HELD: AtomicU32 = AtomicU32::new(0);
+
+    /// A swap chain with no window: buffers of the card's, shown nowhere.
+    #[windows::core::implement(IDXGISwapChain3)]
+    struct Chain {
+        host: &'static Host,
+        buffers: std::cell::RefCell<Vec<ID3D12Resource>>,
+        index: std::cell::Cell<u32>,
+    }
+
+    type R<T> = windows::core::Result<T>;
+    type Raw = *mut *mut core::ffi::c_void;
+
+    fn no<T>() -> R<T> {
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    impl IDXGIObject_Impl for Chain_Impl {
+        fn SetPrivateData(&self, _: *const windows::core::GUID, _: u32, _: *const core::ffi::c_void) -> R<()> {
+            no()
+        }
+        fn SetPrivateDataInterface(&self, _: *const windows::core::GUID, _: windows::core::Ref<windows::core::IUnknown>) -> R<()> {
+            no()
+        }
+        fn GetPrivateData(&self, _: *const windows::core::GUID, _: *mut u32, _: *mut core::ffi::c_void) -> R<()> {
+            no()
+        }
+        fn GetParent(&self, _: *const windows::core::GUID, _: Raw) -> R<()> {
+            no()
+        }
+    }
+    impl IDXGIDeviceSubObject_Impl for Chain_Impl {
+        fn GetDevice(&self, _: *const windows::core::GUID, _: Raw) -> R<()> {
+            no()
+        }
+    }
+    impl IDXGISwapChain_Impl for Chain_Impl {
+        fn Present(&self, _: u32, _: DXGI_PRESENT) -> windows::core::HRESULT {
+            SHOWN.fetch_add(1, Ordering::Relaxed);
+            self.index.set((self.index.get() + 1) % BUFFERS);
+            windows::Win32::Foundation::S_OK
+        }
+        fn GetBuffer(&self, buffer: u32, id: *const windows::core::GUID, out: Raw) -> R<()> {
+            // SAFETY: the caller's id and out pointer.
+            unsafe { self.buffers.borrow()[buffer as usize].query(id, out).ok() }
+        }
+        fn SetFullscreenState(&self, _: windows::core::BOOL, _: windows::core::Ref<IDXGIOutput>) -> R<()> {
+            no()
+        }
+        fn GetFullscreenState(&self, _: *mut windows::core::BOOL, _: windows::core::OutRef<IDXGIOutput>) -> R<()> {
+            no()
+        }
+        fn GetDesc(&self) -> R<DXGI_SWAP_CHAIN_DESC> {
+            no()
+        }
+        fn ResizeBuffers(&self, _: u32, width: u32, height: u32, format: DXGI_FORMAT, _: &DXGI_SWAP_CHAIN_FLAG) -> R<()> {
+            for b in self.buffers.borrow().iter() {
+                // SAFETY: a live object's counts.
+                let others = unsafe {
+                    let raw = b.as_raw();
+                    let table = *raw.cast::<*const windows::core::IUnknown_Vtbl>();
+                    ((*table).AddRef)(raw);
+                    ((*table).Release)(raw) - 1
+                };
+                if others != 0 {
+                    HELD.fetch_add(1, Ordering::Relaxed);
+                    return Err(DXGI_ERROR_INVALID_CALL.into());
+                }
+            }
+            *self.buffers.borrow_mut() =
+                (0..BUFFERS).map(|_| texture(self.host, format, (width.into(), height))).collect();
+            self.index.set(0);
+            Ok(())
+        }
+        fn ResizeTarget(&self, _: *const DXGI_MODE_DESC) -> R<()> {
+            no()
+        }
+        fn GetContainingOutput(&self) -> R<IDXGIOutput> {
+            no()
+        }
+        fn GetFrameStatistics(&self, _: *mut DXGI_FRAME_STATISTICS) -> R<()> {
+            no()
+        }
+        fn GetLastPresentCount(&self) -> R<u32> {
+            no()
+        }
+    }
+    impl IDXGISwapChain1_Impl for Chain_Impl {
+        fn GetDesc1(&self) -> R<DXGI_SWAP_CHAIN_DESC1> {
+            no()
+        }
+        fn GetFullscreenDesc(&self) -> R<DXGI_SWAP_CHAIN_FULLSCREEN_DESC> {
+            no()
+        }
+        fn GetHwnd(&self) -> R<HWND> {
+            no()
+        }
+        fn GetCoreWindow(&self, _: *const windows::core::GUID, _: Raw) -> R<()> {
+            no()
+        }
+        fn Present1(&self, _: u32, _: DXGI_PRESENT, _: *const DXGI_PRESENT_PARAMETERS) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        fn IsTemporaryMonoSupported(&self) -> windows::core::BOOL {
+            false.into()
+        }
+        fn GetRestrictToOutput(&self) -> R<IDXGIOutput> {
+            no()
+        }
+        fn SetBackgroundColor(&self, _: *const DXGI_RGBA) -> R<()> {
+            no()
+        }
+        fn GetBackgroundColor(&self) -> R<DXGI_RGBA> {
+            no()
+        }
+        fn SetRotation(&self, _: DXGI_MODE_ROTATION) -> R<()> {
+            no()
+        }
+        fn GetRotation(&self) -> R<DXGI_MODE_ROTATION> {
+            no()
+        }
+    }
+    impl IDXGISwapChain2_Impl for Chain_Impl {
+        fn SetSourceSize(&self, _: u32, _: u32) -> R<()> {
+            no()
+        }
+        fn GetSourceSize(&self, _: *mut u32, _: *mut u32) -> R<()> {
+            no()
+        }
+        fn SetMaximumFrameLatency(&self, _: u32) -> R<()> {
+            no()
+        }
+        fn GetMaximumFrameLatency(&self) -> R<u32> {
+            no()
+        }
+        fn GetFrameLatencyWaitableObject(&self) -> HANDLE {
+            HANDLE::default()
+        }
+        fn SetMatrixTransform(&self, _: *const DXGI_MATRIX_3X2_F) -> R<()> {
+            no()
+        }
+        fn GetMatrixTransform(&self, _: *mut DXGI_MATRIX_3X2_F) -> R<()> {
+            no()
+        }
+    }
+    impl IDXGISwapChain3_Impl for Chain_Impl {
+        fn GetCurrentBackBufferIndex(&self) -> u32 {
+            self.index.get()
+        }
+        fn CheckColorSpaceSupport(&self, _: DXGI_COLOR_SPACE_TYPE) -> R<u32> {
+            no()
+        }
+        fn SetColorSpace1(&self, _: DXGI_COLOR_SPACE_TYPE) -> R<()> {
+            no()
+        }
+        fn ResizeBuffers1(
+            &self,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: DXGI_FORMAT,
+            _: &DXGI_SWAP_CHAIN_FLAG,
+            _: *const u32,
+            _: *const Option<windows::core::IUnknown>,
+        ) -> R<()> {
+            no()
+        }
+    }
+
+    const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+
+    fn paint(host: &Host, texture: &ID3D12Resource, colour: [f32; 4]) {
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list and a live texture.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(texture, REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            list.list.ClearRenderTargetView(host.rtv(Some(texture), None), &colour, None);
+            list.list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_RENDER_TARGET, REST)]);
+        }
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// Opaque red in `format`.
+    fn base_red(format: DXGI_FORMAT) -> u32 {
+        if format == DXGI_FORMAT_R10G10B10A2_UNORM { 0xc000_03ff } else { 0xff00_00ff }
+    }
+
+    /// The last pixel of the first row of what was last shown.
+    fn shown(host: &Host) -> u32 {
+        let (back, width) = {
+            let p = host.presenter.try_lock().expect("the lock is free after a present");
+            let p = p.presenter.as_ref().unwrap();
+            // SAFETY: the test's swap chain.
+            unsafe {
+                let last = (p.swap_chain.GetCurrentBackBufferIndex() + 1) % BUFFERS;
+                (p.swap_chain.GetBuffer::<ID3D12Resource>(last).unwrap(), p.width)
+            }
+        };
+        settle_now(WHY_SYNC);
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list, a live texture; the read is waited for.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&back, REST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let (buffer, footprint) = crate::capture::read_back(&host.device, &list.list, &back).unwrap();
+            list.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, REST)]);
+            list.close();
+            host.execute(&[&list]);
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let pixel =
+                mapped.cast::<u8>().add(footprint.Offset as usize + (width as usize - 1) * 4).cast::<u32>().read();
+            buffer.Unmap(0, None);
+            pixel
+        }
     }
 
     /// The three ways into the base plane alone, for a base of the swap
@@ -13820,26 +14039,13 @@ mod present_lock_tests {
         let eight = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, size);
         let ten = texture(host, DXGI_FORMAT_R10G10B10A2_UNORM, size);
         let larger = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, (96, 64));
-        // A swap chain of its own, without a window (a session without a
-        // desktop has none to show one in).
-        // SAFETY: plain object creation.
-        let swap_chain = unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 64,
-                Height: 64,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                ..Default::default()
-            };
-            factory
-                .CreateSwapChainForComposition(&host.queue, &desc, None)
-                .and_then(|s| s.cast::<IDXGISwapChain3>())
-                .expect("a swap chain without a window")
-        };
+        paint(host, &eight, [1.0, 0.0, 0.0, 1.0]);
+        paint(host, &larger, [1.0, 0.0, 0.0, 1.0]);
+        paint(host, &ten, [1.0, 0.0, 0.0, 1.0]);
+        paint(host, &over, [0.0, 1.0, 0.0, 1.0]);
+        let buffers = (0..BUFFERS).map(|_| texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, size)).collect();
+        let swap_chain: IDXGISwapChain3 =
+            Chain { host, buffers: std::cell::RefCell::new(buffers), index: std::cell::Cell::new(0) }.into();
         let copy = host.new_list().unwrap();
         copy.close();
         host.presenter.lock().unwrap().presenter = Some(Presenter {
@@ -13894,6 +14100,7 @@ mod present_lock_tests {
             refuse::MAKE.set(u32::MAX);
             for _ in 0..4 {
                 assert!(present(base).is_some());
+                assert_eq!(shown(host), base_red(format), "the base plane");
                 assert_eq!(look(&format!("{name}: not made")), (format, false, look("again").2));
             }
             // Made, then not recorded (the third place), many times over:
@@ -13905,12 +14112,14 @@ mod present_lock_tests {
                 let (now, composer, lists) = look(&format!("{name}: not recorded"));
                 assert_eq!((now, composer), (format, format == DXGI_FORMAT_R8G8B8A8_UNORM));
                 assert!(lists <= 8, "{lists} lists");
+                assert_eq!(shown(host), base_red(format), "the base plane");
             }
             refuse::RECORD.set(0);
             // And composed, the lists reset and closed above among those used.
             for _ in 0..8 {
                 assert!(present(base).is_some());
                 assert_eq!(look(&format!("{name}: composed")).0, DXGI_FORMAT_R8G8B8A8_UNORM);
+                assert_eq!(shown(host), 0xff00_ff00, "the overlay, opaque green");
             }
             settle_now(WHY_SYNC);
         }
@@ -13923,14 +14132,18 @@ mod present_lock_tests {
         assert!(present(&ten).is_some());
         assert_eq!(refuse::MAKE.get(), 0, "the second place was reached");
         look("not made after the resize");
+        assert_eq!(shown(host), base_red(DXGI_FORMAT_R10G10B10A2_UNORM));
         // Another size with the composer there, not recorded.
         refuse::RECORD.set(1);
         assert!(present(&larger).is_some());
         look("larger, not recorded");
+        assert_eq!(shown(host), base_red(DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(present(&larger).is_some());
         assert!(look("larger, composed").1);
         settle_now(WHY_SYNC);
         host.drop_presenter();
+        eprintln!("present-lock: presents {}, resizes refused {}", SHOWN.load(Ordering::Relaxed), HELD.load(Ordering::Relaxed));
+        assert_eq!(HELD.load(Ordering::Relaxed), 0);
         let said = host.log_messages();
         eprintln!("present-lock: done; debug layer {}, its first error {said:?}", host.messages.is_some());
         assert_eq!(said, None);

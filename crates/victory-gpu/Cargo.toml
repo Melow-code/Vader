@@ -48,3 +48,7 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# (`#[implement]` in a test names it.)
+[target.'cfg(windows)'.dev-dependencies]
+windows-core = { workspace = true }
