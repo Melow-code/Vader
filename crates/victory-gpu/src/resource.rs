@@ -1365,6 +1365,10 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// When the card last had no room for it (`crate::host::moment`; 0: it
+    /// had): asked for again on a use after [`NO_ROOM_AGAIN_MS`]
+    /// ([`NoTexture::ForNow`]).
+    no_room: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1843,8 +1847,22 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Whether texture `this` has no host copy because the card had no room for
+/// it when it was last asked for ([`NoTexture::ForNow`]): whoever looks at it
+/// should look again.
+#[cfg(windows)]
+pub(crate) fn waits_for_room(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    r.desc.dimension != BUFFER && r.host.no_room.load(Relaxed) != 0 && !r.host.refused.load(Relaxed)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
+/// `make` says so. `None` for buffers, for textures the host refuses and for
+/// one the card had no room for a moment ago.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1855,6 +1873,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
+            return None;
+        }
+        // The card had no room for it a moment ago: not asked again on every
+        // use. (A place in a block there is takes no room: that is asked.)
+        let no_room = r.host.no_room.load(Relaxed);
+        if no_room != 0 && !crate::pool::places::active() && !crate::host::long_ago(no_room, NO_ROOM_AGAIN_MS, 0) {
             return None;
         }
         let clear = r
@@ -1888,7 +1912,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).map(|(t, _)| t) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true, None).ok().map(|(t, _)| t) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1912,21 +1936,30 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let alias = (!fills(&r.desc)).then(|| (r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
-        let (texture, aliased_rt) = match texture {
-            Some(texture) => (Some(texture), false),
-            None => match host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias) {
-                Some((t, aliased_rt)) => (Some(t), aliased_rt),
-                None => (None, false),
-            },
+        let made_now = match texture {
+            Some(texture) => Ok((texture, false)),
+            None => host_texture_as(&r.desc.levels_from(base), r.host.state, clear, false, alias),
         };
-        let Some(texture) = texture else {
+        let (texture, aliased_rt) = match made_now {
+            Ok(made_now) => made_now,
             // (No place in a block now is no refusal by the host.)
-            if crate::pool::places::active() {
+            Err(_) if crate::pool::places::active() => return None,
+            // Out of room is no refusal either: kept as one, a texture first
+            // asked for while the card was full read black to the end of the
+            // run (a placed texture's resource stays for the run).
+            Err(NoTexture::ForNow) if no_room_again() => {
+                r.host.no_room.store(crate::host::moment().max(1), Relaxed);
+                NOT_MADE_FOR_NOW.fetch_add(1, Relaxed);
                 return None;
             }
-            r.host.refused.store(true, Relaxed);
-            return None;
+            Err(_) => {
+                r.host.refused.store(true, Relaxed);
+                return None;
+            }
         };
+        if r.host.no_room.swap(0, Relaxed) != 0 {
+            MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
+        }
         r.host.twin_tried.store(false, Relaxed);
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
@@ -3864,6 +3897,44 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// Why [`host_texture_as`] made no host texture.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoTexture {
+    /// The host will not make this description: not asked again.
+    Refused,
+    /// The card had no room then (`E_OUTOFMEMORY`), or there was no host
+    /// yet: asked again on a later use.
+    ForNow,
+}
+
+/// How long a texture the card had no room for waits before it is asked for
+/// again ([`Hosted::no_room`]): each ask is a `CreateCommittedResource`.
+#[cfg(windows)]
+const NO_ROOM_AGAIN_MS: u64 = 1000;
+
+/// Whether a texture the card had no room for is asked for again
+/// (`VICTORY_NO_ROOM_AGAIN=0`: refused for the run, as before).
+#[cfg(windows)]
+fn no_room_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NO_ROOM_AGAIN").is_none_or(|v| v != "0"))
+}
+
+/// Host textures not made for want of room, and made on a later use after
+/// that, since the start.
+#[cfg(windows)]
+pub(crate) static NOT_MADE_FOR_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+pub(crate) static MADE_AFTER_NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a failed creation means for the texture: only a card out of memory
+/// is worth asking again.
+#[cfg(windows)]
+fn no_texture(code: HRESULT) -> NoTexture {
+    if code == E_OUTOFMEMORY { NoTexture::ForNow } else { NoTexture::Refused }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -3873,7 +3944,7 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false, None).map(|(t, _)| t)
+    host_texture_as(desc, state, clear, false, None).ok().map(|(t, _)| t)
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -3885,13 +3956,13 @@ fn host_texture_as(
     clear: *const c_void,
     reserved: bool,
     alias: Option<(usize, u64)>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
+) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool), NoTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return Err(NoTexture::Refused);
     }
-    let host = crate::host::host()?;
+    let host = crate::host::host().ok_or(NoTexture::ForNow)?;
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -3958,7 +4029,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Some((t, false));
+        return Ok((t, false));
     }
     // Physical-page transient RT/DS/UAV aliasing (`crate::alias_rt`): mirror
     // the title's XMemMapPhysicalPages aliasing onto shared Tier-2 heap tiles.
@@ -3978,14 +4049,14 @@ fn host_texture_as(
             crate::host::name(&t, || {
                 format!("aliased RT {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
             });
-            return Some((t, true));
+            return Ok((t, true));
         }
     }
     // Only a place in a block there is will do for this thread now: nothing
     // of its own is made for it.
     if crate::pool::places::active() {
         crate::pool::places::mark_short();
-        return None;
+        return Err(NoTexture::ForNow);
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -4020,24 +4091,42 @@ fn host_texture_as(
             )
         }
     };
+    // Out of room may come back each second for many textures: only the
+    // first and then every power-of-two-th line of it.
+    let said = |why: NoTexture| {
+        static NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        why == NoTexture::Refused
+            || (NO_ROOM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1).is_power_of_two()
+    };
+    let later = || {
+        use std::sync::atomic::Ordering::Relaxed;
+        (NOT_MADE_FOR_NOW.load(Relaxed), MADE_AFTER_NO_ROOM.load(Relaxed))
+    };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        let why = no_texture(e.code().0);
+        if said(why) {
+            let (for_now, made_later) = later();
+            tracing::warn!(error = %e, desc = ?d, reserved, ?why, for_now, made_later, "no host texture");
+        }
+        return Err(why);
     }
     if !reserved
-        && made.is_ok()
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
-        tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
-        texture = None;
+        let why = no_texture(e.code().0);
+        if said(why) {
+            let (for_now, made_later) = later();
+            tracing::warn!(error = %e, desc = ?d, ?why, for_now, made_later, "a host texture is not resident");
+        }
+        return Err(why);
     }
-    if let Some(t) = &texture {
-        crate::host::name(t, || {
-            format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
-        });
-    }
-    texture.map(|t| (t, false))
+    let texture = texture.ok_or(NoTexture::Refused)?;
+    crate::host::name(&texture, || {
+        format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
+    });
+    Ok((texture, false))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4185,6 +4274,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            no_room: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -5380,6 +5470,55 @@ mod tests {
             assert_eq!(total, 24_072, "format {format}");
             assert!(subresource(&desc, 8).is_none(), "format {format}");
         }
+    }
+
+    /// Only a card out of memory is asked again; any other failure is a
+    /// refusal for good.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_card_without_room_is_asked_again() {
+        assert_eq!(no_texture(E_OUTOFMEMORY), NoTexture::ForNow);
+        assert_eq!(no_texture(E_INVALIDARG), NoTexture::Refused);
+        assert_eq!(no_texture(0x887A_0005_u32 as i32), NoTexture::Refused); // device removed
+    }
+
+    /// A texture the card had no room for is not refused: once its wait is
+    /// over, the next use makes its host copy; a refused one stays refused.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_without_room_is_made_on_a_later_use() {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        let rgba = texture(4, 4, 28, 1);
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &rgba, 0, null.cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        let r = resource(image);
+        // As `hosted` leaves a texture the card had no room for just now:
+        // not asked again yet, but still waited for (not refused).
+        *r.host.made.lock().unwrap() = None;
+        r.host.no_room.store(crate::host::moment().max(1), Relaxed);
+        assert!(hosted(image, true).is_none(), "asked again only after NO_ROOM_AGAIN_MS");
+        assert!(host_waits(image) || !lazy(), "a texture without room still waits for its host copy");
+        assert!(waits_for_room(image), "and whoever looks at it is told to look again");
+        // After the wait, the next use makes it.
+        std::thread::sleep(std::time::Duration::from_millis(NO_ROOM_AGAIN_MS + 200));
+        assert!(hosted(image, true).is_some(), "made on a later use");
+        assert_eq!(r.host.no_room.load(Relaxed), 0);
+        assert!(!waits_for_room(image));
+        // Refused: never again.
+        *r.host.made.lock().unwrap() = None;
+        r.host.no_room.store(0, Relaxed);
+        r.host.refused.store(true, Relaxed);
+        assert!(hosted(image, true).is_none());
+        assert!(!host_waits(image));
+        assert!(!waits_for_room(image));
+        crate::object::release_boxed::<Resource>(image);
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,
