@@ -3155,6 +3155,30 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     })
 }
 
+/// Whether [`slot_evict`] weighs the card's use as the texture queue does
+/// (`VICTORY_SLOT_EVICT_ROOM=1`; off by default): what the queue keeps for
+/// copies not made yet counts, and its line is [`room`]'s, less the headroom
+/// kept for first uploads.
+#[cfg(windows)]
+fn slot_evict_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_EVICT_ROOM").is_some_and(|v| v == "1"))
+}
+
+/// [`slot_evict`]'s use of the card and its two lines (after c9c53541): less
+/// the `free` part of the texture blocks, with what is `kept` for copies not
+/// made yet, and the higher line not above the queue's `line`.
+///
+/// Where nothing is kept in it, the queue, which weighs that, refused textures
+/// with eviction not begun.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn weighed(budget: u64, used: u64, free: u64, kept: u64, line: u64, high: u64, low: u64) -> (u64, u64, u64) {
+    let line_pct = (line * 100 / budget.max(1)).clamp(50, 97);
+    let high = high.min(line_pct);
+    let low = low.min(high.saturating_sub(5).max(40));
+    (used.saturating_sub(free) + kept, high, low)
+}
+
 /// How many bytes over `percent` of `budget` the card's `used` is.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn excess(budget: u64, used: u64, percent: u64) -> u64 {
@@ -3268,10 +3292,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let need = match settings {
         _ if forced => u64::MAX,
         Some(((high, low, cap), [budget, used, ..])) => {
-            let line_pct = (room_line(budget) * 100 / budget.max(1)).clamp(50, 97);
-            let high = high.min(line_pct);
-            let low = low.min(high.saturating_sub(5).max(40));
-            let used = used.saturating_sub(crate::pool::texture_room());
+            let (line, kept) = if slot_evict_room() {
+                let kept = crate::shadow::card_room_kept() + targets_room_kept();
+                (room_line(budget).saturating_sub(face_headroom_bytes()), kept)
+            } else {
+                (room_line(budget), 0)
+            };
+            let (used, high, low) = weighed(budget, used, crate::pool::texture_room(), kept, line, high, low);
             let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
             EVICTING.store(on, Relaxed);
             SLOT_STATE[0].store(u64::from(on), Relaxed);
@@ -4730,6 +4757,33 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The use less the free blocks and with what is kept, and the higher line
+    /// not above the queue's (numbers of an 11 GB card over its line).
+    #[test]
+    fn eviction_weighs_what_the_queue_weighs_when_asked() {
+        const MB: u64 = 1 << 20;
+        let budget = 10_000 * MB;
+        // 93 % is the queue's line: above the higher of the two, which stay.
+        let line = 9_300 * MB;
+        assert_eq!(super::weighed(budget, 9_400 * MB, 500 * MB, 400 * MB, line, 85, 75), (9_300 * MB, 85, 75));
+        // The queue's line below it: eviction begins there.
+        assert_eq!(super::weighed(budget, 9_000 * MB, 0, 0, 8_000 * MB, 85, 75), (9_000 * MB, 80, 75));
+        assert_eq!(super::weighed(budget, 9_000 * MB, 0, 0, 7_000 * MB, 85, 75), (9_000 * MB, 70, 65));
+        // What the queue keeps makes eviction begin where the queue stops.
+        let plan = |kept| {
+            let (used, high, low) = super::weighed(budget, 7_500 * MB, 0, kept, 8_000 * MB, 85, 75);
+            super::slot_plan(false, budget, used, high, low, 256 * MB)
+        };
+        assert_eq!(plan(0), (false, 0));
+        assert_eq!(plan(800 * MB), (true, 256 * MB));
+        // What is let go into its block counts as let go.
+        let (used, high, low) = super::weighed(budget, 9_400 * MB, 2_000 * MB, 0, line, 85, 75);
+        assert_eq!(super::slot_plan(true, budget, used, high, low, 256 * MB), (false, 0));
+        assert_eq!(super::slot_plan(true, budget, 9_400 * MB, high, low, 256 * MB), (true, 256 * MB));
+        // No budget known yet: nothing panics.
+        assert_eq!(super::weighed(0, 0, 0, 0, 0, 85, 75), (0, 50, 45));
+    }
 
     // Slot eviction's tests: memory stack by skornuta (skornuta/victory-memory-stack 57fb136,
     // GPL-3.0).
