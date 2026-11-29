@@ -88,6 +88,8 @@ pub mod query;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
+#[cfg(any(windows, test))]
+mod recheck;
 #[cfg(windows)]
 mod residency;
 pub mod resource;

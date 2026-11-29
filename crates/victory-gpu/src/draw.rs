@@ -4171,6 +4171,17 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // Before anything reads its memory for the upload: what lands
+            // while it is read is to be seen by the looks after it
+            // (`crate::recheck::print_before`).
+            let print_before = if !tabled && partly.is_none() && heap_recheck() && !crate::recheck::print_after() {
+                rest(2, || {
+                    crate::texture::title_span(resource, first)
+                        .map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                })
+            } else {
+                None
+            };
             let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -4198,7 +4209,10 @@ impl State {
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 let memory = rest(2, || {
                     let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
-                    memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                    memory.map(|read| {
+                        let after = crate::recheck::print_after();
+                        crate::recheck::print_before(print_before, read, after, crate::texture::fingerprint)
+                    })
                 });
                 tells.tell(index, write, match memory {
                     Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
@@ -4321,7 +4335,14 @@ impl State {
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
-                memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
+                // (An upload ahead asked for at an earlier turn read the
+                // memory then.)
+                let known = matches!(ahead, Some(crate::texture::ahead::Taken::Known(_)));
+                let before = print_before.filter(|_| !known);
+                memory.map(|read| {
+                    let after = crate::recheck::print_after();
+                    crate::recheck::print_before(before, read, after, crate::texture::fingerprint)
+                })
             });
             rest(6, || crate::texture::unstage(resource));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
