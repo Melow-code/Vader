@@ -4283,6 +4283,7 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        self.publish_planes(list);
     }
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
@@ -4982,6 +4983,7 @@ impl State {
                     unsafe { l6.DispatchMesh(x, y, z) };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
+                    self.publish_planes(list);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -5474,6 +5476,7 @@ impl State {
                 viewports(list, &self.viewports);
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.publish_planes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5657,6 +5660,7 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            self.publish_planes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5668,6 +5672,15 @@ impl State {
 }
 
 impl State {
+    /// A draw or dispatch was recorded: the depth planes it wrote through
+    /// their twins are published ([`HostList::planes_published`]), and the
+    /// title's state set again.
+    fn publish_planes(&mut self, list: &HostList) {
+        if list.planes_published() {
+            self.replay(list);
+        }
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
@@ -6065,6 +6078,7 @@ impl State {
                 self.host_roots[1] = 0;
             }
         }
+        self.publish_planes(list);
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).

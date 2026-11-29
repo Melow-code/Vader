@@ -5698,18 +5698,26 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_depth_planes_twin_is_drawn_into_the_plane() {
-        let _ = draw_depth_classes(1);
+        let _ = draw_depth_classes(1, false);
+    }
+
+    /// The same behind the write in the middle of the list, where a later
+    /// command of it reads the plane (after trustno1-coder/VIctory-NVIDIA#1541).
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_planes_twin_is_published_before_the_list_closes() {
+        let _ = draw_depth_classes(1, true);
     }
 
     #[cfg(windows)]
     #[test]
     #[ignore = "requires a D3D12 device and depth-plane twins"]
     fn depth_array_draw_keeps_the_first_slices_view() {
-        draw_depth_classes(257).expect("requires a D3D12 device and depth-plane twins");
+        draw_depth_classes(257, false).expect("requires a D3D12 device and depth-plane twins");
     }
 
     #[cfg(windows)]
-    fn draw_depth_classes(slices: u16) -> Option<()> {
+    fn draw_depth_classes(slices: u16, publish: bool) -> Option<()> {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -5895,6 +5903,10 @@ mod tests {
         let list = host.new_list().unwrap();
         assert!(list.twin_use(depth, true, true));
         list.twins_written();
+        if publish {
+            assert!(list.publish_planes());
+            assert!(!list.publish_planes(), "published once");
+        }
         list.close();
         host.execute(&[&list]);
 

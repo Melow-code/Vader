@@ -7337,7 +7337,7 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
-        self.twins_to_depth();
+        self.twins_to_depth(false);
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
@@ -7914,11 +7914,14 @@ impl HostList {
     /// `twin_use` and read the depth texture in lists that never name it
     /// (in a captured frame of the title no table names a shadow
     /// map for reading but the pass that fills the next one).
-    fn twins_to_depth(&self) {
+    /// `planes`: in the middle of the list instead ([`HostList::publish_planes`]),
+    /// those with a depth plane's twin.
+    fn twins_to_depth(&self, planes: bool) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
             .values_mut()
+            .filter(|u| !planes || u.twin.plane.is_some())
             .filter(|u| u.behind[0] == Some(true) || u.late)
             .map(|u| {
                 // Not copied again if the list copied since the last write
@@ -7931,12 +7934,13 @@ impl HostList {
             .collect();
         drop(twins);
         for (depth, twin, copy) in &written {
-            twin_trace(&depth.texture, std::ptr::from_ref(self) as usize, || format!("the list closes: copy {copy}, then the plane's pass"));
+            twin_trace(&depth.texture, std::ptr::from_ref(self) as usize, || format!("the list closes, or its planes are published: copy {copy}, then the plane's pass"));
             if *copy {
                 self.twin_copy(depth, twin, false);
             }
-            // Nothing of the title's is recorded after this: the pass may
-            // leave its own pipeline and target set.
+            // Nothing of the title's is recorded after this, or the caller
+            // sets its state again: the pass may leave its own pipeline and
+            // target set.
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
         }
@@ -7990,6 +7994,41 @@ impl HostList {
             u.behind[0] = Some(true);
             self.changed_something();
         }
+    }
+
+    /// Right behind a draw or dispatch: the depth planes whose twins it wrote
+    /// are drawn from them now, so that what comes after it in the list reads
+    /// what it wrote ([`HostList::plane_before_draw`] does so only for a draw
+    /// that tests against one; a shader that reads the depth image sees the
+    /// plane as it was, the count "used before the pass"). True if a pass was
+    /// recorded: it leaves its own state on the host list, and the caller
+    /// sets the title's again (`State::replay`).
+    ///
+    /// `VICTORY_PLANE_PUBLISH=1`; off by default: not run in the game here.
+    /// From trustno1-coder/VIctory-NVIDIA#1541 by invismann, where it is
+    /// always on.
+    pub(crate) fn planes_published(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_PUBLISH").is_some_and(|v| v == "1")) && self.publish_planes()
+    }
+
+    pub(crate) fn publish_planes(&self) -> bool {
+        let owed = {
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            twins.values().any(|u| u.twin.plane.is_some() && (u.behind[0] == Some(true) || u.late))
+        };
+        if owed {
+            // A mesh pipeline gives way to the rest one, an execution held
+            // back is recorded before the pass, and none joins it behind.
+            self.leave_mesh();
+            self.flush_indirect();
+            if let Some((run, _)) = self.indirect_run().as_mut() {
+                run.settled = false;
+            }
+            self.twins_to_depth(true);
+            self.changed_something();
+        }
+        owed
     }
 
     /// For tests: whether the list's read-back wants a *fresh* target for
