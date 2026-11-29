@@ -181,6 +181,8 @@ thread_local! {
 
 #[cfg(test)]
 mod feedback_tests;
+#[cfg(test)]
+mod fold_value_tests;
 // Bindless usage feedback.
 pub use shader::{FEEDBACK_MARKS, bindless_feedback, feedback_slot, is_late_depth, late_depth};
 

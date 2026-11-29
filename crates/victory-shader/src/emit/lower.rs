@@ -1699,7 +1699,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn in_folded() -> bool {
     FOLDED.get()
 }

@@ -1541,6 +1541,38 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// The OR of `n` ANDs whose first halves all come before the second ones: 2^n nodes.
+    fn large(b: &mut Bools, n: u32) -> Bool {
+        let atoms: Vec<Bool> = (0..2 * n).map(|i| b.atom(Atom::Constant(u64::from(i) + 1), 0)).collect();
+        let mut all = Bool::FALSE;
+        for i in 0..n as usize {
+            let both = b.and(atoms[i], atoms[i + n as usize]);
+            all = b.or(all, both);
+        }
+        all
+    }
+
+    /// The atoms of a condition of 130,000 nodes: minutes with a search per node.
+    #[test]
+    fn a_large_conditions_atoms_are_found_in_linear_time() {
+        let mut b = Bools::new();
+        let all = large(&mut b, 16);
+        assert!(b.nodes.len() > 100_000 && !b.overflow);
+        let start = std::time::Instant::now();
+        assert_eq!(b.support(all).len(), 32);
+        assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
+    }
+
+    /// A condition too large to keep stops there: the rest is not worked out (minutes).
+    #[test]
+    fn a_condition_too_large_stops_where_it_overflows() {
+        let mut b = Bools::new();
+        b.overflow = true;
+        let before = b.memo.len();
+        assert_eq!(large(&mut b, 12), Bool::FALSE);
+        assert_eq!(b.memo.len(), before);
+    }
+
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, wave64, 256).unwrap()

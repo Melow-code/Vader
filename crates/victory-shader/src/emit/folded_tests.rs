@@ -1126,9 +1126,8 @@ fn a_scalar_set_behind_a_skip_is_every_lanes() {
 }
 
 /// A skip whose condition over both halves' compares is too large to follow lane by lane: the
-/// fold takes it wave-wide from the start. (Slow: about 80 s in a debug build.)
+/// fold takes it wave-wide from the start.
 #[test]
-#[ignore]
 fn a_condition_too_large_lane_by_lane_is_folded() {
     let mut c = first_four();
     let mask = |i: u8| 44 + 2 * i;

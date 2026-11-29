@@ -4302,6 +4302,28 @@ mod tests {
         k.m.write();
     }
 
+    /// Shared memory whose only load nothing reads is no declaration left unused; one that is
+    /// stored to stays.
+    #[test]
+    fn shared_memory_nothing_names_leaves_the_module() {
+        for stored in [false, true] {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let p = k.m.element(k.b, lds, k0);
+            k.m.load(k.b, p);
+            if stored {
+                k.m.store(k.b, p, k1);
+            }
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            assert_eq!(k.m.globals.len(), usize::from(stored));
+            k.m.write();
+        }
+    }
+
     #[test]
     fn local_and_shared_memory_forwarding_non_aliasing_and_dse() {
         let mut k = kit();
