@@ -1311,3 +1311,21 @@ fn a_panic_in_a_folded_lowering_does_not_fold_the_next_program() {
     assert!(r.is_err());
     assert!(!lower::in_folded());
 }
+
+/// Code that ends as a folded program's does but is none: its last words name VGPR bases past
+/// the registers. No panic.
+#[test]
+fn code_ending_in_the_folds_magic_is_no_folded_program() {
+    let mut c = Code::default();
+    c.a.vop3("v_readlane_b32", 12, 0, &[vgpr(1), int(5)]);
+    let mut n = native(&c.words(), 64, 0);
+    for base in [0x0000_0100u32, 0x0400_0000, 0xFFFF_FFFF] {
+        let code = n.code.clone();
+        for w in [12, base, 1, crate::fold::BASES_MAGIC] {
+            n.code.extend_from_slice(&w.to_le_bytes());
+        }
+        let r = std::panic::catch_unwind(|| crate::spill::build(&n).map(|_| ()));
+        assert!(r.is_ok(), "base {base:#x}: a panic");
+        n.code = code;
+    }
+}
