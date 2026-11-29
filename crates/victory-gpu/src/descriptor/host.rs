@@ -4341,7 +4341,8 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
                 made.listed
             };
-            if let Some(made) = views.made.get(&words) {
+            // (One made for a heap without twins has none for a heap with them.)
+            if let Some(made) = views.made.get(&words).filter(|m| m.twin || !twins || !twinned(&m.view)) {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
@@ -4350,8 +4351,11 @@ impl HostHeap {
             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
             }
-            let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            // Where no shader reads twins (NVIDIA: the heap has none), one
+            // made here is never copied: 24,788 of them a frame (run of
+            // 2026-11-29, RTX 2080 Ti).
+            let twin = twins && twinned(&view);
+            let kept = make_twinned(&view, views.slot(at), twin.then(|| views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
             let listed = Listed {
                 kind: crate::draw::view_kind(&view),
@@ -5374,12 +5378,20 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Raw twins this thread asked for.
+    static TWINS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
 /// view begins on 16 bytes); of a buffer of `width` bytes.
 fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> Option<(u64, u32, u32)> {
     use std::sync::atomic::Ordering::Relaxed;
     TWINS[0].fetch_add(1, Relaxed);
+    #[cfg(test)]
+    TWINS_HERE.set(TWINS_HERE.get() + 1);
     let element = if raw {
         4
     } else if stride > 0 {
@@ -8667,6 +8679,30 @@ mod tests {
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+    }
+
+    /// A list's views of a heap without raw twins (every heap on a host
+    /// whose shaders read none) are made without them.
+    #[test]
+    fn a_heap_without_twins_has_none_made_for_its_lists() {
+        let Some(mut heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        heap.twins = Vec::new();
+        let memory = vec![0u64; 1 << 11];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        // A typed view of 64 elements of R32G32B32A32_UINT.
+        desc[..10].copy_from_slice(&[3, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        (desc[10], desc[11]) = (addr as u32, (addr >> 32) as u32);
+        let mut slot_mem = [0u32; 8];
+        crate::descriptor::record(slot_mem.as_mut_ptr() as u64, View::Placed(false, resource, desc));
+        let rec = [slot_mem[0], slot_mem[1], slot_mem[2]];
+        let first = heap.dynamic(1).unwrap();
+        let before = TWINS_HERE.get();
+        assert!(heap.make_listed(0x7157, rec, first).is_some());
+        assert_eq!(TWINS_HERE.get(), before);
     }
 
     /// Regression test for the `null < PORTABLE_VIEWS` off-by-one bug: on
