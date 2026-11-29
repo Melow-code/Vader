@@ -292,19 +292,22 @@ fn behind_child() {
     let slots = heap.host().unwrap();
     let passes = Passes::new();
     const WIDE: u32 = 320;
-    let wide = memory(bytes(WIDE));
+    // One texture in all of those slots, or one in each.
+    let apart = if std::env::var_os("VICTORY_REVIEW_APART").is_some() { bytes(WIDE) as u64 } else { 0 };
+    let wide = memory((apart * u64::from(n) + bytes(WIDE) as u64) as usize);
     for i in 0..n / 2 {
-        show(heap, i, wide, WIDE);
+        show(heap, i, wide + u64::from(i) * apart, WIDE);
     }
     for i in 0..SMALL {
         show(heap, n + i, memory(bytes(128)), 128);
     }
     for i in n / 2..n {
-        show(heap, i, wide, WIDE);
+        show(heap, i, wide + u64::from(i) * apart, WIDE);
     }
     let served = || (n..n + SMALL).filter(|&i| slots.texture_slot_made_from(i, heap.handle(i).unwrap())).count() as u32;
     let began = Instant::now();
-    let most = Duration::from_secs(if on() { 45 } else { 12 });
+    let cost = std::env::var_os("VICTORY_REVIEW_COST").is_some();
+    let most = Duration::from_secs(if on() && !cost { 45 } else { 12 });
     let (mut first, mut count, mut took, mut longest) = (None, 0u32, Duration::ZERO, Duration::ZERO);
     let mut freed = Instant::now();
     while began.elapsed() < most && first.is_none() {
@@ -316,7 +319,7 @@ fn behind_child() {
             freed = Instant::now();
             kept.pop();
         }
-        if served() == SMALL && first.is_none() {
+        if served() == SMALL && first.is_none() && !cost {
             first = Some((count, began.elapsed()));
         }
         wait(u64::from(pause));
@@ -344,7 +347,7 @@ fn slots_that_fit_are_served_behind_ones_that_do_not() {
     if crate::host::host().is_none() {
         return;
     }
-    for (slots, pause) in [("100", "30"), ("1200", "30"), ("6000", "95")] {
+    for (slots, pause) in [("100", "30"), ("1500", "30"), ("6000", "95")] {
         child("behind_child", &[("VICTORY_TEXTURE_PLACES", "1"), ("VICTORY_REVIEW_SLOTS", slots), ("VICTORY_REVIEW_PAUSE", pause)]);
     }
     // For the pass's cost without.
@@ -371,5 +374,26 @@ fn every_slot_has_its_turn() {
         }
         let n = (0..10_000).filter(|&i| looks_in_turn(i, 3, parts)).count() as u32;
         assert!(n.abs_diff(10_000 / parts) < 10_000 / parts / 8, "{n} of {parts} parts");
+    }
+}
+
+/// What a pass costs with 2,000 textures of their own waiting that fit
+/// nowhere, with and without places (a measurement).
+#[test]
+fn what_a_pass_costs() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    for places in ["0", "1"] {
+        child(
+            "behind_child",
+            &[
+                ("VICTORY_TEXTURE_PLACES", places),
+                ("VICTORY_REVIEW_SLOTS", "2000"),
+                ("VICTORY_REVIEW_PAUSE", "30"),
+                ("VICTORY_REVIEW_APART", "1"),
+                ("VICTORY_REVIEW_COST", "1"),
+            ],
+        );
     }
 }
