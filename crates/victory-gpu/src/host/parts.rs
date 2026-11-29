@@ -438,4 +438,76 @@ mod tests {
         assert!(ring.flying.is_empty() && ring.taken == 0);
         assert!(ring.last > 0 && ring.sums.indirect.0 >= 3);
     }
+
+    /// What a shader's reads cost the card from its own memory and from the
+    /// PC's, over the bus: 16-byte loads of 128 MB, at places spread over a
+    /// 256 MB buffer (a window's vertices are read so), and how many
+    /// bytes a second that is.
+    #[test]
+    #[ignore = "a measurement"]
+    fn reads_over_the_bus() {
+        const READ: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0)"
+cbuffer Part : register(b0) { uint step; };
+ByteAddressBuffer from : register(t0);
+RWByteAddressBuffer sum : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    // A group reads 32 KiB, 4 lines of 128 bytes a lane, each lane its own.
+    uint4 x = 0;
+    uint at = (group.x * step) & (0x10000000u - 1u);
+    for (uint i = 0; i < 32; i++) x += from.Load4((at + lane * 512u + i * 16u) & (0x10000000u - 1u));
+    if (all(x == 0x12345678u)) sum.Store(0, x.x);
+}
+"#;
+        let Some(host) = host() else {
+            return;
+        };
+        let code = compile(READ, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: plain objects of our own.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let sum = host.uav_buffer(65536).unwrap();
+            let card = host.uav_buffer(256 << 20).unwrap();
+            let (pc, ..) = host.shared_buffer(256 << 20).unwrap();
+            let rig = rig(host).unwrap();
+            for (what, buffer) in [("the card's", &card), ("the PC's", &pc)] {
+                for _ in 0..4 {
+                    let list = host.new_list().unwrap();
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    // (32 KiB a group, each its own place: 4096 groups of it are 128 MB.)
+                    list.list.SetComputeRoot32BitConstants(0, 1, (&STEP as *const u32).cast(), 0);
+                    list.list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+                    list.list.SetComputeRootUnorderedAccessView(2, sum.GetGPUVirtualAddress());
+                    list.list.Dispatch(4096, 1, 1);
+                    list.close();
+                    let mut sub = Submission { rig, stamps: Vec::new() };
+                    let begin = Some(sub.stamp(Part::Begin));
+                    let lists = [begin, list.list.cast().ok(), Some(sub.stamp(Part::List(1, 0)))];
+                    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                    *submitted += 1;
+                    host.queue.ExecuteCommandLists(&lists);
+                    host.queue.Signal(&host.fence, *submitted).unwrap();
+                    host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
+                    WaitForSingleObject(host.event, INFINITE);
+                    let at = |i: usize| std::ptr::read_volatile((rig.back as *const u64).add(sub.stamps[i].1 as usize));
+                    let ms = (at(1) - at(0)) as f64 * 1e3 / rig.frequency as f64;
+                    println!("128 MB out of {what} memory: {ms:.2} ms, {:.1} GB/s", 0.134_217_728 / (ms / 1e3));
+                    // (Stamps not told of by `sent`: given back by hand.)
+                    RING_OF.lock().unwrap().as_mut().unwrap().taken -= 2;
+                }
+            }
+        }
+    }
+    static STEP: u32 = 0x8000;
 }
