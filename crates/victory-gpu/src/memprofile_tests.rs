@@ -37,6 +37,15 @@ fn a_large_pc_keeps_what_it_kept() {
     assert_eq!(k.targets_percent, 100);
 }
 
+#[test]
+fn small_textures_lie_close_on_the_cards_that_hold_them_right() {
+    assert!(small_placement_on(Card::Small, NVIDIA) && small_placement_on(Card::Middle, NVIDIA));
+    assert!(!small_placement_on(Card::Large, NVIDIA));
+    for vendor in [0x1002, 0x8086, 0] {
+        assert!(!small_placement_on(Card::Small, vendor), "{vendor:#x}");
+    }
+}
+
 /// Less of either never keeps more of it.
 #[test]
 fn a_smaller_pc_keeps_no_more() {

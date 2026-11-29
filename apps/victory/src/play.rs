@@ -91,7 +91,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
-    ("VICTORY_POOL_SMALL", "0"),
+    // (By the card, `victory_gpu::memprofile`: 4 KiB places on NVIDIA cards under 13 GiB)
+    ("VICTORY_POOL_SMALL", "auto"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records

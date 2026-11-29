@@ -209,13 +209,19 @@ pub const fn as_if_free(total: u64, free: u64, as_ram: u64) -> u64 {
 /// The card's own memory, once the host device is made.
 static CARD: AtomicU64 = AtomicU64::new(0);
 
-/// The host device is on a card with so much memory of its own.
-pub(crate) fn card_is(bytes: u64) {
+/// Its maker (PCI).
+static VENDOR: AtomicU64 = AtomicU64::new(0);
+
+const NVIDIA: u32 = 0x10de;
+
+/// The host device is on a card with so much memory of its own, of a maker.
+pub(crate) fn card_is(bytes: u64, vendor: u32) {
     CARD.store(bytes, Ordering::Relaxed);
     let (ram, card) = classes();
     tracing::info!(
         ram_mb = total_ram() / MIB,
         card_mb = bytes / MIB,
+    VENDOR.store(u64::from(vendor), Ordering::Relaxed);
         "memory profile (VICTORY_MEMORY_PROFILE=auto, off, <ram GB> or <ram GB>/<card GB>): ram {ram:?}, card {card:?}: {:?}",
         keeps()
     );
@@ -227,6 +233,21 @@ fn asked() -> Asked {
     static ASKED: OnceLock<Asked> = OnceLock::new();
     *ASKED.get_or_init(|| {
         let Some(text) = std::env::var("VICTORY_MEMORY_PROFILE").ok() else { return Asked::Auto };
+/// Whether textures of 64 KiB and less lie at multiples of 4 KiB in their
+/// block (`VICTORY_POOL_SMALL`; else so).
+///
+/// On an 8 GB card (RTX 4070 Laptop, Series S) 13,363 of 15,836 textures held
+/// 64 KiB each and 13,748 would hold 222 MB in place of 907. The faults that
+/// made 64 KiB the rule were an RX 7900 XTX's: other makers keep it, and so
+/// do cards with room for it.
+pub(crate) fn small_placement() -> bool {
+    small_placement_on(classes().1, VENDOR.load(Ordering::Relaxed) as u32)
+}
+
+fn small_placement_on(card: Card, vendor: u32) -> bool {
+    vendor == NVIDIA && card != Card::Large
+}
+
         Asked::parse(&text).unwrap_or_else(|| {
             tracing::warn!(text, "VICTORY_MEMORY_PROFILE not understood: auto");
             Asked::Auto

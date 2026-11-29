@@ -813,8 +813,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 }
 
 /// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
+/// their block, where the host allows it (`VICTORY_POOL_SMALL`, `1` or `0`:
+/// at multiples of 64 KiB, as every other texture; unset or `auto`, by the
+/// card, [`crate::memprofile::small_placement`]).
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
@@ -833,7 +834,7 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::memprofile::on_or("VICTORY_POOL_SMALL", crate::memprofile::small_placement()))
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it

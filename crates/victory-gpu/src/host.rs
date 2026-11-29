@@ -1113,7 +1113,8 @@ fn create() -> anyhow::Result<Host> {
                     .is_ok()
             {
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
-                crate::memprofile::card_is(own);
+                let vendor = adapter.GetDesc1().map_or(0, |d| d.VendorId);
+                crate::memprofile::card_is(own, vendor);
             }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
