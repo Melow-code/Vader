@@ -6448,6 +6448,37 @@ float4 lit() : SV_Target { return 1.0; }
         }
     }
 
+    /// Where places in blocks are open ([`places_below`]), a first upload that
+    /// fits the free ranges is admitted too: the two never pull at the same
+    /// card from both sides of its budget, whatever its size and whatever is
+    /// kept for targets. And under its budget the card's state refuses no
+    /// texture of unknown size (Neo's rule for 8 GB cards is past it alone).
+    #[test]
+    fn places_and_first_uploads_agree_about_a_card_past_its_budget() {
+        const MIB: u64 = 1 << 20;
+        let mut past = 0;
+        for budget in [2048, 4096, 6815, 7062, 10_019, 15_000, 23_000].map(|mb| mb * MIB) {
+            for used in (0..40).map(|n| budget * (80 + n) / 100) {
+                for free in (0..30).map(|n| n * 100 * MIB) {
+                    let free = free.min(used);
+                    let decide = |reserve| {
+                        super::first_upload_decision(Some([budget, used, 0, 0]), reserve, false, false, 128, 0, 0, free, free)
+                    };
+                    if places_below(budget, used - free, line_for(budget)) && free >= MIB {
+                        past += u64::from(used >= budget);
+                        assert_eq!(decide(MIB), super::FirstUpload::Allow, "{budget} {used} {free}");
+                    }
+                    if used < budget - MIB {
+                        assert_eq!(decide(1), super::FirstUpload::Allow, "{budget} {used} {free}");
+                    } else if used >= budget {
+                        assert_ne!(decide(1), super::FirstUpload::Allow, "{budget} {used} {free}");
+                    }
+                }
+            }
+        }
+        assert!(past > 100, "{past}");
+    }
+
     /// The room kept for render targets goes once the world's targets are
     /// made and have stopped growing, and comes back when they grow again.
     #[test]
