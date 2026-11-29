@@ -21,7 +21,7 @@ fn window(start: u64, len: u64, card: bool) -> Arc<Shadow> {
     let (buffer, card) = if card {
         WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
         let card = Card {
-            staging,
+            staging: crate::shadow::CardCpu::Shared(staging),
             before: OnceLock::new(),
             before_lock: Mutex::new(()),
             dirty: Mutex::default(),
