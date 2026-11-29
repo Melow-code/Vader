@@ -1582,7 +1582,16 @@ fn with_copy() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usiz
 /// with them. `VICTORY_SWEEP_COPIES=0`: all of it, as before.
 #[cfg(windows)]
 fn swept(table: &std::collections::BTreeSet<usize>) -> std::collections::BTreeSet<usize> {
-    if crate::toggled!("VICTORY_SWEEP_COPIES") { with_copy().clone() } else { table.clone() }
+    if !crate::toggled!("VICTORY_SWEEP_COPIES") {
+        return table.clone();
+    }
+    let mut with = with_copy();
+    // A use through a view that names the texture by its address alone (a
+    // slot looked at by a heap's pass) may come while the texture goes: it
+    // finds it until `Drop` has taken its views out, and puts it in here
+    // after `Drop` took it out.
+    with.retain(|at| table.contains(at));
+    with.clone()
 }
 
 /// A title texture held alive by an owned reference ([`alias_of`]); the

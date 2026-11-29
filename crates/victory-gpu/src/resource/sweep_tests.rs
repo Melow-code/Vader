@@ -98,7 +98,7 @@ fn how_long_a_look_takes() {
     for (what, whole) in [("the whole table", true), ("those with a copy", false), ("the whole table", true), ("those with a copy", false)] {
         spoil();
         let began = std::time::Instant::now();
-        let found = if whole { look(&table) } else { look(&with_copy().clone()) };
+        let found = if whole { look(&table) } else { look(&swept(&table)) };
         println!("{what}: {} looked at, {found} found, {:.2} ms", if whole { table.len() } else { with_copy().len() }, began.elapsed().as_secs_f64() * 1e3);
     }
 }

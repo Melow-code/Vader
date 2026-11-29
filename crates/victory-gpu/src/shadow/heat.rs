@@ -37,7 +37,13 @@
 //! declares of the new one (a refresh, shader writes) it declares of the old
 //! one too ([`Heat::older`], asked in `HostList::defer_refresh`,
 //! `HostList::defer_gpu_write` and where a heap's pass adds its refreshes).
-//! Windows shaders ever wrote do not move at all.
+//! Windows shaders ever wrote, or an unordered view was ever made of, do not
+//! move at all: what is written through a view picked from the heap is declared
+//! by nobody (`crate::picked`), and only the copy it was written in has it.
+//!
+//! A window only moves if something asks for it: no ask, no new copy. One on
+//! the card that nothing asks for and nothing holds is let go of where its room
+//! is wanted, and one a slot shows stays (the slot would keep its memory).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -88,12 +94,19 @@ pub(crate) struct Heat {
     /// the looks since.
     has_older: AtomicBool,
     older: Mutex<Option<(Arc<Shadow>, u32)>>,
+    /// An unordered access view of it was made.
+    unordered: AtomicBool,
 }
 
 impl Heat {
     /// Under the table's lock. (Some thousand times a frame.)
     pub(super) fn asked(&self) {
         self.asks.fetch_add(1, Relaxed);
+    }
+
+    /// A slot shows an unordered access view of it.
+    pub(crate) fn shown_unordered(&self) {
+        self.unordered.store(true, Relaxed);
     }
 
     /// The copy this one came in the place of, if a slot shows it: what is
@@ -132,8 +145,10 @@ struct Seen {
     card: bool,
     asks: u64,
     heat: u64,
-    /// It may change places.
+    /// It may change places: the next ask makes it on the other side.
     free: bool,
+    /// On the card, with nothing that asks for it or holds it: it may be let go of.
+    idle: bool,
 }
 
 impl Seen {
@@ -170,10 +185,10 @@ struct Moves {
 /// later look only: its memory goes when the last list that names it has run).
 fn moves(seen: &[Seen], mut now: u64, mut soon: u64, most: u64) -> Moves {
     let mut out = Moves::default();
-    let pick = |card: bool| seen.iter().filter(move |s| s.card == card && s.free);
-    let mut hot: Vec<&Seen> = pick(false).filter(|s| s.heat > 0).collect();
+    let pick = |card: bool| seen.iter().filter(move |s| s.card == card);
+    let mut hot: Vec<&Seen> = pick(false).filter(|s| s.free && s.heat > 0).collect();
     hot.sort_by_key(|s| std::cmp::Reverse((s.density(), s.key)));
-    let mut cold: Vec<&Seen> = pick(true).collect();
+    let mut cold: Vec<&Seen> = pick(true).filter(|s| s.free || s.idle).collect();
     cold.sort_by_key(|s| (s.density(), s.key));
     let mut cold = cold.into_iter().peekable();
     let mut moved = 0;
@@ -228,7 +243,11 @@ std::thread_local! {
 }
 
 /// Around the making of a window's copy.
-pub(super) struct Making(Option<Arc<Shadow>>);
+pub(super) struct Making {
+    key: (u64, u64),
+    /// What was due of it.
+    due: Option<(bool, Arc<Shadow>)>,
+}
 
 impl Making {
     /// The copy of window `key` is about to be made.
@@ -241,14 +260,19 @@ impl Making {
         if let Some((true, _)) = due {
             MAKING.set(true);
         }
-        Making(due.map(|due| due.1))
+        Making { key, due }
+    }
+
+    /// Whether it changes places.
+    pub(super) fn due(&self) -> bool {
+        self.due.is_some()
     }
 
     /// The new copy takes the old one's place.
-    pub(super) fn done(&self, shadow: &Shadow) {
-        if let Some(old) = &self.0 {
+    pub(super) fn done(&mut self, shadow: &Shadow) {
+        if let Some((_, old)) = self.due.take() {
             shadow.heat.mean.store(old.heat.mean.load(Relaxed), Relaxed);
-            *shadow.heat.older.lock().unwrap_or_else(|e| e.into_inner()) = Some((old.clone(), 0));
+            *shadow.heat.older.lock().unwrap_or_else(|e| e.into_inner()) = Some((old, 0));
             shadow.heat.has_older.store(true, Relaxed);
         }
     }
@@ -257,6 +281,10 @@ impl Making {
 impl Drop for Making {
     fn drop(&mut self) {
         MAKING.set(false);
+        // Not made after all: slots and lists may show the one it had.
+        if let Some(due) = self.due.take() {
+            DUE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(self.key, due);
+        }
     }
 }
 
@@ -273,11 +301,11 @@ pub(super) fn verdict() -> Option<bool> {
 
 /// Whether window `s` may change places; `older`: a slot may show the copy it came in the place of.
 fn free(s: &Shadow, older: bool) -> bool {
-    !older && !s.mapped && !s.written.load(Relaxed)
+    !older && !s.mapped && !s.written.load(Relaxed) && !s.heat.unordered.load(Relaxed)
 }
 
 /// Once a second, with the table of windows held alone: counts, and with the
-/// switch moves. Returns the copies to be let go. `most`: the windows' room
+/// switch moves. Returns the copies to be let go of (lists may name them). `most`: the windows' room
 /// on the card, `there`: the bytes of it taken, those leaving among them.
 pub(super) fn look(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, most: u64, there: u64) -> Vec<Arc<Shadow>> {
     let mut gone = Vec::new();
@@ -299,12 +327,19 @@ pub(super) fn look(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, most: u64, there
             s.heat.mean.store(heat, Relaxed);
             let older = s.heat.look_at_older(&mut gone);
             olders += u64::from(older);
+            let card = s.card.is_some() || s.mapped;
+            let mut free = free(s, older);
+            // (A slot that shows it keeps the card's memory.)
+            if card && free {
+                free = crate::host::references(&s.buffer) == 1;
+            }
             Seen {
                 key,
-                card: s.card.is_some() || s.mapped,
+                card,
                 asks,
                 heat,
-                free: free(s, older),
+                free: free && asks > 0,
+                idle: free && card && asks == 0 && Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(Relaxed), 1000, 4),
             }
         })
         .collect();
@@ -335,9 +370,13 @@ pub(super) fn look(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, most: u64, there
     let due = due.get_or_insert_with(HashMap::new);
     for (keys, card) in [(&moves.to_card, true), (&moves.off_card, false)] {
         for key in keys {
-            if let Some(old) = map.remove(key) {
+            let Some(old) = map.remove(key) else { continue };
+            MOVED[usize::from(!card)].fetch_add(1, Relaxed);
+            if seen.iter().any(|s| s.key == *key && s.idle) {
+                // (As the idle sweep lets it go, under the table's lock.)
+                gone.push(old);
+            } else {
                 due.insert(*key, (card, old));
-                MOVED[usize::from(!card)].fetch_add(1, Relaxed);
             }
         }
     }
@@ -433,7 +472,7 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn seen(n: u64, mib: u64, card: bool, heat: u64) -> Seen {
-        Seen { key: (n << 32, mib * MIB), card, asks: heat, heat, free: true }
+        Seen { key: (n << 32, mib * MIB), card, asks: heat, heat, free: true, idle: false }
     }
 
     #[test]

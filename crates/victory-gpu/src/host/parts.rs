@@ -408,6 +408,111 @@ mod tests {
         assert!((each - 7.0).abs() < 1e-6 && (without - 100.0).abs() < 1e-6, "{each} {without}");
     }
 
+    /// Review: whatever the runs are, each stays whole and in order, its stamp
+    /// behind it, and `firsts` says where each begins (submissions are cut there).
+    #[test]
+    fn stamps_never_part_a_run() {
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for _ in 0..20_000 {
+            let runs = next(7) as usize;
+            let (mut lists, mut firsts, mut parts, mut want) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            // What goes ahead of the first run stands among its lists.
+            if runs > 0 && next(2) == 0 {
+                lists.push("marks".to_string());
+            }
+            for r in 0..runs {
+                firsts.push(if r == 0 { 0 } else { lists.len() });
+                for k in 0..1 + next(2) {
+                    lists.push(format!("{r}.{k}"));
+                }
+                parts.push(Part::List(r as u32, 0));
+                want.push(lists[firsts[r]].clone());
+            }
+            let compare = next(2) == 0;
+            if compare {
+                lists.push("check".into());
+            }
+            if lists.is_empty() {
+                continue;
+            }
+            let mut out = among(lists.clone(), &mut firsts, compare, &parts, |p| format!("<{p:?}"));
+            for (r, want) in want.iter().enumerate() {
+                assert_eq!(&out[firsts[r]], want);
+                // The stamp ahead of where a run begins is the last run's.
+                if r > 0 {
+                    assert_eq!(out[firsts[r] - 1], format!("<{:?}", parts[r - 1]));
+                }
+            }
+            assert!(out.last().unwrap().starts_with('<'));
+            let stamps = out.iter().filter(|l| l.starts_with('<')).count();
+            assert_eq!(stamps, runs + usize::from(compare));
+            out.retain(|l| !l.starts_with('<'));
+            assert_eq!(out, lists);
+        }
+    }
+
+    /// Review, on the card: the ring goes round several times while work is in
+    /// the air; no stamp is read before the card wrote it, none is given twice.
+    #[test]
+    fn the_ring_goes_round() {
+        let Some(host) = host() else {
+            return;
+        };
+        let began = std::time::Instant::now();
+        let Some(rig) = rig(host) else {
+            return;
+        };
+        println!("the ring's lists: {:.1} ms", began.elapsed().as_secs_f64() * 1e3);
+        let (mut sent, mut missed) = (0u32, 0);
+        let mut last = 0;
+        while sent < 3 * RING {
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut sub) = ({
+                let mut ring = RING_OF.lock().unwrap_or_else(|e| e.into_inner());
+                let ring = ring.get_or_insert_with(Ring::default);
+                // SAFETY: a plain query.
+                ring.read(unsafe { host.fence.GetCompletedValue() }, rig);
+                let flying: std::collections::HashSet<u32> = ring.flying.iter().flat_map(|f| f.1.iter().map(|s| s.1)).collect();
+                assert_eq!(flying.len(), ring.taken as usize, "a stamp given twice");
+                (ring.taken + 304 <= RING).then(|| Submission { rig, stamps: Vec::new() })
+            }) else {
+                missed += 1;
+                drop(submitted);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            };
+            let mut lists = vec![Some(sub.stamp(Part::Begin))];
+            lists.extend((0..299).map(|_| Some(sub.stamp(Part::List(1, 0)))));
+            sent += 300;
+            *submitted += 1;
+            // SAFETY: closed lists; the fence is the host's, under its lock.
+            unsafe {
+                host.queue.ExecuteCommandLists(&lists);
+                host.queue.Signal(&host.fence, *submitted).unwrap();
+            }
+            let (value, stamps) = (*submitted, sub.stamps.clone());
+            sub.sent(value);
+            if sent.is_multiple_of(1500) {
+                // SAFETY: the host's fence and event, under its lock.
+                unsafe {
+                    host.fence.SetEventOnCompletion(value, host.event).unwrap();
+                    WaitForSingleObject(host.event, INFINITE);
+                }
+                for &(_, at) in &stamps {
+                    // SAFETY: inside the mapping; the card has written it.
+                    let now = unsafe { std::ptr::read_volatile((rig.back as *const u64).add(at as usize)) };
+                    assert!(now >= last && now != 0, "{now} after {last}");
+                    last = now;
+                }
+            }
+        }
+        println!("{sent} stamps, {missed} times no room");
+    }
+
     /// On the card: what was sent is read back, in order, and the ring gives its stamps again.
     #[test]
     fn the_cards_time_is_read_back() {
