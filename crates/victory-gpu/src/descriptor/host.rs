@@ -413,8 +413,22 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
-    static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    solid(&TEXTURE, [0x80; 4])
+    solid(&NEUTRAL, [0x80; 4])
+}
+
+static NEUTRAL: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
+
+/// The magenta one of [`missing_for`].
+static MAGENTA: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
+/// Whether `resource` is one of the 1x1 textures shown in the place of one
+/// that is not there.
+fn is_stand_in(resource: &ID3D12Resource) -> bool {
+    use windows::core::Interface;
+    [&NEUTRAL, &MAGENTA].into_iter().any(|kept| {
+        kept.get().and_then(Option::as_ref).is_some_and(|made| made.as_raw() == resource.as_raw())
+    })
 }
 
 /// A 1x1 texture of one colour, made once in `kept`.
@@ -597,8 +611,11 @@ fn missing_colour(view: &View) -> bool {
 /// The neutral stand-in for null slots is Eduardo Oliveira's
 /// (trustno1-coder/VIctory-NVIDIA c9c53541, on for every 2D view).
 fn missing_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    static MAGENTA: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    let set = missing();
+    missing_as(missing(), view, at)
+}
+
+/// [`missing_for`], with the switch as `set` says.
+fn missing_as(set: Missing, view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     if set == Missing::Neutral {
         return neutral_for(view, at);
     }
@@ -3167,8 +3184,9 @@ impl HostHeap {
         if key == 0 || self.made.get(index) != Some(key) {
             return false;
         }
+        // (A colour in its place, `missing_for`, is no host copy of it.)
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && self.kept_in(index).is_some_and(|kept| !is_stand_in(&kept))
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
