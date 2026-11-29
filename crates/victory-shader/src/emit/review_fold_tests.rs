@@ -52,6 +52,8 @@ enum I {
     Add16 { d: u8, a: u8, b: u8 },
     /// SDWA `v_add_nc_u32` into a field, the rest kept
     Sdwa { d: u8, a: u8, b: u8, sel: u32 },
+    First { d: u8, v: u8 },
+    Barrier,
     Label(u32),
     Br(&'static str, u32),
 }
@@ -86,6 +88,8 @@ fn assemble(list: &[I], a: &mut Asm) {
                 a.words.push(op(Encoding::Vop2, "v_add_nc_u32") << 25 | u32::from(d) << 17 | u32::from(b) << 9 | 0xF9);
                 a.words.push(u32::from(x) | sel << 8 | 2 << 11 | 6 << 16 | 6 << 24);
             }
+            I::First { d, v } => a.vop1("v_readfirstlane_b32", d, vgpr(v)),
+            I::Barrier => a.sopp("s_barrier", 0),
             I::Label(l) => {
                 labels.insert(l, a.words.len());
             }
@@ -280,7 +284,13 @@ impl W {
                         (w.v[l][d as usize] & !(mask << at) | x << at, false)
                     });
                 }
-                I::Label(_) => {}
+                I::First { d, v } => {
+                    let e = self.m(M::R(EXEC));
+                    let l = if e == 0 { 0 } else { e.trailing_zeros() as usize };
+                    self.s[d as usize] = self.v[l][v as usize];
+                }
+                // (the waves share nothing here)
+                I::Barrier | I::Label(_) => {}
                 I::Br(name, to) => {
                     let go = match name {
                         "s_branch" => true,
@@ -751,6 +761,32 @@ fn a_loop_that_never_ends_comes_back() {
             println!("REVIEW endless {name}: card {} in {:?} (with the pipeline)", r.is_some(), t.elapsed());
         }
     }
+}
+
+/// A barrier in a loop, whose waves go round as often as each other, and the group comes back: the
+/// wave that never ends is cut and leaves, where the other waits at the barrier behind it.
+#[test]
+fn a_barrier_some_wave_never_comes_to_comes_back() {
+    let body = [
+        I::First { d: 12, v: 0 },
+        I::CmpLt { s: 12, k: 64 },
+        I::Br("s_cbranch_scc0", 2),
+        I::Label(1),
+        I::CiVcc { op: 0, d: 2, a: 1, b: 2 },
+        I::Br("s_branch", 1),
+        I::Label(2),
+        I::Barrier,
+        I::VAdd { d: 3, s: 1, b: 3 },
+    ];
+    let s = alone(&native(&body, 128)).expect("folds");
+    let t = std::time::Instant::now();
+    let r = card(&s, 128, &KS[..1]);
+    println!("REVIEW barrier behind an endless loop: card {} in {:?}", r.is_some(), t.elapsed());
+    let mut b = vec![I::M2 { op: 2, d: 40, a: M::R(40), b: M::R(40) }, I::Label(1), I::Save { d: 60, m: 20 }, I::Br("s_cbranch_execz", 2)];
+    b.extend([I::Barrier, I::Ci { op: 0, d: 2, co: 22, a: 1, b: 2, ci: M::R(22) }, I::Label(2)]);
+    b.extend([I::M2 { op: 1, d: EXEC, a: M::R(60), b: M::R(60) }, I::Add { d: 40, k: 1 }, I::CmpLt { s: 40, k: 4 }, I::Br("s_cbranch_scc1", 1)]);
+    // (every wave of a group with the same lanes: both come to the barrier, or none)
+    run(&b, 64, &KS);
 }
 
 /// Programs that do not translate, or hardly: how long until that is known.
