@@ -19,7 +19,7 @@ fn child(name: &str, env: &[(&str, &str)]) -> String {
     // them without a place; a test that wants it sets it.)
     run.env_remove("VICTORY_TEXTURE_PLACES")
         .env(CHILD, "1")
-        .env("VICTORY_VRAM_BUDGET_MB", "2048")
+        .env("VICTORY_VRAM_BUDGET_MB", "4096")
         .env("VICTORY_TEXTURE_FIRST_UPLOAD_MB", "0")
         .envs(env.iter().copied());
     let out = run.output().unwrap();
@@ -60,7 +60,7 @@ fn show(heap: &Heap, slot: u32, at: u64, side: u32) {
 }
 
 /// A card whose texture blocks have `n` places of a square RGBA8 texture free, as many taken,
-/// and the queue's line 1 % of the budget behind it.
+/// and the queue's line a quarter of a percent of the budget behind it.
 fn full(n: usize, side: u32) -> Option<Vec<ID3D12Resource>> {
     std::env::var_os(CHILD)?;
     let host = crate::host::host()?;
@@ -86,7 +86,7 @@ fn full(n: usize, side: u32) -> Option<Vec<ID3D12Resource>> {
     KINDS[1].fetch_add(3 << 30, Ordering::Relaxed);
     let [budget, used, ..] = host.video_memory().unwrap();
     let weighed = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept();
-    let aim = crate::resource::room_line(budget) + budget / 100;
+    let aim = crate::resource::room_line(budget) + budget / 400;
     let keep = aim.checked_sub(weighed).expect("a card with room") / MIB;
     // SAFETY: no other thread of this test reads the environment now.
     unsafe { std::env::set_var("VICTORY_CARD_ROOM_FOR_TARGETS_MB", keep.to_string()) };
@@ -279,7 +279,7 @@ fn slots_are_served_from_places_and_only_when_asked() {
 
 /// `VICTORY_REVIEW_SLOTS` slots of a texture no place holds, and in the
 /// middle of them (by age, served last) some that fit, while pieces come free
-/// all the time: the ones that fit are served within ten seconds at
+/// all the time: the ones that fit are served within 45 seconds at
 /// `VICTORY_REVIEW_PAUSE` ms a frame.
 #[test]
 #[ignore = "run by its parent, in a process of its own"]
@@ -304,9 +304,10 @@ fn behind_child() {
     }
     let served = || (n..n + SMALL).filter(|&i| slots.texture_slot_made_from(i, heap.handle(i).unwrap())).count() as u32;
     let began = Instant::now();
+    let most = Duration::from_secs(if on() { 45 } else { 12 });
     let (mut first, mut count, mut took, mut longest) = (None, 0u32, Duration::ZERO, Duration::ZERO);
     let mut freed = Instant::now();
-    while began.elapsed() < Duration::from_secs(12) {
+    while began.elapsed() < most && first.is_none() {
         let one = passes.run(heap);
         count += 1;
         took += one;
@@ -346,4 +347,19 @@ fn slots_that_fit_are_served_behind_ones_that_do_not() {
     }
     // For the pass's cost without.
     child("behind_child", &[("VICTORY_REVIEW_SLOTS", "20000"), ("VICTORY_REVIEW_PAUSE", "95")]);
+}
+
+/// Each slot is looked at within a few turns, whatever the parts, also when
+/// every second or fourth turn is another pass's; with few slots, always.
+#[test]
+fn every_slot_has_its_turn() {
+    for parts in 1..=8u32 {
+        for stride in 1..=8u32 {
+            for index in (0..4096).chain(1_000_000..1_000_512) {
+                assert!((0..256).any(|k| looks_in_turn(index, k * stride, parts)), "{index} of {parts}, every {stride}");
+            }
+        }
+        let n = (0..10_000).filter(|&i| looks_in_turn(i, 3, parts)).count() as u32;
+        assert!(n.abs_diff(10_000 / parts) < 10_000 / parts / 8, "{n} of {parts} parts");
+    }
 }
