@@ -13813,18 +13813,54 @@ mod present_lock_tests {
             return;
         }
         let Some(host) = host() else {
-            eprintln!("present-lock: no device");
-            return;
+            panic!("present-lock: no device");
         };
         let size = (64, 64);
         let over = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, size);
         let eight = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, size);
         let ten = texture(host, DXGI_FORMAT_R10G10B10A2_UNORM, size);
         let larger = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, (96, 64));
-        if host.present(&eight, 0, 0).is_none() {
-            eprintln!("present-lock: no swap chain here");
-            return;
-        }
+        // A swap chain of its own, without a window (a session without a
+        // desktop has none to show one in).
+        // SAFETY: plain object creation.
+        let swap_chain = unsafe {
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: BUFFERS,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            factory
+                .CreateSwapChainForComposition(&host.queue, &desc, None)
+                .and_then(|s| s.cast::<IDXGISwapChain3>())
+                .expect("a swap chain without a window")
+        };
+        let copy = host.new_list().unwrap();
+        copy.close();
+        host.presenter.lock().unwrap().presenter = Some(Presenter {
+            swap_chain,
+            width: 64,
+            height: 64,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            copy,
+            ahead: Vec::new(),
+            hwnd: HWND(std::ptr::null_mut()),
+            meter: Meter::new(),
+            composer: None,
+            panel: panel::Panel::new(),
+            notice: panel::Notice::new(),
+            advisor: panel::Advisor::new(),
+            menu: menu::Menu::new(),
+            tearing: false,
+            presents_tearing: false,
+            present_refused: false,
+        });
+        assert!(host.present(&eight, 0, 0).is_some());
         // Where the presenter stands: format, composer there, lists and
         // what they last flew as.
         let look = |what: &str| {
@@ -13841,6 +13877,7 @@ mod present_lock_tests {
                 p.ahead.iter().map(|a| a.1).collect::<Vec<_>>()
             );
             assert!(removed.is_ok());
+            assert!(!p.present_refused, "a present was refused");
             (p.format, p.composer.is_some(), p.ahead.len())
         };
         eprintln!("present-lock: sent ahead {}", late_free_present());
