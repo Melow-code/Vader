@@ -52,6 +52,9 @@ pub(crate) struct Pending {
     /// The last title frame a draw asked for it and found it not made
     /// ([`newest`]).
     asked_frame: AtomicU64,
+    /// Why there is no host pipeline, once one was not made
+    /// ([`super::host::last_refusal`]).
+    refused: OnceLock<String>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -316,6 +319,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
+            refused: OnceLock::new(),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -339,9 +343,15 @@ impl Pending {
         self.made.get_or_init(|| {
             // A failed translation must complete this queue entry and wake its waiters:
             // a panic left `made` empty for ever and the worker thread gone with it.
+            super::host::last_refusal();
             match catch_unwind(AssertUnwindSafe(build)) {
-                Ok(pipeline) => pipeline,
+                Ok(Some(pipeline)) => Some(pipeline),
+                Ok(None) => {
+                    let _ = self.refused.set(super::host::last_refusal().unwrap_or_default());
+                    None
+                }
                 Err(_) => {
+                    let _ = self.refused.set("its making panicked".to_owned());
                     tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                     None
                 }
@@ -380,6 +390,35 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
             })
         }
     }
+}
+
+/// Why `p` has no host pipeline (`crate::drops`); `None` if it has one.
+pub(crate) fn unmade(p: &Pending) -> Option<crate::drops::Why> {
+    use crate::drops::Why;
+    if p.left_out.is_some() {
+        return Some(Why::LeftOut);
+    }
+    match p.made.get() {
+        Some(Some(_)) => None,
+        None => Some(Why::Making),
+        Some(None) if untranslated(p).next().is_some() => Some(Why::Untranslated),
+        Some(None) => Some(Why::Refused),
+    }
+}
+
+/// What more is known of it: the reason it is left out for, the shaders that
+/// do not translate, what the host said to it.
+pub(crate) fn unmade_more(p: &Pending) -> String {
+    if let Some(why) = p.left_out {
+        return why.to_owned();
+    }
+    let failed: Vec<String> = untranslated(p).map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    if failed.is_empty() { p.refused.get().cloned().unwrap_or_default() } else { failed.join(" + ") }
+}
+
+/// The shaders of `p` that were translated and could not be.
+fn untranslated(p: &Pending) -> impl Iterator<Item = &Arc<Shader>> {
+    p.shaders.iter().filter(|s| matches!(s.translated.get(), Some(None)))
 }
 
 /// The hashes of the shaders `p` is made of.
@@ -1105,6 +1144,27 @@ mod tests {
     /// A pipeline left out on purpose (a ray-tracing resolve without the structure builder)
     /// is never queued, so never made: it is counted as left out, and named so, not as
     /// "being made" (some 630 indirect dispatches a frame were, in every gameplay frame).
+    /// Why a pipeline has no host pipeline, for the lines that name drops.
+    #[test]
+    fn a_pipeline_that_is_not_made_says_why() {
+        use crate::drops::Why;
+        let mut p = Pending::new(Vec::new(), None);
+        assert_eq!(unmade(&p), Some(Why::Making));
+        // (The making says what the host answered.)
+        p.make_with(|| {
+            super::super::host::refused_for_test("host pipeline refused", 0x8007_0057u32 as i32);
+            None
+        });
+        assert_eq!(unmade(&p), Some(Why::Refused));
+        assert_eq!(unmade_more(&p), "host pipeline refused: 0x80070057");
+        p.left_out = Some("left out for a test");
+        assert_eq!(unmade(&p), Some(Why::LeftOut));
+        assert_eq!(unmade_more(&p), "left out for a test");
+        let panicked = Pending::new(Vec::new(), None);
+        panicked.make_with(|| panic!("a test's panic"));
+        assert_eq!((unmade(&panicked), unmade_more(&panicked)), (Some(Why::Refused), "its making panicked".to_owned()));
+    }
+
     #[test]
     fn pipelines_left_out_are_counted_and_never_queued() {
         let mut p = Pending::new(Vec::new(), None);

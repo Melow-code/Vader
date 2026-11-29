@@ -1019,6 +1019,22 @@ fn looks_in_turn(index: u32, turn: u32, parts: u32) -> bool {
     parts <= 1 || mixed(index) % parts == mixed(turn) % parts
 }
 
+/// Slots a look found not to show the texture they were uploaded for.
+static HEAP_TEXTURES_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the host copy of the placed texture `view` shows was filled from
+/// the bytes its memory holds now.
+fn holds_its_bytes(view: &View) -> bool {
+    let first = match view {
+        View::Placed(false, _, desc) => crate::resource::first_mip(desc),
+        _ => return false,
+    };
+    matches!(
+        crate::descriptor::host::placed_texture(view),
+        Some(View::Shader(resource, _)) if crate::texture::unchanged(resource as This, first)
+    )
+}
+
 /// [`crate::resource::place_copy`] of the texture view a slot holds.
 fn place_slot(held: Option<&View>, scope: &crate::pool::places::Scope) -> crate::resource::PlaceCopy {
     match held {
@@ -2266,6 +2282,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        crate::drops::begins();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2280,7 +2297,7 @@ impl State {
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return crate::drops::because(crate::drops::Why::OtherKind);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2342,7 +2359,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+                return crate::drops::because(crate::drops::Why::NoIndices);
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -2394,6 +2411,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        crate::drops::begins();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2500,7 +2518,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
-                return false;
+                return crate::drops::because(crate::drops::Why::NoSlots);
             }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
@@ -2792,7 +2810,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return crate::drops::because(crate::drops::Why::NoSlots);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
@@ -2868,7 +2886,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return crate::drops::because(crate::drops::Why::NoSlots);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
@@ -3861,7 +3879,33 @@ impl State {
             };
             if let Some((at, len, print, look, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
-                if looked == print {
+                // Its memory is as it was uploaded, and the slot shows
+                // something else, with no flip to come: what was to show it
+                // was lost (its list never sent, the view not made then). It
+                // was passed over at every look, then out of the queue, and
+                // showed the neutral texture, or a stranger's, for good.
+                let shown_not = looked == print
+                    && rest(1, || {
+                        heap.handle(index).is_some_and(|handle| {
+                            !host.texture_slot_made_from(index, handle) && !host.texture_slot_flips(index, handle)
+                        })
+                    });
+                // Its copy holds those bytes: it is shown now. (Else it goes
+                // the whole way again.)
+                let filled = shown_not
+                    && rest(1, || {
+                        heap.handle(index).is_some_and(|handle| {
+                            let held = crate::descriptor::view(handle).is_some_and(|view| holds_its_bytes(&view));
+                            held && host.mirror(index, handle, true).is_some()
+                        })
+                    });
+                if shown_not {
+                    let n = HEAP_TEXTURES_LOST.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(n, slot = index, filled, "a slot passed over as up to date did not show its texture: shown now, or uploaded again");
+                    }
+                }
+                if looked == print && (filled || !shown_not) {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match looks.next(look, &pace) {
@@ -3870,12 +3914,12 @@ impl State {
                     });
                     continue;
                 }
-                changed = true;
-                if looks.painted_ms > 0 {
+                changed = !shown_not;
+                if changed && looks.painted_ms > 0 {
                     PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).note(at);
                 }
-                let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                let n = if changed { HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed) } else { 1 };
+                if changed && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -4053,6 +4097,7 @@ impl State {
                     if !first_upload {
                         refused += 1;
                         outcome(slot_outcome::HELD);
+                        rest(0, || heap.handle(index).is_some_and(|handle| host.texture_slot_held_back(index, handle)));
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
                             // (`most`), or until the card has room; the pass
@@ -4153,6 +4198,7 @@ impl State {
                 no_place += 1;
                 refused += 1;
                 outcome(slot_outcome::HELD);
+                rest(0, || heap.handle(index).is_some_and(|handle| host.texture_slot_held_back(index, handle)));
                 tells.tell(index, write, Told::Held(frame + most));
                 continue;
             }
@@ -4409,6 +4455,11 @@ impl State {
         served
     }
 
+    /// An indirect execution of the pipeline that is set did not run.
+    pub(crate) fn indirect_dropped(&self) {
+        crate::drops::note(self.pipeline as This);
+    }
+
     /// For the frame listing, after a dropped dispatch's line: its group
     /// counts and the compute root arguments it was recorded with (root
     /// constants as hex dwords, root views with the title buffer they
@@ -4458,6 +4509,8 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::because(crate::drops::Why::Builder);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4471,6 +4524,8 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::begins();
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4487,6 +4542,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4549,18 +4605,13 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program and left out for the surfaces it
+    /// is of (`crate::ambient::miss_left_out`, `VICTORY_RAYMISS_KEEP=0`).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        static KEEP: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        let keep = KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP"));
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && crate::ambient::miss_left_out(keep.as_deref(), self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4723,6 +4774,29 @@ impl State {
             }
             _ => entry(ResourceType::Uav, at),
         };
+        // Once per miss program: every image it writes. The stand-in writes
+        // one of them (the rays' light); a program left out leaves them all
+        // as they were, so a log says whether there are others.
+        if role == Role::Miss {
+            static WRITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut named = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() < 16 && !named.contains(&p.name) {
+                named.push(p.name.clone());
+                let writes: Vec<String> = t
+                    .used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                    .map(|u| {
+                        let at = (u.slot, u.table_offset_dwords);
+                        match entry(u.kind, at) {
+                            Some((d, _)) => format!("{at:?} {}x{} f{}", d.Width, d.Height, d.Format.0),
+                            None => format!("{at:?} no texture"),
+                        }
+                    })
+                    .collect();
+                tracing::info!(program = %p.name, layer, writes = %writes.join("; "), "what a reflections' miss program writes");
+            }
+        }
         // The optional neutral probe pass has no depth dependency. It has
         // its own root signature and must also work when real depth exists.
         let neutral_view = || {
@@ -5244,6 +5318,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5732,6 +5807,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5917,6 +5993,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6024,8 +6101,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
+        crate::drops::begins();
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            return false;
+            return crate::drops::because(crate::drops::Why::Builder);
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -6041,8 +6119,8 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
-            return false;
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=0)");
+            return crate::drops::because(crate::drops::Why::MissLeftOut);
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -6072,7 +6150,7 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         }
         // The copies and clamp passes below are recorded past no mesh
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
@@ -6081,14 +6159,14 @@ impl State {
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         };
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return false;
+                    return crate::drops::because(crate::drops::Why::Indirect);
                 }
             },
             None => None,
@@ -6098,11 +6176,11 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
@@ -6182,7 +6260,7 @@ impl State {
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                    return false;
+                    return crate::drops::because(crate::drops::Why::Indirect);
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;

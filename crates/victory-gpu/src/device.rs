@@ -346,6 +346,16 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+/// Calls of the methods below ([`unmade_pipelines`]).
+static UNMADE: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// The pipelines the title asked methods 0x1c8 (graphics) and 0x218 (compute)
+/// for and did not get, since the start.
+#[cfg(windows)]
+pub(crate) fn unmade_pipelines() -> [u32; 2] {
+    UNMADE.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
@@ -362,12 +372,25 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    use std::sync::atomic::Ordering;
+    let calls = UNMADE[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
+    }
+    #[cfg(windows)]
+    if crate::pipeline::prebuilt_check::on() {
+        use crate::pipeline::prebuilt_check::{COMPUTE_WORDS, GRAPHICS_WORDS, asked, stages};
+        let compute = SLOT == 0x218;
+        let mut bytes = vec![0u8; 8 * if compute { COMPUTE_WORDS } else { GRAPHICS_WORDS }];
+        if crate::host::read_into(desc, &mut bytes) {
+            let words: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+            let code = |(at, len)| {
+                let mut code = vec![0u8; len];
+                crate::host::read_into(at as *const u8, &mut code).then_some(code)
+            };
+            asked(compute, &stages(&words).into_iter().filter_map(code).collect::<Vec<_>>());
+        }
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
