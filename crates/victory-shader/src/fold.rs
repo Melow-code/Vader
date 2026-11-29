@@ -395,6 +395,7 @@ fn mask9(code: u32, half: Half, x: &Spare, side: &mut Side) -> Result<u32, Why> 
         128 => Ok(code),
         129..=192 | 255 if upper(half) => Ok(128),
         129..=192 | 255 => Ok(code),
+        193..=208 if upper(half) => Ok(193),
         193..=208 => Ok(code),
         _ => Err("a float or special constant as a lane mask"),
     }
