@@ -631,7 +631,7 @@ void main() {
 
     pub(crate) struct WarpHarness {
         pub(crate) device: ID3D12Device,
-        queue: ID3D12CommandQueue,
+        pub(crate) queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
         pub(crate) list: ID3D12GraphicsCommandList,
         fence: ID3D12Fence,

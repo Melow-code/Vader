@@ -4940,6 +4940,26 @@ impl State {
             };
             crate::list::ensure_state(list, resource as This, state);
         }
+        // The camera, in what the program reads of constants.
+        if crate::ambient::world::wanted(role) {
+            let buffers: Vec<(u64, u32)> = t
+                .used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Cbv)
+                .filter_map(|u| match (u.root, self.roots_ref(true).get(usize::from(u.slot))?) {
+                    (RootType::Table, Root::Table(table)) => {
+                        match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)? {
+                            View::Constant(address, size) => Some((address, size)),
+                            _ => None,
+                        }
+                    }
+                    (RootType::Descriptor, Root::View(address)) => Some((*address, 4096)),
+                    _ => None,
+                })
+                .filter(|(address, size)| *address != 0 && *size >= 64)
+                .collect();
+            crate::ambient::world::look(role, &buffers, [seen.Width as u32, seen.Height]);
+        }
         let ran = crate::ambient::after(list, role, &Views {
             image,
             depth,

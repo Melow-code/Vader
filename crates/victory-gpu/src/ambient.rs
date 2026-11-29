@@ -19,9 +19,10 @@
 //! its surroundings they cover, as a directional value (first-order harmonics
 //! at 160x90 points, taken between them by depth).
 //!
-//! What it assumes: what is not on screen sends out what is (with a slow
-//! mean of the last seconds, so that turning into a dark corner is not black
-//! at once). No occlusion but the creases'.
+//! What it assumes: what was never seen sends out what was. What left the
+//! picture is kept, and walls stand between, in [`world`]; with
+//! `VICTORY_AMBIENT_WORLD=0` what is not on screen sends out what is (with a
+//! slow mean of the last seconds), and there is no occlusion but the creases'.
 //!
 //! `VICTORY_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
@@ -65,6 +66,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+
+pub(crate) mod world;
+
+use world::{WORDS, World};
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -340,7 +345,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=32, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3), UAV(u4)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -350,7 +355,12 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    uint chroma_scrub;
+    uint chroma_scrub; float rest; float now; uint flags;
+    // The passes of `ambient/world.rs`.
+    float3 eye; float squash;
+    float3 right; float fade;
+    float3 up; float rate;
+    float3 fwd; float spare;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -361,6 +371,10 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// What is kept of the light around (`ambient/world.rs`): first the eye of the
+// picture placed last and its axes, then the eye the map is about, with the
+// geometric mean of the map's light.
+RWStructuredBuffer<float4> world : register(u3);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -384,6 +398,11 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
+#ifdef WORLD_KEEP
+        // A spot far over the surroundings counts by its square root.
+        float top = squash * world[4].w, has = dot(c, LUMA);
+        if (top > 0.0 && has > top) c *= sqrt(top / has);
+#endif
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
@@ -517,7 +536,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, cells[CELLS].rgb, rest) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -662,7 +681,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, rest) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -727,16 +746,19 @@ struct Pass {
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// What keeps the light around in the world (`None`: off, or one of its
+    /// passes did not compile).
+    world: Option<World>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(device: &ID3D12Device, with_world: bool, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}{}", world::SOURCE), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -767,6 +789,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    let world = with_world
+        .then(|| World::make(&mut pipeline, buffer(world::BYTES)))
+        .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "the light around is not kept in the world")).ok());
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -781,6 +806,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         bound,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
+        world,
     })
 }
 
@@ -788,7 +814,7 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 fn build() -> Option<Pass> {
     let host = host()?;
-    make(&host.device, |bytes| host.uav_buffer(bytes))
+    make(&host.device, world::squash().is_some(), |bytes| host.uav_buffer(bytes))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
         .ok()
 }
@@ -1258,7 +1284,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1269,58 +1295,120 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
-    let l = &list.list;
+    words[13] = 0.2f32.to_bits();
+    // `VICTORY_AB=<s>,VICTORY_AMBIENT_WORLD_ON` (diagnostics): from the
+    // picture alone and back. (What was kept is kept on meanwhile by neither.)
+    let world = pass.world.as_ref().filter(|_| crate::toggled!("VICTORY_AMBIENT_WORLD_ON"));
+    if let Some((world, squash)) = world.zip(world::squash()) {
+        list.keep(&world.kept);
+        let now = crate::host::now_ms();
+        let since = if role == Role::Radiance { world::since_last(now) } else { 0.0 };
+        let forget = role == Role::Radiance && !KEPT.load(Ordering::Relaxed);
+        world::words(&mut words, squash, world::camera(), now, since, forget);
+    }
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
+    unsafe { record(&list.list, pass, world, role, views, &words) };
+    match role {
+        Role::Radiance => KEPT.store(true, Ordering::Relaxed),
+        Role::Resolve => {
+            if constant == 0.0 {
+                GATHERED.store(true, Ordering::Relaxed);
+            }
+            note_resolve();
+        }
+        Role::Reflect => note_held(),
+        Role::Miss => GATHERED.store(true, Ordering::Relaxed),
+        Role::Air | Role::Alpha => {}
+    }
+    true
+}
+
+/// Records the passes of `role`. The constant is `words[1]`.
+///
+/// # Safety
+/// An open list with the heap of the views set, their textures in the states
+/// the views need; the pass's buffers and pipelines outlive its execution.
+unsafe fn record(
+    l: &ID3D12GraphicsCommandList,
+    pass: &Pass,
+    world: Option<&World>,
+    role: Role,
+    views: &Views,
+    words: &[u32; WORDS],
+) {
+    let estimate = f32::from_bits(words[1]) == 0.0;
+    // SAFETY: the caller's.
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        if let Some(world) = world {
+            let at = world.kept.GetGPUVirtualAddress();
+            l.SetComputeRootUnorderedAccessView(5, at);
+            l.SetComputeRootUnorderedAccessView(6, at + world::NEAREST);
+        }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
-        match role {
-            Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
-                KEPT.store(true, Ordering::Relaxed);
+        // (The points, from this frame's depth.)
+        let gather = || match world {
+            Some(world) => run(&world.gather, 10, 45, 1),
+            None => {
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
             }
+        };
+        match role {
+            Role::Radiance => match world {
+                Some(world) => {
+                    run(&world.keep, 8, 9, 1);
+                    run(&world.sort, 36, 1, 1);
+                    run(&world.inject, 6, 6, 1);
+                    run(&world.settle, 36, 1, 1);
+                    run(&world.mean, 1, 1, 1);
+                    run(&world.parts, 3, 3, 1);
+                }
+                None => {
+                    run(&pass.keep, 8, 9, 1);
+                    run(&pass.mean, 1, 1, 1);
+                }
+            },
             Role::Air | Role::Alpha => {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
-                if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
-                    GATHERED.store(true, Ordering::Relaxed);
+                if estimate {
+                    if let Some(world) = world {
+                        run(&world.place, 8, 9, 1);
+                    }
+                    gather();
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                note_resolve();
             }
             Role::Reflect => {
                 if let Some(hold) = &pass.hold {
                     run(hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                    note_held();
                 }
             }
             Role::Miss => {
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                GATHERED.store(true, Ordering::Relaxed);
+                // The points afresh: the diffuse stand-in makes them later in
+                // the frame.
+                if let Some(world) = world {
+                    run(&world.place, 8, 9, 1);
+                }
+                gather();
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -1624,7 +1712,7 @@ mod tests {
         use windows::core::Interface;
         const SIDE: u32 = 16;
         let host = host()?;
-        let pass = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let pass = make(&host.device, true, |bytes| host.uav_buffer(bytes)).expect("the passes");
         let device = &host.device;
         // SAFETY: plain creations and recording on a queue of the test's own,
         // waited for before what it names goes; the mappings are as long as
@@ -1733,16 +1821,17 @@ mod tests {
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step as usize },
             );
             let floats = [level, 0.0, 0.0, 0.6, 0.1, 0.45];
-            let mut words = [0u32; 12];
+            let mut words = [0u32; WORDS];
             for (to, v) in words.iter_mut().zip(floats) {
                 *to = v.to_bits();
             }
+            words[13] = 0.2f32.to_bits();
             (words[6], words[7]) = (SIDE, SIDE);
             words[9] = 4.0f32.to_bits();
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.raise);
-            list.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu);
             list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(step) });
             list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1832,7 +1921,7 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        make(&host.device, true, |bytes| host.uav_buffer(bytes)).expect("the passes");
     }
 
     fn pack_rgb9e5(c: [f32; 3]) -> u32 {
@@ -1915,7 +2004,7 @@ mod tests {
                 eprintln!("no {label} D3D12 device; skipped");
                 continue;
             };
-            let pass = make(&harness.device, |bytes| Some(harness.default_uav(bytes)))
+            let pass = make(&harness.device, false, |bytes| Some(harness.default_uav(bytes)))
                 .expect("ambient passes build");
 
             // SAFETY: plain D3D12 resource/descriptor creation and mapped buffers.
@@ -2147,7 +2236,8 @@ mod tests {
                     )]);
 
                     // RS: RootConstants(13, b0), SRV(t0)=depth, UAV(u0)=light, UAV(u1)=cells, UAV(u2)=points.
-                    let mut words = [0u32; 13];
+                    let mut words = [0u32; WORDS];
+                    words[13] = 0.2f32.to_bits(); // rest
                     words[0] = 1.0f32.to_bits(); // level
                     words[1] = 0.0f32.to_bits(); // constant
                     words[2] = 0.0f32.to_bits(); // strength
@@ -2165,7 +2255,7 @@ mod tests {
                     list.SetDescriptorHeaps(&[Some(heap.clone())]);
                     list.SetComputeRootSignature(&pass.root);
                     list.SetPipelineState(&pass.raise);
-                    list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+                    list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
                     list.SetComputeRootDescriptorTable(1, gpu0);
                     list.SetComputeRootDescriptorTable(2, gpu1);
                     list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
