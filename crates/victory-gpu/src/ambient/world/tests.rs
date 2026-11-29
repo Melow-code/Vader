@@ -1,3 +1,5 @@
+mod review;
+
 use super::*;
 use crate::ambient::{Pass, Role, Views, make, record};
 use crate::indirect::tests::WarpHarness;
@@ -153,7 +155,13 @@ fn this_frames_camera_is_settled_on() {
     assert_eq!(search.settled, Some(Spot { buffer: 1, at: 0x200, columns: true }));
     assert!(reads.get() < 16 * 1024, "{}", reads.get());
     // It went away: looked for again.
-    assert!(search.look(&[64], aspect, |_, _, bytes| { bytes.fill(0); true }).is_none());
+    for _ in 0..Search::GONE {
+        let none = search.look(&[64], aspect, |_, _, bytes| {
+            bytes.fill(0);
+            true
+        });
+        assert!(none.is_none());
+    }
     assert_eq!(search.settled, None);
 }
 
@@ -387,7 +395,7 @@ impl Bench {
     }
 
     fn passes_with(&self, role: Role, camera: &Camera, since: f32, constant: f32) {
-        let views = self.views(if role == Role::Radiance { 2 } else { 1 });
+        let views = self.views(if matches!(role, Role::Radiance | Role::Miss) { 2 } else { 1 });
         let mut words = self.words(role, camera, since);
         words[1] = constant.to_bits();
         let world = self.pass.world.as_ref().filter(|_| self.world);

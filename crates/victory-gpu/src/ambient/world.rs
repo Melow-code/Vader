@@ -104,10 +104,18 @@ float solid(uint at) {
     float l = length(d);
     return 4.0 / (WX * WX) / (l * l * l);
 }
-// How much a surface seen that long ago counts (all of it at first: a view
-// turned away must not move the estimate).
+// How much a surface seen that long ago counts: all of it at first (a view
+// turned away must not move the estimate), a third for long, in the end
+// nothing (it may be another hour's, or never have been there).
+#define FORGOTTEN (10.0 * fade)
 float kept_of(float last) {
-    return max(exp(-max(now - last - 0.5 * fade, 0.0) / fade), 0.3);
+    float since = max(now - last, 0.0);
+    return max(exp(-max(since - 0.5 * fade, 0.0) / fade), 0.3 * saturate(2.0 - since / (0.5 * FORGOTTEN)));
+}
+// The surfaces were placed, and their light is not laid on them yet (2: it
+// is; another frame's is not theirs).
+bool placed_anew() {
+    return world[0].w > 0.0 && world[0].w < 1.5;
 }
 #endif
 
@@ -135,7 +143,7 @@ void place_world(uint3 at : SV_DispatchThreadID) {
         world[0] = float4(eye, 1.0);
         world[1] = float4(right, tan_y * size.x / size.y);
         world[2] = float4(up, tan_y);
-        world[3] = float4(fwd, 0.0);
+        world[3] = float4(fwd, float(flags & 1));
     }
 }
 #endif
@@ -145,9 +153,13 @@ void place_world(uint3 at : SV_DispatchThreadID) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void sort(uint3 at : SV_DispatchThreadID) {
-    if ((flags & 1) == 0 || (flags & 2) != 0 || world[0].w == 0.0) return;
+    if ((flags & 2) != 0 || world[0].w == 0.0) return;
+    // Not from, nor to, a picture whose camera is not known: its axes are not
+    // the world's. Nor over a change of all the light there is (`mean_world`).
+    if (placed_anew() && (world[3].w == 0.0 || world[5].x == 0.0)) return;
+    if (world[5].y != 0.0) return;
     float4 was = world[OLD + 3 * at.x];
-    if (was.w <= 0.0) return;
+    if (was.w <= 0.0 || now - world[OLD + 3 * at.x + 1].w >= FORGOTTEN) return;
     // Another place altogether (a cut, a journey): nothing is kept.
     float3 moved = world[0].xyz - world[4].xyz;
     if (dot(moved, moved) > 25.0 * 25.0) return;
@@ -177,7 +189,7 @@ void inject(uint3 at : SV_DispatchThreadID) {
     }
     float3 light = 0, where = 0, n = 0;
     float counted = 0, valid = 0, deep = 0;
-    if (world[0].w > 0.0) {
+    if (placed_anew()) {
         // The middle one first: the others count if they are about as far.
         for (int k = 0; k < 9; k++) {
             int m = k == 0 ? 4 : (k <= 4 ? k - 1 : k);
@@ -220,7 +232,7 @@ void inject(uint3 at : SV_DispatchThreadID) {
 
 #ifdef W_SETTLE
 groupshared float4 sums[64];
-groupshared float2 logs[64];
+groupshared float4 logs[64];
 // The map is the old one from here on; what it sends out on the mean, a
 // group of places each.
 [RootSignature(RS)]
@@ -228,13 +240,22 @@ groupshared float2 logs[64];
 void settle(uint3 at : SV_DispatchThreadID, uint i : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint t = at.x;
     float4 a = world[NEW + 3 * t], b = world[NEW + 3 * t + 1];
+    // How the light of a surface seen before and now has changed: what it is
+    // now, before it was followed (`rate`), over what was kept of it.
+    float4 old = world[OLD + 3 * t];
+    float2 change = 0;
+    if (a.w > 0.0 && old.w > 0.0 && b.w == now && distance(a.xyz, old.xyz) < 0.15 * world[NEW + 3 * t + 2].w) {
+        float kept = max(dot(world[OLD + 3 * t + 1].rgb, LUMA), 1e-6);
+        float seen_now = max(kept + (dot(b.rgb, LUMA) - kept) / max(rate, 1e-3), 1e-6);
+        change = float2(clamp(log(seen_now / kept), -7.0, 7.0), 1.0) * solid(t);
+    }
     world[OLD + 3 * t] = a;
     world[OLD + 3 * t + 1] = b;
     world[OLD + 3 * t + 2] = world[NEW + 3 * t + 2];
     nearest[t] = NONE;
     float w = a.w > 0.0 ? solid(t) * kept_of(b.w) : 0.0;
     sums[i] = float4(b.rgb, 1.0) * w;
-    logs[i] = float2(log(max(dot(b.rgb, LUMA), 1e-6)), 1.0) * w;
+    logs[i] = float4(float2(log(max(dot(b.rgb, LUMA), 1e-6)), 1.0) * w, change);
     for (uint step = 32; step > 0; step >>= 1) {
         GroupMemoryBarrierWithGroupSync();
         if (i < step) { sums[i] += sums[i + step]; logs[i] += logs[i + step]; }
@@ -242,16 +263,17 @@ void settle(uint3 at : SV_DispatchThreadID, uint i : SV_GroupIndex, uint3 group 
     GroupMemoryBarrierWithGroupSync();
     if (i != 0) return;
     world[SUMS + 2 * group.x] = sums[0];
-    world[SUMS + 2 * group.x + 1] = float4(logs[0], 0.0, 0.0);
+    world[SUMS + 2 * group.x + 1] = logs[0];
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean_world() {
     float4 sum = 0;
-    float2 low = 0;
+    float2 low = 0, change = 0;
     for (uint g = 0; g < PLACES / 64; g++) {
         sum += world[SUMS + 2 * g];
         low += world[SUMS + 2 * g + 1].xy;
+        change += world[SUMS + 2 * g + 1].zw;
     }
     if (sum.w <= 0.0) {
         // Nothing placed yet: the picture.
@@ -265,10 +287,20 @@ void mean_world() {
     // (After a cut too.)
     float3 moved = world[0].xyz - world[4].xyz;
     bool fresh = was.a <= 0.0 || (flags & 2) != 0 || dot(moved, moved) > 25.0 * 25.0;
+    // (And from a map of the picture alone to one of the world, or back.)
+    fresh = fresh || (placed_anew() && (world[3].w == 0.0) != (world[5].x == 0.0));
     cells[CELLS] = float4(fresh ? mean : lerp(was.rgb, mean, follow), 1.0);
     float low_mean = exp(low.x / low.y);
     float low_was = world[4].w;
     world[4] = float4(world[0].xyz, low_was > 0.0 && !fresh ? lerp(low_was, low_mean, follow) : low_mean);
+    // All that is seen at once eight times brighter or darker than it was (the
+    // hour has jumped, the lights went out): what is not seen has most likely
+    // changed as well, and is not kept (the picture is what there is). A tenth
+    // of a steradian says so at the least.
+    bool other = change.y > 0.1 && abs(change.x) > 2.08 * change.y;
+    // (Whether the map is the world's, and whether to forget it.)
+    if (placed_anew()) world[5] = float4(world[3].w, other ? 1.0 : 0.0, 0.0, 0.0);
+    if (world[0].w > 0.0) world[0].w = 2.0;
 }
 #endif
 
@@ -498,6 +530,14 @@ impl Camera {
         [self.right, self.up, self.forward].iter().all(|v| v.iter().filter(|c| c.abs() > 1e-5).count() == 1)
     }
 
+    /// A mirror's or water's: as one turns left, it turns right.
+    fn mirrored(&self) -> bool {
+        let v = |a: [f32; 3]| a.map(f64::from);
+        let (r, u) = (v(self.right), v(self.up));
+        let across = [r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]];
+        dot(across, v(self.forward)) > 0.0
+    }
+
     /// Whether the two are the same but for a jitter.
     fn same(&self, other: &Self) -> bool {
         let near = |a: [f32; 3], b: [f32; 3], by: f32| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by);
@@ -521,9 +561,15 @@ const LOOKED: usize = 16384;
 fn cameras(buffer: usize, bytes: &[u8], aspect: f32) -> Vec<(Spot, Camera)> {
     let floats: Vec<f32> =
         bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    // (Few numbers get past the length of `w`.)
+    let unit = |at: usize, columns: bool| {
+        let w = if columns { [at + 3, at + 7, at + 11] } else { [at + 12, at + 13, at + 14] };
+        (w.iter().map(|&i| floats[i] * floats[i]).sum::<f32>() - 1.0).abs() < 4e-3
+    };
     (0..floats.len().saturating_sub(15))
         .step_by(4)
         .flat_map(|at| [(at, true), (at, false)])
+        .filter(|&(at, columns)| unit(at, columns))
         .filter_map(|(at, columns)| {
             let m: &[f32; 16] = floats[at..at + 16].try_into().ok()?;
             Some((Spot { buffer, at: at * 4, columns }, Camera::of(m, columns, aspect)?))
@@ -546,11 +592,19 @@ struct Search {
     settled: Option<Spot>,
     /// Looks that found nothing.
     missed: u32,
+    /// Looks in a row that found none at the place settled on.
+    gone: u32,
+    /// The camera moved between the last two looks.
+    moving: bool,
+    looks: u32,
 }
 
 impl Search {
     /// Frames the camera moves in before a place is settled on.
     const MOVES: u32 = 8;
+    /// Looks that find none at the place settled on before another is looked
+    /// for: two programs of one role, whose constants differ, may take turns.
+    const GONE: u32 = 16;
 
     /// The camera of this frame; `read(buffer, offset, bytes)` reads the
     /// program's constants.
@@ -565,8 +619,13 @@ impl Search {
             if buffers.get(spot.buffer).is_some_and(|&len| spot.at + 64 <= len) && read(spot.buffer, spot.at, &mut bytes) {
                 let m = std::array::from_fn(|i| f32::from_le_bytes([0, 1, 2, 3].map(|k| bytes[4 * i + k])));
                 if let Some(camera) = Camera::of(&m, spot.columns, aspect) {
+                    self.gone = 0;
                     return Some(camera);
                 }
+            }
+            self.gone += 1;
+            if self.gone < Self::GONE {
+                return None;
             }
             *self = Self::default();
         }
@@ -575,12 +634,34 @@ impl Search {
         if self.missed > 120 && !self.missed.is_multiple_of(120) {
             return None;
         }
+        // While the camera stands still the places known are looked at alone,
+        // but for now and then.
+        self.looks += 1;
         let mut found = Vec::new();
-        for (buffer, &len) in buffers.iter().enumerate() {
-            let mut bytes = vec![0u8; len.min(LOOKED) & !15];
-            if read(buffer, 0, &mut bytes) {
-                found.extend(cameras(buffer, &bytes, aspect));
+        if !self.moving && !self.looks.is_multiple_of(32) {
+            let mut bytes = [0u8; 64];
+            for (spot, _) in &self.last {
+                if buffers.get(spot.buffer).is_some_and(|&len| spot.at + 64 <= len) && read(spot.buffer, spot.at, &mut bytes) {
+                    found.extend(
+                        cameras(spot.buffer, &bytes, aspect)
+                            .into_iter()
+                            .filter(|(s, _)| s.columns == spot.columns)
+                            .map(|(_, camera)| (*spot, camera)),
+                    );
+                }
             }
+        }
+        if found.is_empty() {
+            for (buffer, &len) in buffers.iter().enumerate() {
+                let mut bytes = vec![0u8; len.min(LOOKED) & !15];
+                if read(buffer, 0, &mut bytes) {
+                    found.extend(cameras(buffer, &bytes, aspect));
+                }
+            }
+        }
+        // (What was found last stays: another program of the role may be next.)
+        if found.is_empty() {
+            return None;
         }
         let before = |spot: &Spot| self.last.iter().find(|(s, _)| s == spot).map(|(_, c)| *c);
         let mut moved = false;
@@ -595,11 +676,13 @@ impl Search {
             }
         }
         self.moved += u32::from(moved);
-        // One whose place is known first; then the first there is.
+        self.moving = moved;
+        // One that is no mirror's and whose place is known first; then the
+        // first there is.
         let pick = found
             .iter()
             .filter(|(s, _)| !self.late.contains(s))
-            .min_by_key(|(s, c)| (c.turned_only, s.buffer, s.at))
+            .min_by_key(|(s, c)| (c.mirrored(), c.turned_only, s.buffer, s.at))
             .or_else(|| found.first())
             .copied();
         self.last = found;
@@ -624,20 +707,28 @@ struct Eye {
 
 static EYE: Mutex<Option<Eye>> = Mutex::new(None);
 
+/// Whether a program of `role` is to be looked through now.
+pub(crate) fn wanted(role: super::Role) -> bool {
+    use super::Role;
+    if squash().is_none() || !matches!(role, Role::Resolve | Role::Radiance | Role::Miss | Role::Reflect) {
+        return false;
+    }
+    let frame = crate::frame::current();
+    let eye = EYE.lock().unwrap_or_else(|e| e.into_inner());
+    role == Role::Resolve || !eye.as_ref().and_then(|e| e.camera).is_some_and(|(at, _)| at == frame)
+}
+
 /// Looks for the camera in the constants of a program followed: `buffers`,
 /// the address and size of each of its constant buffers, for a picture
 /// `size` big. The diffuse resolve's own constants are asked first; another
 /// program's serve while the resolve's hold none.
 pub(crate) fn look(role: super::Role, buffers: &[(u64, u32)], size: [u32; 2]) {
-    if squash().is_none() || size.contains(&0) {
+    if !wanted(role) || size.contains(&0) {
         return;
     }
     let frame = crate::frame::current();
     let mut eye = EYE.lock().unwrap_or_else(|e| e.into_inner());
     let eye = eye.get_or_insert_default();
-    if eye.camera.is_some_and(|(at, _)| at == frame) && role != super::Role::Resolve {
-        return;
-    }
     let at = eye.searches.iter().position(|(r, _)| *r == role).unwrap_or_else(|| {
         eye.searches.push((role, Search::default()));
         eye.searches.len() - 1

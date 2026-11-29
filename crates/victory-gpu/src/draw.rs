@@ -4941,7 +4941,7 @@ impl State {
             crate::list::ensure_state(list, resource as This, state);
         }
         // The camera, in what the program reads of constants.
-        if matches!(role, Role::Resolve | Role::Radiance | Role::Miss | Role::Reflect) {
+        if crate::ambient::world::wanted(role) {
             let buffers: Vec<(u64, u32)> = t
                 .used
                 .iter()

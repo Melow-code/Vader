@@ -1401,6 +1401,9 @@ unsafe fn record(
             Role::Miss => {
                 // The points afresh: the diffuse stand-in makes them later in
                 // the frame.
+                if let Some(world) = world {
+                    run(&world.place, 8, 9, 1);
+                }
                 gather();
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
