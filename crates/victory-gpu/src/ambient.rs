@@ -1107,6 +1107,38 @@ impl Ran {
     }
 }
 
+/// Whether the stand-in follows an indirect dispatch of a program of `role`
+/// (`counted`: with a count buffer). The resolves not after one: a count of
+/// 0 runs no resolve, and the pass would rewrite the image's earlier contents
+/// (Vice-Tay fa90adf).
+///
+/// The diffuse resolve only with `VICTORY_AMBIENT_INDIRECT=1` (off): that the
+/// title dispatches it indirectly is not known, and the log says so once if it
+/// does. Raising the whole image after each of several such dispatches of a
+/// frame is the same as after the last (`raising_twice_is_raising_once`),
+/// except for `VICTORY_AMBIENT_ONCE`, whose shares would be those of light
+/// raised already: not followed with it.
+pub(crate) fn follows_indirect(role: Role, counted: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_INDIRECT").is_some_and(|v| v == "1"));
+    if role == Role::Resolve {
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| {
+            tracing::info!(counted, on, "the title resolves the diffuse light by an indirect dispatch (VICTORY_AMBIENT_INDIRECT=1: followed)");
+        });
+    }
+    follows(role, counted, on && !once())
+}
+
+fn follows(role: Role, counted: bool, resolve: bool) -> bool {
+    match role {
+        Role::Miss | Role::Alpha => true,
+        Role::Reflect => !counted,
+        Role::Resolve => resolve && !counted,
+        Role::Radiance | Role::Air => false,
+    }
+}
+
 fn note_resolve() {
     static RAN: Mutex<Ran> = Mutex::new(Ran { began: None, last: None, frames: 0 });
     let said = RAN.lock().unwrap_or_else(|e| e.into_inner()).note(crate::frame::current(), crate::host::now_ms());

@@ -6046,14 +6046,9 @@ impl State {
         // the run before: the tables noted are another program's.)
         if kind == DISPATCH
             && !joined
-            && let Some(
-                role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha | crate::ambient::Role::Reflect),
-            ) = p.stages.first().and_then(|s| s.shader.ambient)
-            // The reflections' resolve not after a count buffer: a count of 0
-            // runs no resolve, and the hold would rewrite the image's earlier
-            // contents (Vice-Tay fa90adf).
-            && (role != crate::ambient::Role::Reflect || counter.is_none())
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
+            && crate::ambient::follows_indirect(role, counter.is_some())
         {
             unsettle_indirect(list);
             if self.ambient(list, p, role) {
