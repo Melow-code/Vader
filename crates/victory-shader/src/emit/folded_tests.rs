@@ -1072,3 +1072,94 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
+
+/// `v1..v4` = t + 1..4, `s12` = 1, `s13` = 2.
+fn first_four() -> Code {
+    let mut c = Code::default();
+    for v in 1..5u8 {
+        c.vop2("v_add_nc_u32", v, int(i32::from(v)), 0);
+    }
+    c.a.sop1("s_mov_b32", 12, int(1));
+    c.a.sop1("s_mov_b32", 13, int(2));
+    c
+}
+
+/// Runs `c` with v1..v4, s12 and s13 of each of 64 lanes stored behind it, translated as a
+/// title's program, and compares them with `want(constants, lane)`.
+fn check_translated<const N: usize>(mut c: Code, sets: &[[u32; N]], want: impl Fn(&[u32; N], u32) -> [u32; 6]) {
+    c.vop2("v_lshlrev_b32", 10, int(5), 0);
+    for v in 1..5u8 {
+        c.store(v, 10, 4 * u32::from(v - 1));
+    }
+    for (k, s) in [12u8, 13].into_iter().enumerate() {
+        c.a.vop1("v_mov_b32", 11, sgpr(s));
+        c.store(11, 10, 16 + 4 * k as u32);
+    }
+    let shader = folded_as_translated(&native(&c.words(), 64, 0));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    for k in sets {
+        let Some(out) = run(&shader, k, 64 * 8) else { return };
+        for t in 0..64u32 {
+            let got = &out[8 * t as usize..8 * t as usize + 6];
+            assert_eq!(got, want(k, t), "constants {k:x?}, lane {t}: v1..v4, s12, s13");
+        }
+    }
+}
+
+/// Scalar code behind a skip on EXEC is the wave's: it runs when some lane is left, and what it
+/// sets is every lane's, of those that were skipped too.
+#[test]
+fn a_scalar_set_behind_a_skip_is_every_lanes() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.branch("s_cbranch_execz", "over");
+    c.a.sop1("s_mov_b32", 12, int(9));
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("over");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[20], [40], [0], [64], [1]], |&[s0], t| {
+        [t + 1, t + 2 + if t < s0 { 40 } else { 0 }, t + 3, t + 4, if s0 > 0 { 9 } else { 1 }, 2]
+    });
+}
+
+/// A skip whose condition over both halves' compares is too large to follow lane by lane: the
+/// fold takes it wave-wide from the start. (Slow: about 80 s in a debug build.)
+#[test]
+#[ignore]
+fn a_condition_too_large_lane_by_lane_is_folded() {
+    let mut c = first_four();
+    let mask = |i: u8| 44 + 2 * i;
+    for i in 0..8 {
+        c.vop2("v_add_nc_u32", 1 + i % 4, int(3), 1 + i % 4);
+        c.a.vop3("v_cmp_gt_u32", mask(i), 0, &[sgpr(0), vgpr(1 + i % 4)]);
+    }
+    c.a.sop1("s_mov_b64", 20, int(0));
+    for i in 0..8 {
+        c.vop2("v_add_nc_u32", 1 + i % 4, int(5), 1 + i % 4);
+        c.a.vop3("v_cmp_ne_u32", 22, 0, &[sgpr(1), vgpr(1 + i % 4)]);
+        c.a.sop2("s_and_b64", 24, sgpr(22), sgpr(mask(i)));
+        c.a.sop2("s_or_b64", 20, sgpr(20), sgpr(24));
+    }
+    c.a.sop1("s_and_saveexec_b64", 30, sgpr(20));
+    c.branch("s_cbranch_execz", "over");
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("over");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[40, 30], [3, 7], [0, 0], [90, 41]], |&[s0, s1], t| {
+        let mut v = [t + 1, t + 2, t + 3, t + 4];
+        let mut first = [false; 8];
+        for i in 0..8 {
+            v[i % 4] += 3;
+            first[i] = s0 > v[i % 4];
+        }
+        let mut on = false;
+        for i in 0..8 {
+            v[i % 4] += 5;
+            on |= first[i] && s1 != v[i % 4];
+        }
+        [v[0], v[1] + if on { 40 } else { 0 }, v[2], v[3], 1, 2]
+    });
+}
