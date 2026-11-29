@@ -428,3 +428,74 @@ mod tests {
         assert_eq!(print_before(Some((16, 8, 99)), (16, 8), true, now), (16, 8, 16_008));
     }
 }
+
+#[cfg(test)]
+mod review_mandy {
+    use super::*;
+
+    const USUAL: Looks = Looks { by_frames: false, every_ms: 0, painted_ms: 0 };
+
+    /// At any frame rate there is, an unchanged texture costs six looks, no
+    /// two in one frame, and the queue lets go of it.
+    #[test]
+    fn six_looks_and_no_more_at_any_rate() {
+        for ms in [1u64, 4, 7, 16, 33, 66, 100, 250, 1_000, 5_000, 60_000] {
+            let mut pace = Pace::new();
+            for frame in 0..64 {
+                pace.note(frame, frame * ms);
+            }
+            let (mut looks, mut look, mut frames) = (1, 0u8, USUAL.first(&pace));
+            assert!(frames >= 1);
+            while let Some((wait, next)) = USUAL.next(look, &pace) {
+                assert!(wait >= 1 && next == look + 1);
+                (frames, look, looks) = (frames + wait, next, looks + 1);
+            }
+            assert_eq!(looks, 6, "{ms} ms");
+            assert!(frames * ms >= 57_000, "{ms} ms: over after {} ms", frames * ms);
+        }
+    }
+
+    /// The pace follows a rate that changes within its 31 frames, and half of
+    /// them are enough; a clock or a count that goes back changes nothing.
+    #[test]
+    fn the_pace_takes_the_rate_of_the_last_frames() {
+        let mut pace = Pace::new();
+        let mut now = 0;
+        for frame in 0..40 {
+            now += 16;
+            pace.note(frame, now);
+        }
+        assert_eq!(pace.frames_in(1_600), 100);
+        for frame in 40..56 {
+            now += 100;
+            pace.note(frame, now);
+        }
+        assert_eq!(pace.frames_in(1_600), 16);
+        let before = pace.frame_ms();
+        pace.note(3, now + 5_000);
+        pace.note(55, now + 9_000);
+        assert_eq!(pace.frame_ms(), before, "a frame before, or the same one");
+        pace.note(56, 0);
+        assert!(pace.frames_in(u64::from(u32::MAX)) > 0 && pace.frame_ms() >= 1.0);
+    }
+
+    /// One that lands after the print and before the read is uploaded, and
+    /// looked at once for nothing: the next upload's print is the memory's.
+    #[test]
+    fn a_print_taken_before_costs_one_look_at_most() {
+        let mut memory = 1u64;
+        let mut uploads = 0;
+        let mut kept = 0;
+        for turn in 0..10 {
+            if turn == 0 || memory != kept {
+                let before = memory;
+                if turn == 0 {
+                    memory = 2; // before the read
+                }
+                kept = print_before(Some((0, 8, before)), (0, 8), false, |_, _| memory).2;
+                uploads += 1;
+            }
+        }
+        assert_eq!(uploads, 2);
+    }
+}

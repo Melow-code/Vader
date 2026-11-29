@@ -2752,3 +2752,30 @@ fn v_fmac_f32_takes_the_accumulator_modifiers() {
         });
     }
 }
+
+/// Review of 088b1f7e3: both modifiers together (`-|acc|`), the accumulator's beside the
+/// multiplicands' own, v_mac_f32, and the VOP2 form, which has none.
+#[test]
+fn review_mandy_every_modifier_of_an_accumulate() {
+    let cases: Vec<[u32; 4]> = [[3.0f32, 5.0, 7.0], [-3.0, 5.0, -7.0], [0.5, -4.0, 11.0], [2.0, 2.0, -4.0]]
+        .map(|c| [c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), 0])
+        .to_vec();
+    for op in [0x12B, 0x11F] {
+        for modifiers in 0..64u32 {
+            let (abs, neg) = (modifiers & 7, modifiers >> 3);
+            let mut body = vec![vop1(0x001, 5, vgpr(3))];
+            body.extend(vop3_mod(op, 5, vgpr(1), vgpr(2), 0, abs as _, neg as _, 0, false));
+            body.push(vop1(0x001, 0, vgpr(5)));
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &cases, |backend, i, case, got| {
+                let with = |k: usize| {
+                    let x = f32::from_bits(case[k]);
+                    let x = if abs >> k & 1 != 0 { x.abs() } else { x };
+                    if neg >> k & 1 != 0 { -x } else { x }
+                };
+                let want = with(0) * with(1) + with(2);
+                assert_eq!(f32::from_bits(got), want, "{backend}: {op:#x} abs {abs} neg {neg} row {i}");
+            });
+        }
+    }
+}

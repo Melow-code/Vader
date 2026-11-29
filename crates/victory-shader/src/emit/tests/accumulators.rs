@@ -79,3 +79,15 @@ fn a_fused_accumulate_has_its_accumulators_modifiers() {
     assert_ne!(fmac(1, 0), fmac(0, 0));
     assert_ne!(fmac(0, 2), fmac(0, 0));
 }
+
+/// Review: of the eight times eight modifiers of `v_fmac_f32` no two give the
+/// same module (the multiplicands are told apart by their registers).
+#[test]
+fn review_mandy_no_two_modifiers_are_alike() {
+    let all: Vec<Vec<u8>> = (0..64).map(|m| fmac(m & 7, m >> 3)).collect();
+    for (i, one) in all.iter().enumerate() {
+        for (j, other) in all[..i].iter().enumerate() {
+            assert_ne!(one, other, "modifiers {i} and {j}");
+        }
+    }
+}

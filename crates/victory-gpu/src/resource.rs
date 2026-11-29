@@ -7146,3 +7146,6 @@ mod order_tests;
 
 #[cfg(all(test, windows))]
 mod review_mem;
+
+#[cfg(all(test, windows))]
+mod review_mandy;
