@@ -6594,6 +6594,130 @@ mod tests {
         }
     }
 
+    /// Against a plain model of the rule, over views packed at random: a view
+    /// written now takes the place of exactly those that begin inside its
+    /// head or whose head it begins inside, never of one at address 0 and
+    /// never, by one at address 0, of another.
+    #[test]
+    fn a_view_takes_the_place_of_what_shares_its_head_and_of_nothing_else() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |most: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % most
+        };
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let mut model: std::collections::HashMap<u32, (u64, u64)> = Default::default();
+        let (mut kept_close, mut taken, mut nothing) = (0, 0, 0);
+        for _ in 0..40_000 {
+            let slot = next(64) as u32;
+            let len = [0x100, 0x100, 0x400, 0x1000, 0x2000, 0x2_c000][next(6) as usize];
+            let start = if next(10) == 0 { 0 } else { 0xc_0000_0000 + next(0x400) * 0x80 };
+            let end = start + len;
+            let mut want: Vec<u32> = Vec::new();
+            if model.get(&slot) != Some(&(start, end)) {
+                model.remove(&slot);
+                if start == 0 {
+                    nothing += 1;
+                } else {
+                    for (&other, &(a, b)) in &model {
+                        let (low, low_end, high) = if a <= start { (a, b, start) } else { (start, end, a) };
+                        let clash = (a, b) != (start, end) && high < low_end && high - low < 4096;
+                        if clash {
+                            want.push(other);
+                        } else if (a, b) != (start, end) && a.abs_diff(start) < 4096 {
+                            kept_close += 1;
+                        }
+                    }
+                    taken += want.len();
+                    model.retain(|other, _| !want.contains(other));
+                    model.insert(slot, (start, end));
+                }
+            }
+            let mut got = spans.note(slot, start, end, true);
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "slot {slot} at {start:#x}..{end:#x}");
+        }
+        for (slot, (start, _)) in &model {
+            assert!(spans.slots_at(*start).contains(slot));
+        }
+        assert!(kept_close > 1000 && taken > 1000 && nothing > 1000, "{kept_close} {taken} {nothing}");
+    }
+
+    /// A slot made from a view the host cannot make holds no host copy,
+    /// whatever colour it shows in its place: else its upload goes past the
+    /// room test of a full card, and a bake takes it for one that shows its
+    /// source (`texture_slot_made_from`).
+    #[test]
+    fn a_colour_in_a_textures_place_is_not_its_host_copy() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let record = |i: u32| [VIEW_TAG, i, 7];
+        // BC7, 2D, filled by the title; placed records name no object.
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[5]) = (98, 4, 5768, 1);
+            d
+        });
+        assert!(missing_colour(&view));
+        for (index, set, shows) in [
+            (1, Missing::Zeros, false),
+            (2, Missing::Grey, true),
+            (3, Missing::Magenta, true),
+            (5, Missing::Neutral, true),
+        ] {
+            let words = record(index);
+            let handle = words.as_ptr() as u64;
+            heap.made.set(index, record_key(handle));
+            let stand_in = missing_as(set, &view, heap.cpu(index));
+            assert_eq!(stand_in.is_some(), shows, "{set:?}");
+            heap.keep(index, stand_in);
+            assert_eq!(heap.kept_in(index).is_some(), shows, "{set:?}");
+            assert!(!heap.texture_slot_made_from(index, handle), "{set:?}");
+        }
+        // One with a texture of its own is.
+        let words = record(4);
+        let handle = words.as_ptr() as u64;
+        heap.made.set(4, record_key(handle));
+        heap.keep(4, host().and_then(|h| h.uav_buffer(64)));
+        assert!(heap.texture_slot_made_from(4, handle));
+        // SAFETY: a plain device query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Views that are no colours read as zeros whatever the switch says.
+    #[test]
+    fn no_colour_stands_for_what_is_none() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let texture = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let desc = |format: u32, dimension: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[5]) = (format, dimension, 5768, 1);
+            d
+        };
+        let mut buffer = texture;
+        buffer[0] = 1;
+        for view in [
+            View::Placed(false, texture, desc(57, 4)),  // R16_UINT: a page table
+            View::Placed(false, texture, desc(80, 4)),  // BC4: a mask
+            View::Placed(false, texture, desc(95, 4)),  // BC6H: light
+            View::Placed(false, texture, desc(41, 4)),  // R32_FLOAT
+            View::Placed(false, texture, desc(98, 9)),  // a cube
+            View::Placed(false, texture, desc(98, 8)),  // a volume
+            View::Placed(true, texture, desc(98, 4)),   // unordered access
+            View::Placed(false, buffer, desc(98, 1)),   // a buffer
+        ] {
+            assert!(missing_as(Missing::Magenta, &view, heap.cpu(0)).is_none(), "{view:?}");
+        }
+        assert!(missing_as(Missing::Magenta, &View::Placed(false, texture, desc(98, 4)), heap.cpu(0)).is_some());
+        // SAFETY: a plain device query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+    }
+
     /// 2D textures and arrays have a neutral stand-in, others a null view.
     #[test]
     fn a_texture_not_there_yet_has_a_neutral_stand_in() {

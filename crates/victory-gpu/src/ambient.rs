@@ -1514,6 +1514,21 @@ mod tests {
         assert_eq!(ran.note(120, 20_000), Some((10, 10)));
     }
 
+    /// What an indirect dispatch is followed for: as before unless asked.
+    #[test]
+    fn the_diffuse_resolve_is_followed_indirectly_only_if_asked() {
+        for counted in [false, true] {
+            assert!(follows(Role::Miss, counted, false) && follows(Role::Alpha, counted, false));
+            assert_eq!(follows(Role::Reflect, counted, false), !counted);
+            for role in [Role::Resolve, Role::Radiance, Role::Air] {
+                assert!(!follows(role, counted, false), "{role:?}");
+            }
+        }
+        assert!(follows(Role::Resolve, false, true));
+        assert!(!follows(Role::Resolve, true, true));
+        assert!(!follows(Role::Radiance, false, true) && !follows(Role::Air, false, true));
+    }
+
     #[test]
     fn roles_by_name() {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
@@ -1583,6 +1598,216 @@ mod tests {
         assert_eq!(scrub([f32::NAN, 0.4, 0.8]), [0.0, 0.4, 0.8]);
         assert_eq!(scrub([0.3, f32::INFINITY, 0.7]), [0.3, 0.0, 0.7]);
         assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
+    }
+
+    /// Runs `raise` `times` over a 16x16 image that holds `was` everywhere,
+    /// before a plane 4 m away, with every cell and point sending out
+    /// `around`; the image after. `None`: no host GPU.
+    fn raised(was: u32, around: f32, level: f32, times: usize) -> Option<Vec<u32>> {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        const SIDE: u32 = 16;
+        let host = host()?;
+        let pass = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let device = &host.device;
+        // SAFETY: plain creations and recording on a queue of the test's own,
+        // waited for before what it names goes; the mappings are as long as
+        // what is written into and read from them.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&Default::default()).unwrap();
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let image = |format| {
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(SIDE),
+                            Height: SIDE,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+                made.unwrap()
+            };
+            let (light, depth) = (image(DXGI_FORMAT_R32_UINT), image(DXGI_FORMAT_R32_FLOAT));
+            let place = |resource: &ID3D12Resource, anonymous, kind| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(resource),
+                Type: kind,
+                Anonymous: anonymous,
+            };
+            let sub = D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 };
+            let rows = |format| D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: SIDE, Height: SIDE, Depth: 1, RowPitch: 256 },
+                },
+            };
+            let mut kept = Vec::new();
+            for (to, format, texel) in [(&light, DXGI_FORMAT_R32_UINT, was), (&depth, DXGI_FORMAT_R32_FLOAT, (0.1f32 / 4.0).to_bits())] {
+                let (from, data) = host.upload_buffer(u64::from(SIDE) * 256).unwrap();
+                std::slice::from_raw_parts_mut(data.cast::<u32>(), SIDE as usize * 64).fill(texel);
+                list.CopyTextureRegion(
+                    &place(to, sub, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX),
+                    0,
+                    0,
+                    0,
+                    &place(&from, rows(format), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT),
+                    None,
+                );
+                kept.push(from);
+            }
+            for (to, bytes) in [(&pass.cells, CELL_BYTES), (&pass.points, POINT_BYTES)] {
+                let (from, data) = host.upload_buffer(bytes).unwrap();
+                let floats = std::slice::from_raw_parts_mut(data.cast::<f32>(), bytes as usize / 4);
+                // Cells: the light in rgb. Points: the mean in w, no direction.
+                for four in floats.chunks_exact_mut(4) {
+                    four.copy_from_slice(&if bytes == POINT_BYTES { [0.0, 0.0, 0.0, around] } else { [around, around, around, 1.0] });
+                }
+                list.CopyBufferRegion(to, 0, &from, 0, bytes);
+                kept.push(from);
+            }
+            let barrier = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(resource),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+                ..Default::default()
+            };
+            list.ResourceBarrier(&[
+                barrier(&light, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                barrier(&depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                barrier(&pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                barrier(&pass.points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+            let gpu = heap.GetGPUDescriptorHandleForHeapStart();
+            device.CreateShaderResourceView(&depth, None, cpu);
+            device.CreateUnorderedAccessView(
+                &light,
+                None::<&ID3D12Resource>,
+                None,
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step as usize },
+            );
+            let floats = [level, 0.0, 0.0, 0.6, 0.1, 0.45];
+            let mut words = [0u32; 12];
+            for (to, v) in words.iter_mut().zip(floats) {
+                *to = v.to_bits();
+            }
+            (words[6], words[7]) = (SIDE, SIDE);
+            words[9] = 4.0f32.to_bits();
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.raise);
+            list.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu);
+            list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(step) });
+            list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            for _ in 0..times {
+                list.Dispatch(SIDE / 8, SIDE / 8, 1);
+                uav_barrier(&list);
+            }
+            list.ResourceBarrier(&[barrier(&light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let back = host.read_back_buffer(u64::from(SIDE) * 256).unwrap();
+            list.CopyTextureRegion(
+                &place(&back, rows(DXGI_FORMAT_R32_UINT), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT),
+                0,
+                0,
+                0,
+                &place(&light, sub, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX),
+                None,
+            );
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            // (Without an event: this waits.)
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let texels = std::slice::from_raw_parts(data.cast::<u32>(), SIDE as usize * 64);
+            let out = (0..SIDE as usize).flat_map(|y| texels[y * 64..][..SIDE as usize].to_vec()).collect();
+            back.Unmap(0, None);
+            drop(kept);
+            Some(out)
+        }
+    }
+
+    fn e5(v: u32) -> [f32; 3] {
+        [0, 9, 18].map(|at| (v >> at & 511) as f32 * ((v >> 27) as f32 - 24.0).exp2())
+    }
+
+    /// Grey light in the image's format, `v` a multiple of 1/256 under 2.
+    fn grey(v: f32) -> u32 {
+        let m = (v * 256.0) as u32;
+        assert!(m < 512 && m as f32 / 256.0 == v);
+        m | m << 9 | m << 18 | 16 << 27
+    }
+
+    /// On the card: light the program left stays up to four times the
+    /// estimate, less is raised to it, and raising what was raised changes
+    /// nothing (an image several dispatches of a frame resolve).
+    #[test]
+    fn raising_twice_is_raising_once() {
+        // Cells and points at 0.5, share 0.8: an estimate of 0.4.
+        for (title, want) in [(0.0f32, 0.4f32), (0.125, 0.4), (1.0, 1.0), (1.5, 1.5), (1.75, 1.6)] {
+            let Some(one) = raised(grey(title), 0.5, 0.8, 1) else {
+                return; // no host GPU
+            };
+            for &v in &one {
+                let got = e5(v);
+                assert!(got.iter().all(|c| (c - want).abs() < 0.01), "{title}: {got:?}, not {want}");
+            }
+            for times in [2, 5] {
+                assert_eq!(raised(grey(title), 0.5, 0.8, times).unwrap(), one, "{title}, {times} times");
+            }
+        }
+    }
+
+    /// On the card: with nothing sent out in the frame before (all cells and
+    /// the slow mean at 0) the title's own light is taken too, whatever it
+    /// was: the bound is four times nothing. What is left is the same order
+    /// as the estimate from then on, so a black frame does this and a dark
+    /// one does not.
+    #[test]
+    fn a_black_frame_before_takes_the_titles_light_too() {
+        let Some(black) = raised(grey(1.0), 0.0, 0.6, 1) else {
+            return; // no host GPU
+        };
+        assert!(black.iter().all(|&v| e5(v).iter().all(|&c| c < 1e-5)), "{:?}", e5(black[0]));
+        // A thousandth of it around: four times a thousandth, with the share.
+        let dim = raised(grey(1.0), 1.0 / 1024.0, 0.6, 1).unwrap();
+        let want = 4.0 * 0.6 / 1024.0;
+        assert!(dim.iter().all(|&v| e5(v).iter().all(|c| (c / want - 1.0).abs() < 0.02)), "{:?}", e5(dim[0]));
     }
 
     /// The passes compile with the system's compiler and the host takes them.

@@ -848,3 +848,74 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+/// On the card: with `VICTORY_BVH_MISS=1` every live thread's node test is a
+/// miss, box or triangle, hit or not, sorted or not, and a masked one is left
+/// as it was; and the switch leaves no trace in the translation made after it.
+#[test]
+fn every_node_is_missed_on_the_card_and_nothing_is_kept_of_the_switch() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            super::lower::intersect::TEST_MISS.set(false);
+        }
+    }
+    let (scene, batches) = scene();
+    let hits = batches
+        .iter()
+        .flatten()
+        .filter(|c| c.is_some() && expected(&scene, c, true) != missed(c))
+        .count();
+    assert!(hits > 30, "the scene has hits to miss: {hits}");
+    for wide in [true, false] {
+        let before = build(wide, Descriptor::Table).expect("lowers").0.dxil;
+        let off = Off;
+        super::lower::intersect::TEST_MISS.set(true);
+        let (shader, _) = build(wide, Descriptor::Table).expect("lowers, missing");
+        drop(off);
+        assert_ne!(shader.dxil, before);
+        assert_eq!(build(wide, Descriptor::Table).expect("lowers").0.dxil, before);
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (root, pso) = host.compute_pipeline(&shader).expect("a pipeline");
+            for batch in &batches {
+                let data = buffer(&scene, batch, u64::from(NODES));
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(vec![0; 5]))],
+                            views: &[
+                                View::Buffer { data: &data, stride: Stride::Raw },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .expect("a dispatch");
+                for t in 0..THREADS as usize {
+                    let case = batch.get(t).copied().flatten();
+                    assert_eq!(out[0][4 * t..4 * t + 4], missed(&case), "{label}, thread {t}: {case:x?}");
+                }
+            }
+        }
+    }
+}
+
+/// What a missed node gives: no child of a box, the triangle's miss for the
+/// rest.
+fn missed(case: &Case) -> [u32; 4] {
+    match case {
+        None => BEFORE,
+        Some((_, 4 | 5, _)) => [bvh::NONE; 4],
+        Some(_) => bvh::MISS.map(f32::to_bits),
+    }
+}

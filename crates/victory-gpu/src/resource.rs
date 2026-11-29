@@ -4708,6 +4708,70 @@ mod tests {
         }
     }
 
+    /// Where the two floors of the reserve differ, and that they differ
+    /// nowhere else: what a run that settles above half of it (2,571 to
+    /// 2,888 MB of targets in the log of 2026-11-29) has is the same either way.
+    #[test]
+    fn the_lower_floor_changes_nothing_above_half_of_the_reserve() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        let (mut differ, mut first, mut last) = (0, u64::MAX, 0);
+        for targets in (0..=3400u64).step_by(4) {
+            for still in [0, 5_000, 19_999, 20_000, 300_000] {
+                for settle in [0, 20_000] {
+                    let now = targets_kept(most, targets * MIB, still, settle);
+                    let before = targets_kept_from(most, most / 2, targets * MIB, still, settle);
+                    if now != before {
+                        assert!(settle > 0 && still >= settle && now == 0, "{targets} {still} {settle}");
+                        differ += 1;
+                        (first, last) = (first.min(targets), last.max(targets));
+                    }
+                }
+            }
+        }
+        assert!(differ > 0);
+        assert_eq!((first, last), (768, 1532));
+        for targets in [2571, 2580, 2846, 2888] {
+            for still in [0, 20_000] {
+                assert_eq!(
+                    targets_kept(most, targets * MIB, still, 20_000),
+                    targets_kept_from(most, most / 2, targets * MIB, still, 20_000)
+                );
+            }
+        }
+        // The floor is a quarter of the reserve, whatever its size.
+        assert_eq!(targets_kept(512 * MIB, 128 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(512 * MIB, 127 * MIB, 20_000, 20_000), 385 * MIB);
+        assert_eq!(targets_kept(8192 * MIB, 2047 * MIB, 20_000, 20_000), 6145 * MIB);
+        assert_eq!(targets_kept(8192 * MIB, 2048 * MIB, 20_000, 20_000), 0);
+    }
+
+    /// All the levels, slices and samples of a texture count against the
+    /// size, a format of no known size and the sum never wrap past it.
+    #[test]
+    fn the_size_of_a_texture_made_with_its_view_is_all_of_it() {
+        const MIB: u64 = 1 << 20;
+        let of = |width, height, format, mips, slices, samples| ResourceDesc {
+            flags: 0x4,
+            depth_or_array_size: slices,
+            sample_count: samples,
+            ..texture(width, height, format, mips)
+        };
+        // 512x512 R32: 1 MiB on its own, over with a second level or slice.
+        assert!(made_with_view(&of(512, 512, 42, 1, 1, 1), MIB));
+        assert!(!made_with_view(&of(512, 512, 42, 1, 2, 1), MIB));
+        assert!(!made_with_view(&of(512, 512, 42, 10, 1, 1), MIB));
+        // All levels (0 says so) as well as their number.
+        assert!(!made_with_view(&of(512, 512, 42, 0, 1, 1), MIB));
+        assert!(!made_with_view(&of(512, 512, 42, 1, 1, 4), MIB));
+        // Counts of 0 are one.
+        assert!(made_with_view(&of(512, 512, 42, 1, 0, 0), MIB));
+        // Other flags beside (no simultaneous access, not shader-visible) change nothing.
+        assert!(made_with_view(&ResourceDesc { flags: 0x4 | 0x8, ..of(64, 64, 42, 1, 1, 1) }, MIB));
+        // The console's largest texture is no table.
+        assert!(!made_with_view(&of(16384, 16384, 2, 15, 2048, 1), MIB));
+    }
+
     /// The terrain's page table (unordered access alone, 175 KiB with its
     /// levels) is made with its view; a target, a depth texture, a texture
     /// the title fills, a buffer and a big unordered-access texture wait
