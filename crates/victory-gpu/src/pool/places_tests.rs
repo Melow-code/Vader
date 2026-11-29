@@ -68,10 +68,8 @@ fn empty_unripe_and_resting_memory_is_left() {
         block.made = 6;
     }
     assert_eq!(pool.cut_placed(64 * KIB, 64 * KIB, 0, ripe), None);
-    for block in pool.blocks.iter_mut().flatten() {
-        block.made = 5;
-    }
-    assert!(pool.cut_placed(64 * KIB, 64 * KIB, 0, ripe).is_some());
+    // Once it has finished, they are.
+    assert!(pool.cut_placed(64 * KIB, 64 * KIB, 0, Ripe { finished: 6, ..ripe }).is_some());
     // Resting: not before its time, then it is.
     let mut pool = holed(2, &[kept(0), (1, 0, 2 * MIB)]);
     pool.give(Piece { block: 1, start: 8 * MIB, len: 4 * MIB }, 10);
