@@ -1244,6 +1244,9 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
 }
 
 #[cfg(test)]
+mod review;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1375,6 +1375,9 @@ pub(super) fn log(frames: f64) {
 }
 
 #[cfg(test)]
+mod review;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

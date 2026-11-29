@@ -4099,6 +4099,19 @@ pub(crate) fn land_before_remap(address: u64, len: u64) {
     }
 }
 
+/// For tests elsewhere: the queue stands until `gate` reaches `value`.
+#[cfg(test)]
+pub(crate) fn test_stall(host: &Host, gate: &ID3D12Fence, value: u64) {
+    // SAFETY: a live queue and fence.
+    unsafe { host.queue.Wait(gate, value) }.unwrap();
+}
+
+/// For tests elsewhere: [`Host::execute_own`].
+#[cfg(test)]
+pub(crate) fn test_send(host: &Host, list: &HostList) -> u64 {
+    host.execute_own(list)
+}
+
 /// [`settle_now`] at a present, and for a fence the title blocks on.
 pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);

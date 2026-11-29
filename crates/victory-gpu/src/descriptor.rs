@@ -2222,6 +2222,22 @@ pub(crate) extern "system" fn create_heap(
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
+/// A shader-visible view heap of `count` slots, as the title makes one, for
+/// tests (never let go of).
+#[cfg(all(test, windows))]
+pub(crate) fn test_heap(count: u32) -> &'static Heap {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let of = Extended(
+        HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
+        Placement { address: 0, size: 0 },
+    );
+    let mut out: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &raw const of.0, &HEAP_IIDS[0], &raw mut out), crate::object::S_OK);
+    // SAFETY: the heap just made, whose one reference is kept.
+    unsafe { &*out.cast::<Heap>() }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
