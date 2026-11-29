@@ -5,10 +5,22 @@
 //! tables there are made afresh in dynamic slots).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 /// Slots past this many are not told apart (the title's heap has 1,245,184).
 const SLOTS: usize = 1 << 21;
+
+/// The highest title slot of a view heap that was asked for and has a host
+/// slot (the dynamic slots take what lies above it on a host that caps its
+/// heaps: `VICTORY_DYNAMIC_SLOTS`), plus one; 0: none.
+pub(crate) static HIGHEST: AtomicU32 = AtomicU32::new(0);
+
+/// Notes `slot` in `highest`.
+pub(super) fn used(highest: &AtomicU32, slot: u32) {
+    if highest.load(Relaxed) <= slot {
+        highest.fetch_max(slot + 1, Relaxed);
+    }
+}
 
 /// A bit a slot.
 struct Seen {
@@ -73,6 +85,15 @@ pub(super) fn note(index: u32, count: u32, for_draw: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_highest_slot_used_is_kept() {
+        let highest = AtomicU32::new(0);
+        for (slot, want) in [(0, 1), (70, 71), (3, 71), (71, 72)] {
+            used(&highest, slot);
+            assert_eq!(highest.load(Relaxed), want);
+        }
+    }
 
     #[test]
     fn slots_past_the_heap_are_counted_once_and_told_dense_from_sparse() {

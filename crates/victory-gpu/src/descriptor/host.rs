@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-mod past;
+pub(crate) mod past;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4784,6 +4784,9 @@ impl HostHeap {
         if index >= self.count {
             past::note(index, self.count, for_draw);
             return None;
+        }
+        if !self.sampler {
+            past::used(&past::HIGHEST, index);
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
