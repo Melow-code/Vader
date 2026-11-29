@@ -152,13 +152,7 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    crate::residency::memory_status().map(|s| s.ullAvailPhys)
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -1119,6 +1113,7 @@ fn create() -> anyhow::Result<Host> {
                     .is_ok()
             {
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
+                crate::memprofile::card_is(own);
             }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
@@ -1675,7 +1670,8 @@ fn lazy_prelude() -> bool {
 // patches 13 and 17.
 
 /// Whether host command allocators are taken anew now and then
-/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default), and after how many
+/// (`VICTORY_ALLOCATOR_TRIM`, 1 or 0; else as the memory profile says: on
+/// with under 40 GiB of RAM or a card of under 9), and after how many
 /// seconds. A D3D12 command allocator never gives back the memory of the
 /// most its list ever recorded into it: a list that once took a loading
 /// frame's commands keeps that for the run, and upstream 1,600 of them
@@ -1692,7 +1688,7 @@ fn lazy_prelude() -> bool {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+        crate::memprofile::on_or("VICTORY_ALLOCATOR_TRIM", crate::memprofile::keeps().trim_lists).then(|| {
             std::env::var("VICTORY_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -2261,7 +2257,7 @@ fn card_budget() -> bool {
 /// buffer of its own: other lists sharing it would see those barriers.
 fn budget_pack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::memprofile::on_or("VICTORY_BUDGET_PACK", crate::memprofile::keeps().trim_lists))
 }
 
 /// The bytes of one budget, and of one buffer of [`BUDGET_SLABS`].
@@ -2600,7 +2596,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
-                };
+                }
+                .min(crate::memprofile::keeps().scratch_mb << 20);
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2650,7 +2647,7 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
 
 /// The most bytes [`UPLOAD_SPARE`] keeps of each kind
-/// (`VICTORY_UPLOAD_POOL_MB`, 1024, 128 on a small host; 0: no pool, a
+/// (`VICTORY_UPLOAD_POOL_MB`, the memory profile's: 128 to 1024; 0: no pool, a
 /// buffer per copy as before). Every copy a list recorded made a buffer of
 /// its own and waited for it to be resident: 19,324 shared buffers and 9.3 s
 /// of waits in a 5-minute session (RTX 4090). Two kinds of it sit in L0:
@@ -2658,13 +2655,7 @@ static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()
 /// card (issue #1520).
 fn upload_pool_most() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
-    *MB.get_or_init(|| {
-        crate::residency::scaled_default(
-            std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse().ok()),
-            128,
-            1024,
-        )
-    }) << 20
+    *MB.get_or_init(|| crate::memprofile::number_or("VICTORY_UPLOAD_POOL_MB", crate::memprofile::keeps().upload_pool_mb)) << 20
 }
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {

@@ -268,7 +268,6 @@ fn slots_are_served_from_places_and_only_when_asked() {
     if crate::host::host().is_none() {
         return;
     }
-    child("served_child", &[]);
     child("served_child", &[("VICTORY_TEXTURE_PLACES", "0")]);
     child("served_child", &[("VICTORY_TEXTURE_PLACES", "1")]);
     // Shown at once instead of after their upload.

@@ -119,17 +119,13 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]); a
-/// fraction of it on a small host: these sit in L0, and with under 24 GiB of
+/// At most this much is kept (of the card's memory, with [`on_card`]); less
+/// on a smaller PC ([`crate::memprofile`]): these sit in L0, and with under 24 GiB of
 /// RAM the L0 caches of ours add up past the 8 GiB Windows gives the card
 /// (issue #1520).
 fn kept() -> u64 {
-    match (on_card(), crate::residency::small_host_ram()) {
-        (true, true) => 64 << 20,
-        (true, false) => 256 << 20,
-        (false, true) => 128 << 20,
-        (false, false) => 768 << 20,
-    }
+    let keeps = crate::memprofile::keeps();
+    (if on_card() { keeps.send_card_mb } else { keeps.send_mb }) << 20
 }
 
 /// Under host memory pressure the spares go down to a hot floor, all gone

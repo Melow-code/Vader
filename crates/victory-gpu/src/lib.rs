@@ -99,6 +99,7 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod memprofile;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

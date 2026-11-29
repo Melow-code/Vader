@@ -1,5 +1,6 @@
 //! Textures placed in what is free inside the blocks there are.
 use super::places::{KEEP, Scope, WIDE, census, take_there};
+use super::places::{from_asked, opens};
 use super::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -572,4 +573,25 @@ fn model_of_places() {
             }
         }
     }
+}
+
+#[test]
+fn places_are_looked_for_by_the_switch_else_once_the_holes_hold_enough() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(from_asked(Some("0"), 192), None);
+    assert_eq!(from_asked(Some("1"), 192), Some(0));
+    assert_eq!(from_asked(Some("600"), 192), Some(600 * MIB));
+    assert_eq!(from_asked(Some("auto"), 192), Some(192 * MIB));
+    assert_eq!(from_asked(None, 384), Some(384 * MIB));
+    // The logs' holes, MB, on a card of 11 GB (384): open from 384, shut under
+    // 192, so that it does not come and go around one line.
+    let mut open = false;
+    let seen: Vec<bool> = [15, 350, 384, 545, 200, 191, 300, 1465]
+        .into_iter()
+        .map(|mb| {
+            open = opens(open, mb * MIB, 384 * MIB);
+            open
+        })
+        .collect();
+    assert_eq!(seen, [false, false, true, true, true, false, false, true]);
 }

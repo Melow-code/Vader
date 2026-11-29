@@ -25,6 +25,9 @@ pub(crate) const SIZE: u64 = 1 << 16;
 /// Kept in store once the first lot is made.
 const KEPT: usize = 1024;
 
+/// Those the CPU maps, with the mirrors in pageable memory.
+const SHARED_FEW: usize = 64;
+
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
 
@@ -50,12 +53,7 @@ fn first() -> usize {
         // A fraction on a small host: these are L0 buffers, and with under
         // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
         // gives the card (issue #1520). A switch decides as before.
-        crate::residency::scaled_default(
-            std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<u64>().ok()),
-            512,
-            4096,
-        )
-        .min(16384) as usize
+        crate::memprofile::number_or("VICTORY_BUFFERS_AHEAD", crate::memprofile::keeps().buffers_ahead).min(16384) as usize
     })
 }
 
@@ -139,9 +137,12 @@ fn fill() {
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        // With the mirrors in pageable memory nothing of the title's buffers
+        // takes the ones the CPU maps but a copy with one side.
+        let want_shared = if crate::shadow::CardCpu::private_enabled() { want.min(SHARED_FEW) } else { want };
+        let (more_shared, more_card) = (shared < want_shared, card < want && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want_shared && (card >= want || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \

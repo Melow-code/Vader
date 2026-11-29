@@ -1,5 +1,8 @@
 //! Textures of the queue placed in what is free inside the blocks there are,
-//! while the card is at the queue's line (`VICTORY_TEXTURE_PLACES=1`).
+//! while the card is at the queue's line (`VICTORY_TEXTURE_PLACES`: `1`
+//! always, `0` never; unset, once the holes of the blocks hold as much as the
+//! memory profile says, [`crate::memprofile::Keeps::places_over_mb`], until
+//! they hold less than half of it; a number of 2 and more, as many MB).
 //!
 //! The queue's rule ([`crate::resource::room`]) weighs bytes: with the card
 //! at its line no new texture is made, whatever lies free in the blocks. On
@@ -26,7 +29,7 @@
 //!
 //! This rule alone makes nothing the card has to hold. It does leave fewer
 //! places to those that ask no room, which may make a block sooner for it:
-//! why it is off by default.
+//! why it waits for holes that hold much.
 
 use super::*;
 use std::cell::Cell;
@@ -36,9 +39,48 @@ pub(super) const WIDE: u64 = 1 << 20;
 /// Bytes in wide ranges small textures leave (large ones: half of it).
 pub(super) const KEEP: u64 = 64 << 20;
 
+/// From how many bytes in holes on places are looked for: 0 always, `None`
+/// never.
+fn from() -> Option<u64> {
+    static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TEXTURE_PLACES").ok();
+        let from = from_asked(asked.as_deref(), crate::memprofile::keeps().places_over_mb);
+        super::on().then_some(from).flatten()
+    })
+}
+
+/// [`from`] with the switch's value and the profile's number of MB.
+pub(super) fn from_asked(asked: Option<&str>, profile_mb: u64) -> Option<u64> {
+    match asked.map(str::trim) {
+        Some("0") => None,
+        Some("1") => Some(0),
+        Some(t) => Some(t.parse::<u64>().unwrap_or(profile_mb) << 20),
+        None => Some(profile_mb << 20),
+    }
+}
+
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::on() && std::env::var_os("VICTORY_TEXTURE_PLACES").is_some_and(|v| v == "1"))
+    from().is_some()
+}
+
+/// Whether the holes hold enough for places to be looked for now.
+pub(crate) fn worth() -> bool {
+    static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    match from() {
+        None => false,
+        Some(0) => true,
+        Some(from) => {
+            let open = opens(OPEN.load(Ordering::Relaxed), census()[0], from);
+            OPEN.store(open, Ordering::Relaxed);
+            open
+        }
+    }
+}
+
+/// [`worth`] with `holes` bytes against `from`, having been `open`.
+pub(super) fn opens(open: bool, holes: u64, from: u64) -> bool {
+    holes >= if open { from / 2 } else { from }
 }
 
 thread_local! {

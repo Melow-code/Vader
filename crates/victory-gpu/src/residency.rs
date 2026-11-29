@@ -8,16 +8,28 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn memory_status() -> Option<MEMORYSTATUSEX> {
+/// The PC's memory as Windows has it.
+pub(crate) fn real_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// The PC's memory as the profile has it: this PC's, or a smaller one's it
+/// stands in for ([`crate::memprofile`]), with the room `VICTORY_HOST_ROOM_MB`
+/// leaves.
+pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
+    let mut status = real_status()?;
+    status.ullAvailPhys = crate::memprofile::free_ram(status.ullAvailPhys).min(room_cap());
+    status.ullTotalPhys = crate::memprofile::total_ram();
+    Some(status)
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -51,8 +63,14 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+fn sample_physical(now: u64) -> u64 {
+    sample_commit(now);
+    AVAILABLE_PHYSICAL.load(Ordering::Relaxed)
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -92,32 +110,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
-}
-
-/// PCs with under 24 GiB of RAM. Windows lets a card share at most half the
-/// RAM, and the L0 caches of ours — the pools of upload and shared buffers,
-/// the submission send spares, the buffers made ahead — add up past what is
-/// left over for the game there: a 16 GB PC reached the 8 GiB shared cap in
-/// ~95 s of world load and died on a host command list (`0x8007000E`,
-/// issue #1520; the launcher's auto cap for them, 85a529b, was lost when the
-/// script became a shim). Every default sized by this keeps its switch, and
-/// an explicit switch decides as before. RAM that cannot be read is not
-/// small: nothing is scaled then, as the launcher did before.
-pub(crate) fn small_host_ram() -> bool {
-    static SMALL: OnceLock<bool> = OnceLock::new();
-    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
-}
-
-/// The default of a switch whose size follows [`small_host_ram`]: the value
-/// read decides when given, else the small host's value or the large one's.
-pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 {
-    scaled_default_with(small_host_ram(), found, small, large)
-}
-
-/// [`scaled_default`] with the host size a parameter, so a test can replay it.
-fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u64) -> u64 {
-    found.unwrap_or(if small_ram { small } else { large })
+    *LIMITED.get_or_init(|| (1..=32 * GIB).contains(&crate::memprofile::total_ram()))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -234,6 +227,14 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// Physical memory under which uploads nobody waits for are rationed
+/// ([`crate::memprofile::Keeps::physical_floor_mb`]): the PC pages then, and
+/// what is uploaded faster than it is drawn makes it page more.
+pub(crate) fn physical_short() -> bool {
+    let floor = crate::memprofile::keeps().physical_floor_mb << 20;
+    sample_physical(crate::host::coarse_ms()) < floor
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -297,16 +298,5 @@ mod tests {
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
-    }
-
-    #[test]
-    fn a_scaled_default_takes_the_switch_and_falls_back_by_host_size() {
-        // An explicit value decides on any host, 0 included.
-        assert_eq!(scaled_default_with(true, Some(0), 128, 1024), 0);
-        assert_eq!(scaled_default_with(false, Some(7), 128, 1024), 7);
-        // Unset: the small host's value under 24 GiB of RAM, the large one's on
-        // bigger machines.
-        assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
-        assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
     }
 }

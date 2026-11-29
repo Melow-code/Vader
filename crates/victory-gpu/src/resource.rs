@@ -2565,7 +2565,7 @@ pub(crate) fn places_open(memory: Option<[u64; 4]>) -> bool {
     let Some([budget, used, ..]) = memory else { return false };
     let weighed =
         used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    places_below(budget, weighed, room_line(budget))
+    places_below(budget, weighed, room_line(budget)) && crate::pool::places::worth()
 }
 
 #[cfg(any(windows, test))]
@@ -3262,7 +3262,8 @@ const FAST_BACK_MS: u64 = 2_000;
 #[cfg(windows)]
 const PROTECT_MS: u64 = 60_000;
 
-/// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
+/// `VICTORY_SLOT_EVICT` (1 or 0; else as the memory profile says: on with a
+/// card of under 9 GiB): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
 /// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
@@ -3275,7 +3276,7 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
+        crate::memprofile::on_or("VICTORY_SLOT_EVICT", crate::memprofile::keeps().slot_evict).then(|| {
             let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
             let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)

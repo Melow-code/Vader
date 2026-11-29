@@ -123,7 +123,7 @@ pub(crate) struct Shadow {
 /// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a two-sided
 /// shadow's CPU mirror can use pageable process memory. Single-sided buffers
 /// and the upload checker still need a D3D12 resource.
-enum CardCpu {
+pub(crate) enum CardCpu {
     Shared(ID3D12Resource),
     Private { address: usize, size: u64 },
 }
@@ -131,8 +131,13 @@ enum CardCpu {
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
 
 impl CardCpu {
-    fn private_enabled() -> bool {
-        crate::asked_for!("VICTORY_CARD_CPU_HEAP") && crate::host::own_sends() && !crate::host::upcheck::on()
+    /// `VICTORY_CARD_CPU_HEAP` (1 or 0; else as the memory profile says: on
+    /// with under 40 GiB of RAM).
+    pub(crate) fn private_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::memprofile::on_or("VICTORY_CARD_CPU_HEAP", crate::memprofile::keeps().pageable_mirrors))
+            && crate::host::own_sends()
+            && !crate::host::upcheck::on()
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
@@ -682,21 +687,11 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or_else(|| {
-                // 3072 on a small host, by itself: Windows lets a card share at most
-                // half the RAM, and the windows filled that on a 16 GB PC (RTX 3060)
-                // about a minute into the world — `0x8007000E` on a host command
-                // list, then a driver fault (issue #1520; PR #6, the launcher's
-                // auto of 85a529b, lost when the script became a shim). The
-                // launcher set it as an environment value, so this is the same
-                // cap, and an explicit `VICTORY_WINDOWS_BAR_MB` (0 included)
-                // decides as before. Bigger machines keep it off, as before.
-                if crate::residency::small_host_ram() { 3072 } else { 0 }
-            })
-            << 20
+        // (On a small PC with room on its card: Windows lets a card share at
+        // most half the RAM, and the windows filled that on a 16 GB PC about
+        // a minute into the world, `0x8007000E` on a host command list,
+        // issue #1520. A small card has no room for them.)
+        crate::memprofile::number_or("VICTORY_WINDOWS_BAR_MB", crate::memprofile::keeps().windows_bar_mb) << 20
     })
 }
 
@@ -6654,17 +6649,11 @@ pub(crate) fn exact_alloc_size(len: u64) -> u64 {
 }
 
 /// Byte budget for quarantined + ready recycled buffers in [`exact`]
-/// (`VICTORY_EXACT_POOL_MB`; `0` disables pooling and bucket rounding; unset
-/// defaults to 64 MiB on a small host, 256 MiB under limited host RAM, else
-/// 320 MiB — a small host's L0 must not fill what Windows lets the card
-/// share, issue #1520).
-fn exact_pool_limit_from(small_ram: bool, limited_ram: bool, override_mb: Option<u64>) -> u64 {
-    match override_mb {
-        Some(mb) => mb.saturating_mul(1 << 20),
-        None if small_ram => 64 << 20,
-        None if limited_ram => 256 << 20,
-        None => 320 << 20,
-    }
+/// (`VICTORY_EXACT_POOL_MB`; `0` disables pooling and bucket rounding; unset,
+/// the memory profile's: a small host's L0 must not fill what Windows lets the
+/// card share, issue #1520).
+fn exact_pool_limit_from(profile_mb: u64, override_mb: Option<u64>) -> u64 {
+    override_mb.unwrap_or(profile_mb).saturating_mul(1 << 20)
 }
 
 fn exact_pool_limit() -> u64 {
@@ -6673,7 +6662,7 @@ fn exact_pool_limit() -> u64 {
         let asked = std::env::var("VICTORY_EXACT_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
-        exact_pool_limit_from(crate::residency::small_host_ram(), crate::residency::limited_host_ram(), asked)
+        exact_pool_limit_from(crate::memprofile::keeps().exact_pool_mb, asked)
     })
 }
 
@@ -7543,13 +7532,11 @@ mod exact_tests {
     #[test]
     fn exact_pool_limit_adapts_to_ram_and_override() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(exact_pool_limit_from(false, false, None), 320 * MIB);
-        assert_eq!(exact_pool_limit_from(false, true, None), 256 * MIB);
-        assert_eq!(exact_pool_limit_from(true, true, None), 64 * MIB);
-        assert_eq!(exact_pool_limit_from(true, false, None), 64 * MIB);
-        assert_eq!(exact_pool_limit_from(false, false, Some(0)), 0);
-        assert_eq!(exact_pool_limit_from(true, true, Some(128)), 128 * MIB);
-        assert_eq!(exact_pool_limit_from(false, false, Some(u64::MAX)), u64::MAX);
+        assert_eq!(exact_pool_limit_from(320, None), 320 * MIB);
+        assert_eq!(exact_pool_limit_from(64, None), 64 * MIB);
+        assert_eq!(exact_pool_limit_from(320, Some(0)), 0);
+        assert_eq!(exact_pool_limit_from(64, Some(128)), 128 * MIB);
+        assert_eq!(exact_pool_limit_from(320, Some(u64::MAX)), u64::MAX);
     }
 
     #[test]
