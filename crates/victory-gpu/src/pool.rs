@@ -10,9 +10,12 @@
 //! forty seconds of a world without its textures.
 //! `VICTORY_TEXTURE_POOL=0` makes every one an allocation of its own again.
 //!
-//! A piece given back is used again only two seconds later (nothing the card
-//! was told before that is still running: Windows resets a card that takes
-//! that long over one submission), and by then no list names it (the owners' rule, as for allocations of their own): a
+//! A piece given back is used again only two and a half seconds later, and
+//! once every submission begun (or waiting for its turn) when it was given back
+//! has finished: the time alone proves nothing (Windows resets a card that
+//! takes two seconds over one submission, not over the eighteen in the air, and
+//! not while a queue waits for a fence or for memory to come back). No list
+//! recorded and not sent names it (the owners' rule, as for allocations of their own): a
 //! texture's piece comes back when the last reference to the host texture
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
@@ -105,6 +108,16 @@ const REST: u64 = 2500;
 
 fn now() -> u64 {
     crate::host::now_ms()
+}
+
+/// The newest submission that may use what is let go now: those begun, and
+/// those in the line that the host has not begun (they get the next numbers;
+/// `crate::host::retire` counts the same). Two counters, no lock: a piece may come back
+/// inside any call that drops a resource.
+fn given_back_behind() -> u64 {
+    // (The line first: a submission leaves it only after it has begun.)
+    let queued = crate::queue::queued();
+    crate::host::submissions().0 + queued
 }
 
 pub(crate) fn on() -> bool {
@@ -223,8 +236,9 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Bytes in the free ranges of retained blocks.
     free_bytes: u64,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, when each may be used again, and the newest
+    /// submission that has to have finished before ([`given_back_behind`]).
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -370,8 +384,16 @@ impl<B: Clone> Pool<B> {
         i
     }
 
+    /// [`Pool::give_behind`] with nothing on the card.
+    #[cfg(test)]
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.give_behind(piece, now, 0);
+    }
+
+    /// `piece` comes back: free again after its rest, and once submission
+    /// `begun` has finished.
+    fn give_behind(&mut self, piece: Piece, now: u64, begun: u64) {
+        self.resting.push_back((now + REST, begun, piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -381,9 +403,17 @@ impl<B: Clone> Pool<B> {
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+        self.reclaim_finished(now, crate::host::submissions().1, limit, sweep);
+    }
+
+    /// [`Pool::reclaim`] with the submissions up to `finished` finished.
+    /// (In the order they came back: a piece behind a later submission than
+    /// the next one's holds that up for the moment between the two.)
+    fn reclaim_finished(&mut self, now: u64, finished: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        while let Some(&(ready, begun, piece)) = self.resting.front()
             && ready <= now
+            && begun <= finished
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -435,7 +465,7 @@ impl<B: Clone> Pool<B> {
             // (Pieces that rest count as taken: they are not free yet.)
             c.full[((BLOCK - free) * 4 / BLOCK).min(3) as usize] += 1;
         }
-        c.resting = self.resting.iter().map(|(_, piece)| piece.len).sum();
+        c.resting = self.resting.iter().map(|(.., piece)| piece.len).sum();
         c
     }
 }
@@ -667,7 +697,8 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        let begun = given_back_behind();
+        lock(&STAGING).give_behind(self.0, now(), begun);
     }
 }
 
@@ -754,7 +785,8 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                 counted(gone.piece, gone.small, false);
             }
-            lock(gone.to).give(gone.piece, now());
+            let begun = given_back_behind();
+            lock(gone.to).give_behind(gone.piece, now(), begun);
         }
         left
     }
@@ -1061,7 +1093,7 @@ pub(crate) unsafe fn texture(
             Some(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(&TEXTURES).give_behind(piece, now(), 0);
             None
         }
     }
@@ -1188,13 +1220,13 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
     // it is taken.
     let placed = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made) };
     let Some(made) = placed.ok().and(made) else {
-        lock(pool).give(piece, now());
+        lock(pool).give_behind(piece, now(), 0);
         return None;
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: the whole of a CPU-visible buffer.
     if unsafe { made.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
-        lock(pool).give(piece, now());
+        lock(pool).give_behind(piece, now(), 0);
         return None;
     }
     if again {
