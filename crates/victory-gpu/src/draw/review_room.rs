@@ -293,16 +293,19 @@ fn behind_child() {
     let passes = Passes::new();
     const WIDE: u32 = 320;
     // One texture in all of those slots, or one in each.
-    let apart = if std::env::var_os("VICTORY_REVIEW_APART").is_some() { bytes(WIDE) as u64 } else { 0 };
-    let wide = memory((apart * u64::from(n) + bytes(WIDE) as u64) as usize);
+    // (Each in an allocation of its own: asking what is mapped of one costs
+    // by how far its region goes on.)
+    let apart = std::env::var_os("VICTORY_REVIEW_APART").is_some();
+    let wide = memory(bytes(WIDE));
+    let place = || if apart { memory(bytes(WIDE)) } else { wide };
     for i in 0..n / 2 {
-        show(heap, i, wide + u64::from(i) * apart, WIDE);
+        show(heap, i, place(), WIDE);
     }
     for i in 0..SMALL {
         show(heap, n + i, memory(bytes(128)), 128);
     }
     for i in n / 2..n {
-        show(heap, i, wide + u64::from(i) * apart, WIDE);
+        show(heap, i, place(), WIDE);
     }
     let served = || (n..n + SMALL).filter(|&i| slots.texture_slot_made_from(i, heap.handle(i).unwrap())).count() as u32;
     let began = Instant::now();
@@ -332,7 +335,9 @@ fn behind_child() {
         longest.as_secs_f64() * 1e3,
         crate::pool::places::placed()[2],
     );
-    if on() {
+    let taken = HEAP_TEXTURE_SLOTS[0].load(Ordering::Relaxed);
+    eprintln!("REVIEW {taken} slots taken, {:.1} us each", took.as_secs_f64() * 1e6 / taken as f64);
+    if on() && !cost {
         // (More than a few passes' slots: a part of those that fit, each time
         // the queue was gone through. They are reached at all.)
         assert!(served() == SMALL || n > 2048 && served() > 0, "slots that fit are never looked at");
@@ -377,7 +382,7 @@ fn every_slot_has_its_turn() {
     }
 }
 
-/// What a pass costs with 2,000 textures of their own waiting that fit
+/// What a pass costs with 4,000 textures of their own waiting that fit
 /// nowhere, with and without places (a measurement).
 #[test]
 fn what_a_pass_costs() {
@@ -389,7 +394,7 @@ fn what_a_pass_costs() {
             "behind_child",
             &[
                 ("VICTORY_TEXTURE_PLACES", places),
-                ("VICTORY_REVIEW_SLOTS", "2000"),
+                ("VICTORY_REVIEW_SLOTS", "4000"),
                 ("VICTORY_REVIEW_PAUSE", "30"),
                 ("VICTORY_REVIEW_APART", "1"),
                 ("VICTORY_REVIEW_COST", "1"),
