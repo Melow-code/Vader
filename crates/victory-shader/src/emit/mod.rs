@@ -623,6 +623,7 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    FOLD_TRIED.set(false);
     let r = emit_forms(c, native, p, st, io, res);
     match r {
         // Whatever the other forms stopped at (a carry-in joined behind a branch, a constant
@@ -632,15 +633,32 @@ pub fn emit(
     }
 }
 
-/// `native` folded, if it is a program the fold is for: for one nothing else translates.
+/// Whether a program nothing else translates is tried folded: off unless
+/// `VICTORY_WAVE_FOLDED_LAST=1` (such a program's dispatches were left out until then, which no
+/// game run has seen it do without). Part of the translation: the shader cache keys on it.
+fn folded_last_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_WAVE_FOLDED_LAST") {
+        Some(v) => v == "1",
+        // (the tests ask for it)
+        None => cfg!(test),
+    })
+}
+
+/// `native` folded, if it is a program the fold is for: for one nothing else translates. Never
+/// with a value without a form taken as zero: where a loop ends or a store goes may hang on it,
+/// and the program did not run before.
 fn folded_last(c: &Container, native: &NativeProgram) -> Option<Result<HostShader, ShaderError>> {
     let fits = native.stage == HwStage::Cs
         && native.wave64
         && lower::host_max_wave() == 32
         && crate::fold::enabled()
+        && folded_last_on()
+        // (refused a moment ago, after seconds for a large program: it would be again)
+        && !FOLD_TRIED.get()
         && fold_named(c);
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-    let r = fits.then(|| folded(c, native, why))?;
+    let r = fits.then(|| folded_as(c, native, why, false))?;
     if why {
         match &r {
             Ok(_) => eprintln!("WAVE64-RETRY folded, last: wave Some(32)"),
@@ -679,6 +697,8 @@ fn emit_forms(
 thread_local! {
     /// [`emit`]'s second try: [`loops_wave`] off.
     static LOOPS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`emit_strict`] tried the program folded.
+    static FOLD_TRIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// One try of [`emit`].
@@ -735,6 +755,7 @@ fn emit_strict(
         // Two console lanes per host lane (`crate::fold`), exact wherever the rewrite
         // covers the program (`VICTORY_WAVE_FOLDED=0`: not).
         if crate::fold::enabled() && fold_named(c) {
+            FOLD_TRIED.set(true);
             let r = folded(c, native, why);
             match r {
                 Ok(shader) => {
@@ -1092,7 +1113,15 @@ pub fn folded_with_zeros() -> u64 {
 /// every thread of a group reaches its barriers, and no lane comes out of a loop on its own. A
 /// program with a branch lanes would still take one by one is refused, and so are the retries of
 /// other forms, which structure the program anew without this.
+///
+/// A program that only translates with a value without a form taken as zero
+/// ([`lower::with_zeros`]) is translated so.
 fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader, ShaderError> {
+    folded_as(c, native, why, true)
+}
+
+/// [`folded`]; without `zeros`, not with a value without a form taken as zero.
+fn folded_as(c: &Container, native: &NativeProgram, why: bool, zeros: bool) -> Result<HostShader, ShaderError> {
     let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
     if why {
         eprintln!(
@@ -1146,7 +1175,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     let (shader, wave) = match lowered() {
         // A value without a form that the program may read: not a silent zero. But a program
         // that translated with it is not dropped for it.
-        Err(e @ ShaderError::Unsupported { .. }) => {
+        Err(e @ ShaderError::Unsupported { .. }) if zeros => {
             let Ok(again) = lower::with_zeros(lowered) else { return Err(e) };
             FOLDED_WITH_ZEROS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if why {
