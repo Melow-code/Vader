@@ -273,10 +273,23 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
+/// indirect counts. Other cards stay at 65,535 unless
+/// `VICTORY_INDIRECT_WIDE=force`: past what D3D12 promises, but an RTX 5090
+/// and an RTX 4070 SUPER ran every group of 67,440, 115,200 and 2^20, each
+/// under its own number (trustno1-coder/VIctory-NVIDIA#1273, #1005). Cut
+/// there, a scene of more than 1920x1080 keeps an earlier frame's light in
+/// the tiles left out: blocks and streaks, the lowest of the picture first.
 fn widest(amd: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    widest_asked(amd, std::env::var("VICTORY_INDIRECT_WIDE").ok().as_deref())
+}
+
+fn widest_asked(amd: bool, asked: Option<&str>) -> u32 {
+    match asked {
+        Some("force") => 1 << 20,
+        Some("0") => 65_535,
+        _ if amd => 1 << 20,
+        _ => 65_535,
+    }
 }
 
 /// Whether `device` is an AMD card's.
@@ -2921,7 +2934,17 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
+    #[test]
+    fn wide_dispatches_are_amds_unless_asked_for() {
+        assert_eq!(widest_asked(true, None), 1 << 20);
+        assert_eq!(widest_asked(false, None), 65_535);
+        assert_eq!(widest_asked(true, Some("0")), 65_535);
+        assert_eq!(widest_asked(false, Some("0")), 65_535);
+        assert_eq!(widest_asked(false, Some("1")), 65_535);
+        assert_eq!(widest_asked(false, Some("force")), 1 << 20);
+    }
+
+    /// An AMD card (another with `VICTORY_INDIRECT_WIDE=force`) runs every group of an indirect dispatch of more than
     /// 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
@@ -2942,7 +2965,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if widest(amd(&gpu.device)) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
