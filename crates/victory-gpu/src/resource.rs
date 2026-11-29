@@ -1558,6 +1558,33 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The textures of [`TEXTURES`] whose `used` is not zero: they have had a host
+/// copy since it was last let go. The idle sweep looks at these alone.
+///
+/// It went through the whole table, under its lock, on the submitting thread,
+/// once a second with the card at its line. Nine tenths and more of a session's
+/// textures have no copy any more, and each was read for that: a look took
+/// 0.5 ms as a session began, 10 ms after ten minutes and 23 ms after half an
+/// hour (run 2, RTX 2080 Ti; the longest 83 ms).
+///
+/// Kept in step with `used` under the texture's `made` lock (locked inside it),
+/// and under the table's lock when a texture goes: one found in here while the
+/// table is held is alive. Never held while `made` or the table is taken.
+#[cfg(windows)]
+static WITH_COPY: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+#[cfg(windows)]
+fn with_copy() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+    WITH_COPY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Those of the table the sweep looks at; `table` is held until it is done
+/// with them. `VICTORY_SWEEP_COPIES=0`: all of it, as before.
+#[cfg(windows)]
+fn swept(table: &std::collections::BTreeSet<usize>) -> std::collections::BTreeSet<usize> {
+    if crate::toggled!("VICTORY_SWEEP_COPIES") { with_copy().clone() } else { table.clone() }
+}
+
 /// A title texture held alive by an owned reference ([`alias_of`]); the
 /// reference is let go when this is dropped. Fork PR #1336 (CwWwWwW,
 /// f8fab6fb), as carried in CuteBooty/victory-8gb.
@@ -2011,8 +2038,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
     }
     let now = crate::host::moment();
-    if r.host.used.load(Relaxed) != now {
+    let was = r.host.used.load(Relaxed);
+    if was != now {
         r.host.used.store(now, Relaxed);
+        if (was == 0) != (now == 0) && r.desc.dimension != BUFFER {
+            // (`made` is held: one thread at a time for this texture.)
+            if now != 0 {
+                with_copy().insert(this as usize);
+            } else {
+                with_copy().remove(&(this as usize));
+            }
+        }
     }
     made.clone()
 }
@@ -3018,7 +3054,9 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
+    let began = std::time::Instant::now();
+    let table = textures();
+    let all = swept(&table);
     // Without a limit, while textures are kept for minutes, a part of them
     // at each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before). Each pass
@@ -3027,7 +3065,6 @@ pub(crate) fn let_go_idle() {
     static FROM: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let began = std::time::Instant::now();
     // `VICTORY_SWEEP_BOTH=0`: as it was, the PC's pass alone while its memory is tight.
     static BOTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let both = *BOTH.get_or_init(|| std::env::var_os("VICTORY_SWEEP_BOTH").is_none_or(|v| v != "0"));
@@ -3106,6 +3143,7 @@ pub(crate) fn let_go_idle() {
                     // to let go: a look cost 3 ms after a minute and 14 ms after
                     // 30 (issue #12). The next use stamps it under this lock.
                     r.host.used.store(0, Relaxed);
+                    with_copy().remove(&at);
                     made.take()
                 } else {
                     None
@@ -3140,7 +3178,7 @@ pub(crate) fn let_go_idle() {
         let mut dead_rts = 0u64;
         let mut dead_bytes = 0u64;
         for &at in all.iter() {
-            // SAFETY: table lock `all` is held.
+            // SAFETY: the lock of the table is held.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used == 0
@@ -3160,6 +3198,7 @@ pub(crate) fn let_go_idle() {
                 });
                 if idle {
                     r.host.used.store(0, Relaxed);
+                    with_copy().remove(&at);
                     r.host.twin_tried.store(false, Relaxed);
                     made.take()
                 } else {
@@ -3183,7 +3222,7 @@ pub(crate) fn let_go_idle() {
     // and a lock taken twice by one thread waits for ever (upstream's patch
     // 07: the hang of every run with `VICTORY_SLOT_EVICT=1` as soon as the
     // card passed its line).
-    drop(all);
+    drop(table);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3513,6 +3552,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.used.store(0, Relaxed);
+                with_copy().remove(&at);
                 r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
                 if unread && let Some((host, _)) = gone.as_ref() {
@@ -4378,7 +4418,11 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
+            {
+                let mut table = textures();
+                table.remove(&address);
+                with_copy().remove(&address);
+            }
             if !fills(&self.desc) {
                 TARGET_TEXTURES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -7260,6 +7304,8 @@ mod order_tests;
 
 #[cfg(all(test, windows))]
 mod review_mem;
+#[cfg(all(test, windows))]
+mod sweep_tests;
 
 #[cfg(all(test, windows))]
 mod review_mandy;
