@@ -1352,3 +1352,71 @@ fn a_lane_write_does_not_ask_exec() {
         ]
     });
 }
+
+/// A lane write where the lane named is off, in code every lane runs, in the forms without the
+/// fold: the console writes it. A computed lane is its number modulo the wave's lanes.
+#[test]
+fn a_lane_write_does_not_ask_exec_without_the_fold() {
+    for (threads, wave64) in [(64, true), (128, true), (32, false), (64, false)] {
+        let m = if wave64 { "b64" } else { "b32" };
+        let wave = if wave64 { 64 } else { 32 };
+        let mut c = first_four();
+        c.a.sop1(&format!("s_mov_{m}"), 30, sgpr(EXEC));
+        c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+        c.vop2("v_add_nc_u32", 2, int(40), 2);
+        c.a.vop3("v_writelane_b32", 1, 0, &[sgpr(1), int(5)]);
+        c.a.vop3("v_writelane_b32", 3, 0, &[sgpr(1), sgpr(2)]);
+        c.a.vop3("v_writelane_b32", 1, 0, &[int(60), int(30)]);
+        c.a.sop1(&format!("s_mov_{m}"), EXEC, sgpr(30));
+        c.vop2("v_lshlrev_b32", 10, int(5), 0);
+        for v in 1..5u8 {
+            c.store(v, 10, 4 * u32::from(v - 1));
+        }
+        let n = NativeProgram { wave64, ..native(&c.words(), threads, 0) };
+        let p = crate::spill::build(&n).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        let container = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::emit_program(&container, &n, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let (shader, size) = shader.unwrap_or_else(|e| panic!("{threads} {wave64}: {e}"));
+        assert_eq!(size, Some(32), "{threads} {wave64}");
+        for (s0, s1, s2) in [(20u32, 999u32, 7u32), (40, 999, 35), (0, 999, 63), (64, 999, 1), (3, 999, 64 + 9)] {
+            let Some(out) = run(&shader, &[s0, s1, s2], threads * 8) else { return };
+            for t in 0..threads {
+                let l = t % wave;
+                let want = [
+                    match l {
+                        5 => s1,
+                        30 => 60,
+                        _ => t + 1,
+                    },
+                    t + 2 + if t < s0 { 40 } else { 0 },
+                    if l == s2 % wave { s1 } else { t + 3 },
+                    t + 4,
+                ];
+                assert_eq!(out[8 * t as usize..][..4], want, "{threads} threads, wave64 {wave64}, {s0} {s2}: thread {t}");
+            }
+        }
+    }
+}
+
+/// In code the console skips with no lane left, where the translation leaves the skip out, a lane
+/// write asks EXEC still.
+#[test]
+fn a_lane_write_behind_a_skip_left_out_is_known() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.branch("s_cbranch_execz", "over");
+    c.a.vop3("v_writelane_b32", 1, 0, &[int(55), int(0)]);
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("over");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    let n = native(&c.words(), 64, 0);
+    let p = crate::spill::build(&n).expect("ir::build");
+    assert!(p.idle.is_empty());
+    assert_eq!(crate::ir::without_skips(&p, false).expect("the skip is left out").idle.len(), 1);
+}

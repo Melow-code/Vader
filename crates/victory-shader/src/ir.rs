@@ -59,6 +59,9 @@ pub struct Program {
     /// hardware or a called fetch routine set up (user SGPRs, system values,
     /// vertex inputs).
     pub inputs: Vec<(Reg, Value)>,
+    /// `v_writelane_b32` (by offset) in code the console skips when no lane of the wave is
+    /// left and this form of the program does not ([`without_skips`]).
+    pub idle: HashSet<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +257,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    Ok(rename(blocks, wave64, vgprs, HashSet::new()))
 }
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
@@ -640,7 +643,7 @@ fn unspill(
 }
 
 /// Rename register reads and writes after changing edges in a reducible graph.
-fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
+fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16, idle: HashSet<usize>) -> Program {
     let order = reverse_postorder(&blocks);
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
@@ -704,7 +707,30 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
         vgprs,
         blocks,
         inputs,
+        idle,
     }
+}
+
+/// The `v_writelane_b32`s of the blocks marked in `at` ([`Program::idle`]).
+fn lane_writes(p: &Program, at: Vec<bool>) -> impl Iterator<Item = usize> {
+    at.into_iter()
+        .enumerate()
+        .filter(|&(_, there)| there)
+        .flat_map(|(b, _)| &p.blocks[b].insts)
+        .filter(|i| i.name() == "v_writelane_b32")
+        .map(|i| i.machine.offset)
+}
+
+/// Every block control reaches from `first`, itself included.
+fn reached(p: &Program, first: usize) -> Vec<bool> {
+    let mut seen = vec![false; p.blocks.len()];
+    let mut work = vec![first];
+    while let Some(b) = work.pop() {
+        if !std::mem::replace(&mut seen[b], true) {
+            work.extend(p.blocks[b].exit.successors());
+        }
+    }
+    seen
 }
 
 /// Duplicate a join for each proven (predecessor, join, destination) edge.
@@ -737,7 +763,7 @@ pub(crate) fn thread_edges(
     }
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
-    Ok(rename(blocks, p.wave64, p.vgprs))
+    Ok(rename(blocks, p.wave64, p.vgprs, p.idle.clone()))
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
@@ -755,6 +781,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
             && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
     let mut blocks = p.blocks.clone();
+    let mut idle = p.idle.clone();
     let mut any = false;
     for block in &mut blocks {
         let Exit::Branch { taken, not_taken } = block.exit else {
@@ -763,6 +790,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
         if ends(taken) && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             block.insts.pop();
             block.exit = Exit::Jump(not_taken);
+            idle.extend(lane_writes(p, reached(p, not_taken)));
             any = true;
         }
     }
@@ -774,7 +802,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     }
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
-    Some(rename(blocks, p.wave64, p.vgprs))
+    Some(rename(blocks, p.wave64, p.vgprs, idle))
 }
 
 /// As [`without_early_outs`], and also without the branches that only skip a
@@ -1072,6 +1100,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         Some(inside)
     };
     let mut blocks = p.blocks.clone();
+    let mut idle = p.idle.clone();
     let mut any = false;
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
@@ -1080,7 +1109,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             continue;
         }
-        if ends(taken) || skipped(b, taken, not_taken).is_some() {
+        let region = if ends(taken) { Some(reached(p, not_taken)) } else { skipped(b, taken, not_taken) };
+        if let Some(region) = region {
+            idle.extend(lane_writes(p, region));
             blocks[b].insts.pop();
             blocks[b].exit = Exit::Jump(not_taken);
             any = true;
@@ -1094,7 +1125,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     }
     link(&mut blocks);
     split_irreducible(&mut blocks).ok()?;
-    Some(rename(blocks, p.wave64, p.vgprs))
+    Some(rename(blocks, p.wave64, p.vgprs, idle))
 }
 
 /// Placeholder before renaming.

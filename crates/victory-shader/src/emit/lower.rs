@@ -10032,9 +10032,10 @@ impl<'a> Lower<'a> {
             return r;
         }
         let mut guard = self.guard(b, i)?;
-        // `v_writelane_b32` ignores EXEC, and a folded program's is whichever half's copies ran
-        // last (the lane it names may be one of the other half's alone).
-        if name == "v_writelane_b32" && FOLDED.get() {
+        // `v_writelane_b32` ignores EXEC: the lane it names may be off, and a folded program's
+        // EXEC is whichever half's copies ran last. (Where a skip was left out the console does
+        // not come here with no lane left: there EXEC stays asked, `ir::Program::idle`.)
+        if name == "v_writelane_b32" && !self.x.p.idle.contains(&inst.machine.offset) {
             guard = None;
         }
         if let Some(d) = v.dpp {
@@ -10200,6 +10201,22 @@ impl<'a> Lower<'a> {
             });
         }
         Ok((r, enable))
+    }
+
+    /// The lane a `v_readlane_b32` or `v_writelane_b32` names: in a compute program the console's,
+    /// its number modulo the wave's lanes.
+    fn lane_operand(&mut self, inst: &Inst) -> Result<V, Why> {
+        let lane = self.src(inst, 1)?;
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let wave = self.wave();
+        let given = matches!(v.src.get(1), Some(&Operand::Const(c @ 128..=191)) if u32::from(c) - 128 < wave);
+        if given || self.mask_data != MaskData::Console {
+            return Ok(lane);
+        }
+        let last = self.s.m.i32(wave - 1);
+        Ok(self.s.m.bin(self.cur, Bin::And, lane, last))
     }
 
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
@@ -11054,7 +11071,7 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, lane) = (s(self, 0)?, self.lane_operand(inst)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -11113,7 +11130,7 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, lane) = (s(self, 0)?, self.lane_operand(inst)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
