@@ -522,7 +522,24 @@ pub fn structure_wide_host(
     wide: &HashSet<usize>,
     host: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
+    structure_with(program, wide, host, false)
+}
+
+/// [`structure_wide`] of a folded program, whose every branch on a lane mask ends up in `wide`:
+/// the lanes come to each join together, so a carry-in joined there is each lane's own bit of
+/// what came over the wave's edge.
+pub fn structure_folded(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_with(program, wide, &HashSet::new(), true)
+}
+
+fn structure_with(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+    carry_joins: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.carry_joins = carry_joins;
     l.wide = wide.union(host).copied().collect();
     l.host = host.difference(wide).copied().collect();
     loop {
@@ -593,6 +610,8 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// See [`structure_folded`].
+    carry_joins: bool,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -674,6 +693,7 @@ impl<'a> Lanes<'a> {
             host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            carry_joins: false,
         })
     }
 
@@ -1361,13 +1381,14 @@ impl<'a> Lanes<'a> {
                 // A select reads a mask nothing else may: a join of compare
                 // results is resolved here, as for EXEC. A carry-in is only
                 // recorded for `finish`: resolving its join would turn a
-                // refusal into a per-lane phi, wrong after a divergent branch.
+                // refusal into a per-lane phi, wrong after a divergent branch
+                // (a folded program has none: [`structure_folded`]).
                 if (name == "v_cndmask_b32" || name.contains("_co_ci_"))
                     && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
                     && code != NULL
                     && let Some(k) = self.key(|r| inst.read(r), code)
                 {
-                    if name == "v_cndmask_b32" {
+                    if name == "v_cndmask_b32" || self.carry_joins {
                         self.mask(k);
                     } else {
                         self.seen.push(k);

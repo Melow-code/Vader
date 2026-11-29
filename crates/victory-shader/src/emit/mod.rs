@@ -1081,7 +1081,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
         .map(|(i, _)| i)
         .collect();
     let st = loop {
-        let st = structure::structure_wide(&p, &wide)?;
+        let st = structure::structure_folded(&p, &wide)?;
         let more = wave_wide_branches(&p, &st);
         if more.is_subset(&wide) {
             break st;

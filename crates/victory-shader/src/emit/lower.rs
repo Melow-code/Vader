@@ -1948,9 +1948,15 @@ pub(super) fn selects_on_mask_data(st: &Structured, i: &Inst) -> bool {
     let Fields::Valu(v) = &i.fields else {
         return false;
     };
-    i.name() == "v_cndmask_b32"
-        && matches!(v.src.get(2), Some(&Operand::Scalar { code, .. })
-            if i.read(Reg::S(code)).is_some_and(|m| !st.masks.contains_key(&m)))
+    (i.name() == "v_cndmask_b32" || i.name().contains("_co_ci_"))
+        && match v.src.get(2) {
+            Some(&Operand::Scalar { code, .. }) => {
+                i.read(Reg::S(code)).is_some_and(|m| !st.masks.contains_key(&m))
+            }
+            // (no lane and every lane need no lane numbers)
+            Some(&Operand::Const(k)) => (129..=208).contains(&k) && k != 193,
+            _ => false,
+        }
 }
 
 /// The parameters packing 16-bit rows two per dword and where each lays
@@ -2208,7 +2214,9 @@ impl<'a> Lower<'a> {
                     || selects_on_mask_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // (a folded program's masks are dwords of lane numbers)
+                || FOLDED.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -5372,6 +5380,17 @@ impl<'a> Lower<'a> {
                 Ok(v)
             }
             // shortcut: "some lane of the quad is set" is taken as true: the
+            // SCC of a mask operation: whether some lane of the wave has the bit. Its own block
+            // asks, where that is every lane.
+            Atom::Uniform(v)
+                if self.x.st.scc_some.contains_key(&v)
+                    && matches!(self.vals.get(&v), None | Some(Val::Missing(_)))
+                    && self.every_lane.as_ref().is_some_and(|all| self.def_block.get(&v).is_some_and(|&b| all[b])) =>
+            {
+                let x = self.scc_some(v)?;
+                self.vals.insert(v, Val::Bit(x));
+                Ok(x)
+            }
             // lanes it adds only feed derivatives, and exports keep their own
             // masks. Wrong if such a section had a side effect.
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
@@ -6152,6 +6171,60 @@ impl<'a> Lower<'a> {
                 .find(|q| q.reg == h)
                 .map(|q| q.value);
         }
+    /// This lane's bit of the mask that is `inst`'s third source (a select's, a carry-in);
+    /// `untracked` for one without a form.
+    fn mask_operand(&mut self, inst: &Inst, untracked: Why) -> Result<V, Why> {
+        let c = self.cur;
+        let Fields::Valu(v) = &inst.fields else { unreachable!() };
+        let wave64 = self.x.native.wave64;
+        let (lo, hi) = match v.src.get(2) {
+            Some(&Operand::Scalar { code, .. }) => {
+                let m = inst.read(Reg::S(code)).ok_or(untracked)?;
+                if let Some(m) = self.x.st.masks.get(&m).copied() {
+                    return self.boolean(m, c);
+                }
+                // A carry-in joined by paths is the structure's to follow.
+                if self.mask_data != MaskData::Console
+                    || inst.name() != "v_cndmask_b32" && self.phi_at.contains_key(&m)
+                {
+                    return Err(untracked);
+                }
+                // A mask the code holds as a number (a constant bit pattern: every other lane,
+                // every other pair...): this lane's bit of it. Exact where host lanes are the
+                // console's. Each host wave taken as a wave of its own has no console lane
+                // numbers to pick the bits by.
+                if self.local {
+                    return Err("a constant lane mask in a half-wave");
+                }
+                let lo = self.i32_of(m).map_err(|_| untracked)?;
+                // wave64: the register after it holds lanes 32-63.
+                let hi = match wave64 {
+                    true => {
+                        let h = inst.read(Reg::S(code + 1)).ok_or(untracked)?;
+                        Some(self.i32_of(h).map_err(|_| untracked)?)
+                    }
+                    false => None,
+                };
+                (lo, hi)
+            }
+            // An inline constant, sign-extended: all lanes, none, or some by number.
+            Some(&Operand::Const(k @ 128..=208)) => {
+                let k = crate::resource::inline(k).ok_or(untracked)?;
+                if k == 0 || k == u32::MAX {
+                    return Ok(self.s.m.bool(k != 0));
+                }
+                if self.mask_data != MaskData::Console || !self.console_lanes || self.local {
+                    return Err(untracked);
+                }
+                let lo = self.s.m.i32(k);
+                (lo, wave64.then(|| self.s.m.i32(if (k as i32) < 0 { u32::MAX } else { 0 })))
+            }
+            _ => return Err(untracked),
+        };
+        self.cross_lane(false)?;
+        Ok(self.lane_bit(c, lo, hi))
+    }
+
         let b = *self.def_block.get(&lo)?;
         let inst = p.blocks[b]
             .insts
@@ -10916,41 +10989,7 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cndmask_b32" => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                };
-                const UNTRACKED: Why = "a select on an untracked mask";
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
-                    Some(m) => self.boolean(m, c)?,
-                    // A mask the code holds as a number (a constant bit
-                    // pattern: every other lane, every other pair...):
-                    // this lane's bit of it. Exact where host lanes are
-                    // the console's.
-                    None if self.mask_data == MaskData::Console => {
-                        // Each host wave taken as a wave of its own has no
-                        // console lane numbers to pick the bits by.
-                        if self.local {
-                            return Err("a constant lane mask in a half-wave");
-                        }
-                        let m = mask.ok_or(UNTRACKED)?;
-                        let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
-                        // wave64: the register after it holds lanes 32-63.
-                        let high = match v.src.get(2) {
-                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
-                                Some(inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?)
-                            }
-                            _ => None,
-                        };
-                        let hi = match high {
-                            Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
-                            None => None,
-                        };
-                        self.cross_lane(false)?;
-                        self.lane_bit(c, lo, hi)
-                    }
-                    None => return Err(UNTRACKED),
-                };
+                let cond = self.mask_operand(inst, "a select on an untracked mask")?;
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
@@ -10968,14 +11007,7 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
-                    };
-                    let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
-                        .ok_or("a carry-in from an untracked mask")?;
-                    Some(self.boolean(m, c)?)
+                    Some(self.mask_operand(inst, "a carry-in from an untracked mask")?)
                 } else {
                     None
                 };
