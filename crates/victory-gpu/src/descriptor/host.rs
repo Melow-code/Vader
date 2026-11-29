@@ -1006,8 +1006,9 @@ static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// `RECHECK_FRAMES`.
 static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Since the start: such ranges kept for a pass; ranges dropped because no
-/// pass took them; slots of placed textures that held bytes of them when a
+/// Since the start: such ranges kept for a pass; ranges that were in the
+/// list when it was full and was made smaller ([`compact`]: no change is
+/// dropped); slots of placed textures that held bytes of them when a
 /// pass took them; of those, the slots whose texture had been uploaded
 /// before the write (out of the queue, or in it after an upload): they are
 /// the ones that kept the bytes from before, and the ones made due when
@@ -1027,8 +1028,7 @@ const PAGE_WRITE_AFTER: u64 = 2;
 /// ranges; locks one mutex and calls nothing.
 pub(crate) fn page_written(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
+    const MOST: usize = CHANGES_MOST;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
@@ -1043,7 +1043,7 @@ pub(crate) fn page_written(at: usize, len: usize) {
     }
     if ranges.len() >= MOST {
         PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+        compact(&mut ranges, MOST);
     }
     ranges.push((start, end));
 }
@@ -1062,8 +1062,9 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 
 /// Since the start: slots whose view a newer view of other memory there
 /// made stale; ranges of memory noted as mapped, unmapped or written;
-/// ranges dropped because no pass took them; slots made due by such
-/// ranges; and made slots whose memory was found unmapped (made null).
+/// ranges that were in the list when it was full and was made smaller
+/// ([`compact`]: no change is dropped); slots made due by such ranges; and
+/// made slots whose memory was found unmapped (made null).
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -1089,8 +1090,7 @@ fn stale_rule() -> Rule {
 /// locks held: this locks one mutex of its own and calls nothing.
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
+    const MOST: usize = CHANGES_MOST;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
@@ -1105,12 +1105,41 @@ pub(crate) fn remapped(at: usize, len: usize) {
         return;
     }
     if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
+        // No pass has taken them (no shader that picks textures by index is
+        // bound, or a burst of streaming between two passes of a slow
+        // frame): room is made, and every change is kept for the pass that
+        // comes.
         STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+        compact(&mut ranges, MOST);
     }
     ranges.push((start, end));
+}
+
+/// Ranges kept until a pass takes them ([`remapped`], [`page_written`]). A
+/// world's first minutes note tens of thousands between two passes.
+const CHANGES_MOST: usize = 1 << 18;
+
+/// A full list of changed ranges made room in, keeping every change: those
+/// that touch or overlap made one, then, if more than half of `most` are
+/// left, the closest neighbours made one too (a pass then looks at a little
+/// more memory than changed). Clearing the list here (as before) let a
+/// texture uploaded already keep old bytes after its memory changed.
+fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
+    join(ranges);
+    let keep = (most / 2).max(1);
+    if ranges.len() <= keep {
+        return;
+    }
+    let mut gaps: Vec<u64> = ranges.windows(2).map(|w| w[1].0 - w[0].1).collect();
+    let over = ranges.len() - keep;
+    let (_, &mut widest, _) = gaps.select_nth_unstable(over - 1);
+    ranges.dedup_by(|next, last| {
+        if next.0 - last.1 > widest {
+            return false;
+        }
+        last.1 = next.1;
+        true
+    });
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -7012,6 +7041,51 @@ mod tests {
             view_address(&View::Placed(false, [0; 14], placed)),
             Some(location)
         );
+    }
+
+    /// A full list of changed ranges is made smaller, never emptied: every
+    /// change is still covered, and what is far apart stays apart.
+    #[test]
+    fn a_full_change_list_keeps_every_change() {
+        let mut ranges: Vec<(u64, u64)> = (0..10u64).map(|i| (i * 10, i * 10 + 1)).collect();
+        compact(&mut ranges, 8);
+        assert!(ranges.len() <= 4);
+        for i in 0..10u64 {
+            assert!(ranges.iter().any(|r| r.0 <= i * 10 && i * 10 < r.1), "change {i} lost");
+        }
+        let mut touching = vec![(0, 5), (5, 9), (20, 30)];
+        compact(&mut touching, 4);
+        assert_eq!(touching, [(0, 9), (20, 30)]);
+        // The closest neighbours are joined, not any two.
+        let mut two_groups = vec![(0, 1), (2, 3), (4, 5), (1000, 1001), (1002, 1003)];
+        compact(&mut two_groups, 4);
+        assert_eq!(two_groups, [(0, 5), (1000, 1003)]);
+        // A cap too small to halve to: one range over everything.
+        let mut two = vec![(0, 1), (8, 9)];
+        compact(&mut two, 1);
+        assert_eq!(two, [(0, 9)]);
+    }
+
+    /// Random lists: none of a change is lost, and the cap is kept.
+    #[test]
+    fn a_compacted_list_covers_what_it_covered() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..200 {
+            let n = next() % 80 + 1;
+            let all: Vec<(u64, u64)> = (0..n).map(|_| next() % 4000).zip(0..n).map(|(at, i)| (at, at + i % 9 + 1)).collect();
+            let most = (next() % 40 + 1) as usize;
+            let mut ranges = all.clone();
+            compact(&mut ranges, most);
+            assert!(ranges.len() <= (most / 2).max(1), "{most}: {}", ranges.len());
+            assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+            assert!(all.iter().all(|a| ranges.iter().any(|r| r.0 <= a.0 && a.1 <= r.1)));
+        }
     }
 
     #[test]
