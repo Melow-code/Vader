@@ -276,7 +276,7 @@ fn recheck_soon() -> bool {
 
 /// Frames ahead the pass before a bake takes slots from that are due only
 /// then ([`bake_exact`]): those of notices (1 and 2), and the first looks
-/// again ([`RECHECK_FRAMES`]), these at the frame's first bake alone (a
+/// again (`crate::recheck`), these at the frame's first bake alone (a
 /// look reads 48 KiB, and a frame bakes up to sixteen times).
 const BAKE_AHEAD: [u64; 2] = [12, 2];
 
@@ -1040,9 +1040,19 @@ fn place_slot(held: Option<&View>, scope: &crate::pool::places::Scope) -> crate:
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
-/// Frames after a whole upload of a texture picked by index at which its
-/// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+/// The frames' times, for when uploaded textures are looked at again
+/// (`crate::recheck`).
+static PACE: std::sync::Mutex<crate::recheck::Pace> = std::sync::Mutex::new(crate::recheck::Pace::new());
+
+/// The memory of textures a look found painted (`crate::recheck::Painted`).
+static PAINTED_AT: std::sync::Mutex<crate::recheck::Painted> = std::sync::Mutex::new(crate::recheck::Painted::new());
+
+/// `crate::recheck::Looks::after_upload` of the texture whose memory begins
+/// at `at`.
+fn first_look(looks: &crate::recheck::Looks, changed: bool, at: u64, pace: &crate::recheck::Pace) -> (u64, u8) {
+    let painted = looks.painted_ms > 0 && PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).holds(at);
+    looks.after_upload(changed, recheck_soon(), painted, pace)
+}
 
 /// Slots with no host texture at all admitted just over the 72% room line.
 pub(crate) static HEAP_TEXTURES_FIRST_FULL: AtomicU64 = AtomicU64::new(0);
@@ -1228,7 +1238,7 @@ fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// came of each slot (`TextureQueue`, its lock included); reading the slots'
 /// records (the view a slot holds, what its host slot was made from);
 /// fingerprints made after an upload or a look that found the host copy
-/// the same (for the looks again, `RECHECK_FRAMES`); handing first uploads
+/// the same (for the looks again, `crate::recheck`); handing first uploads
 /// to the copy queue ahead (`texture::ahead`: the staging buffer is made
 /// here); slots shown after their upload, flipped, or made at once; asking
 /// whether a staged texture's memory is all there (`texture::staged`); the
@@ -3789,6 +3799,12 @@ impl State {
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
+        let looks = crate::recheck::Looks::of_the_run();
+        let pace = {
+            let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+            pace.note(frame, now);
+            *pace
+        };
         let looked_for_places = places;
         let parts = (on_time as u32).min(1024).div_ceil(NO_PLACE_MOST / 2);
         let mut behind = due.len();
@@ -3822,7 +3838,7 @@ impl State {
             // page alone, one whose first page is the one missing counted
             // as not there.)
             // A slot uploaded whole is looked at again a few times
-            // (`RECHECK_FRAMES`): the title writes a texture's view, and
+            // (`crate::recheck`): the title writes a texture's view, and
             // may fill the texture's memory itself only afterwards, with
             // no descriptor write and nothing from the runtime to tell of
             // it. The host copy then kept what the memory held at the
@@ -3834,7 +3850,7 @@ impl State {
             // title paints all the time through another view of their pages
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
-            let mut again_in = RECHECK_FRAMES[0];
+            let mut changed = false;
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `VICTORY_QUEUE_BATCH=0`) asked now.
@@ -3843,19 +3859,20 @@ impl State {
                 Some(0) => None,
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
-            if let Some((at, len, print, looks, uploaded)) = checked {
+            if let Some((at, len, print, look, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                    tells.tell(index, write, match looks.next(look, &pace) {
+                        Some((wait, next)) => Told::Recheck(frame + wait, (at, len), print, next, uploaded),
                         None => Told::Done(None),
                     });
                     continue;
                 }
-                if recheck_soon() {
-                    again_in = 1;
+                changed = true;
+                if looks.painted_ms > 0 {
+                    PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).note(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
@@ -3873,7 +3890,7 @@ impl State {
                         address = format_args!("{at:#x}"),
                         bytes = len,
                         frames_after_upload = frame.saturating_sub(uploaded),
-                        looks,
+                        looks = look,
                         changed = n + 1,
                         "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     );
@@ -3969,7 +3986,7 @@ impl State {
                     // (Looked at again as one uploaded: the title may fill
                     // the memory after it writes the record.)
                     tells.tell(index, write, match span().filter(|_| heap_recheck()) {
-                        Some(at) => Told::Recheck(frame + RECHECK_FRAMES[0], at, went.print, 0, frame),
+                        Some(at) => Told::Recheck(frame + looks.first(&pace), at, went.print, 0, frame),
                         None => Told::Done(None),
                     });
                     continue;
@@ -4215,7 +4232,10 @@ impl State {
                     })
                 });
                 tells.tell(index, write, match memory {
-                    Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                    Some((at, len, print)) => {
+                        let (wait, look) = first_look(&looks, changed, at, &pace);
+                        Told::Recheck(frame + wait, (at, len), print, look, frame)
+                    }
                     None => Told::Done(again),
                 });
                 continue;
@@ -4361,7 +4381,10 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             tells.tell(index, write, match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len, print)) => Told::Recheck(frame + again_in, (at, len), print, 0, frame),
+                Some((at, len, print)) => {
+                        let (wait, look) = first_look(&looks, changed, at, &pace);
+                        Told::Recheck(frame + wait, (at, len), print, look, frame)
+                    }
                 None => Told::Done(again),
             });
         }
