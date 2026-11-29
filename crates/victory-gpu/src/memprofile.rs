@@ -121,6 +121,8 @@ pub struct Keeps {
     pub staging_blocks: usize,
     /// Staging of textures nobody waits for, in use at once.
     pub staging_most_mb: u64,
+    /// Empty 64 MiB blocks of textures, while the card has room.
+    pub spare_blocks: usize,
     /// List scratch nobody holds.
     pub scratch_mb: u64,
     /// Whether small buffers the CPU maps are cut from blocks
@@ -173,6 +175,11 @@ impl Keeps {
                 Ram::Small => 384,
                 Ram::Middle => 1024,
                 Ram::Large => 8192,
+            },
+            spare_blocks: match card {
+                Card::Small => 4,
+                Card::Middle => 12,
+                Card::Large => if short { 16 } else { 64 },
             },
             scratch_mb,
             buffer_pool: !small,
