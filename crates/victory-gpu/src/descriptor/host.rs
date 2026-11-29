@@ -5,6 +5,8 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+mod past;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -135,10 +137,12 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
-    /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
+    /// Dynamic slots from `first_dynamic` on, which is `count`, or on a
+    /// capped host behind the null slot of [`title_limit`]: [`DYNAMIC`] in view heaps, none in
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
+    first_dynamic: u32,
     sampler: bool,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
@@ -2214,7 +2218,7 @@ pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
     super::with_view_heap(|host| {
-        let own = host.count + host.dynamic;
+        let own = host.first_dynamic + host.dynamic;
         let end = if host.raw == 0 { own } else { host.raw + own };
         let at = if at >= own && at < host.raw { host.raw } else { at };
         let stop = if at < own { own } else { end };
@@ -2237,8 +2241,8 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
-            format!("dynamic slot {} (taken {taken:?})", index - host.count)
+            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get(index.wrapping_sub(host.first_dynamic) as usize).copied();
+            format!("dynamic slot {} (taken {taken:?})", i64::from(index) - i64::from(host.first_dynamic))
         };
         if twin {
             let made = host.twins.get(index as usize).map(|t| t.load(Relaxed));
@@ -2384,6 +2388,14 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
+        let title = title_limit_of(views - 1, dynamic_slots_override());
+        if title != 0 {
+            tracing::info!(
+                title,
+                "the title's view slots from {title} on have no host slot: a shader that picks one reads a null view"
+            );
+        }
+        victory_shader::emit::set_title_view_limit(title);
     });
 }
 
@@ -2413,6 +2425,28 @@ pub(crate) static DYNAMIC_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic
 /// `524_288`, leaving at least `475_711` title descriptor slots and ensuring
 /// `null - extra` can never underflow.
 const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
+
+/// The null slot behind the title's on a host whose view heaps, which end at
+/// the null slot `null`, are capped and keep `dynamic` slots for tables
+/// (0: not capped; a title's whole heap fits ahead of them). The dynamic slots
+/// lie between the two in every such heap, whatever the title's own count: a
+/// shader is told one limit.
+fn title_limit(null: u32, dynamic: u32) -> u32 {
+    if null < PORTABLE_VIEWS { null.saturating_sub(dynamic + 1) } else { 0 }
+}
+
+/// [`title_limit`] of heaps that end at the null slot `null`, with the dynamic
+/// slots of a heap as large as the title's (a smaller one has no more of them:
+/// they would lie where its shaders may index); 0 with
+/// `VICTORY_TITLE_LIMIT=0`: the dynamic slots lie right behind the title's,
+/// and an index past the title's reads one of them.
+fn title_limit_of(null: u32, requested: Option<u32>) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if null == 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_LIMIT").is_none_or(|v| v != "0")) {
+        return 0;
+    }
+    title_limit(null, dynamic_slots_for(u32::MAX, null, requested).0)
+}
 
 fn dynamic_slots_override() -> Option<u32> {
     static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
@@ -2523,10 +2557,11 @@ impl HostHeap {
         } else {
             victory_shader::emit::raw_views()
         };
-        let extra = if sampler {
-            0
-        } else {
-            dynamic_slots(count, null, requested_dynamic)
+        let title = if sampler { 0 } else { title_limit_of(null, requested_dynamic) };
+        let extra = match title {
+            _ if sampler => 0,
+            0 => dynamic_slots(count, null, requested_dynamic),
+            title => dynamic_slots(count, null, requested_dynamic).min(null - title - 1),
         };
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
@@ -2538,20 +2573,18 @@ impl HostHeap {
             }
         } else {
             let size = if raw == 0 { null + 1 } else { 2 * raw };
-            let fitted = if count + extra <= null {
-                count
-            } else {
+            let room = if title == 0 { null - extra } else { title };
+            let fitted = count.min(room);
+            if fitted < count {
                 // shortcut: descriptors past the host's limit are left out; a title that reaches
                 // them needs remapping. They read the null slot instead.
-                let fitted = null - extra;
                 tracing::warn!(
                     count,
                     fitted,
                     dynamic = extra,
                     "host view heap capped at {size} ({fitted} title + {extra} dynamic slots); views past {fitted} read a null slot"
                 );
-                fitted
-            };
+            }
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
@@ -2599,6 +2632,7 @@ impl HostHeap {
             step,
             count,
             dynamic: extra,
+            first_dynamic: if title == 0 { count } else { title + 1 },
             sampler,
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -2839,7 +2873,17 @@ impl HostHeap {
         let left = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed) - n as u32;
         DYNAMIC_LEFT.fetch_min(left, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        Some(self.first_dynamic + first as u32)
+    }
+
+    /// Where slot `index`, a title's or a dynamic one, has its place in what
+    /// is kept for them all ([`HostHeap::kept`]): the dynamic ones behind the
+    /// title's.
+    fn place(&self, index: u32) -> usize {
+        match index.checked_sub(self.first_dynamic) {
+            Some(dynamic) => (self.count + dynamic) as usize,
+            None => index as usize,
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3710,6 +3754,7 @@ impl HostHeap {
                 };
                 raws.contains(&raw).then(|| {
                     let i = i as u32;
+                    let i = if i < self.count { i } else { i - self.count + self.first_dynamic };
                     let title = i < self.count && !self.sampler;
                     let ok = title && self.tabled_lately(i, frame);
                     // The fifth: a title slot shaders pick by index (no
@@ -4042,8 +4087,9 @@ impl HostHeap {
         // (Under the slot's lock, as every write of it: whether it is in
         // `spanned` changes only here.)
         let in_spans = |index: u32| {
-            let bit = 1u64 << (index % 64);
-            self.spanned.0.get(index as usize / 64).is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+            let at = self.place(index);
+            let bit = 1u64 << (at % 64);
+            self.spanned.0.get(at / 64).is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
         };
         let stale = if placed_view.is_none() && !in_spans(index) && spans_quick() {
             SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4060,7 +4106,7 @@ impl HostHeap {
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
-                    self.spanned.put(index);
+                    self.spanned.put(self.place(index) as u32);
                     let stale = placed.note(index, start, end, !seen);
                     placed.shows(index, first, held);
                     // (Under the lock of `placed`: a later write of one of
@@ -4069,7 +4115,7 @@ impl HostHeap {
                 }
                 None => {
                     placed.forget(index);
-                    self.spanned.remove(index);
+                    self.spanned.remove(self.place(index) as u32);
                     Vec::new()
                 }
             }
@@ -4134,7 +4180,7 @@ impl HostHeap {
         if id != self.id {
             return;
         }
-        let Some(at) = first.checked_sub(self.count) else {
+        let Some(at) = first.checked_sub(self.first_dynamic) else {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
@@ -4269,7 +4315,7 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        let Some(slot) = self.kept.get(self.place(index)) else {
             return;
         };
         let old = {
@@ -4291,7 +4337,7 @@ impl HostHeap {
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
     /// holds the same COM object returns without cloning (`AddRef`/`Release`).
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        let Some(slot) = self.kept.get(self.place(index)) else {
             return;
         };
         let old = {
@@ -4312,7 +4358,7 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(self.place(index))?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -4627,17 +4673,7 @@ impl HostHeap {
         batch: Option<&mut QueueBatch>,
     ) -> Option<View> {
         if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
-                tracing::warn!(
-                    index,
-                    count = self.count,
-                    for_draw,
-                    "title slot past the host heap"
-                );
-            }
+            past::note(index, self.count, for_draw);
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
@@ -8179,12 +8215,13 @@ mod tests {
         };
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
-        assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
+        let from = heap.first_dynamic;
+        assert_eq!((a, b), (from, from + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
         heap.release(heap.id(), a, 50);
-        assert_eq!(heap.dynamic(50), Some(4));
-        assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+        assert_eq!(heap.dynamic(50), Some(heap.first_dynamic));
+        assert_eq!(heap.dynamic(40), Some(heap.first_dynamic + heap.dynamic - 40));
     }
 
     #[test]
@@ -8215,7 +8252,8 @@ mod tests {
         let left = heap.dynamic(2).unwrap();
         let right = heap.dynamic(2).unwrap();
         let rest = heap.dynamic(heap.dynamic - 5).unwrap();
-        assert_eq!((first, left, right, rest), (4, 5, 7, 9));
+        let from = heap.first_dynamic;
+        assert_eq!((first, left, right, rest), (from, from + 1, from + 3, from + 5));
 
         // Reallocating the left half puts the cursor back in the middle.
         heap.release(heap.id(), left, 2);
@@ -8333,22 +8371,22 @@ mod tests {
         // SAFETY: live heap query.
         assert_eq!(unsafe { default_heap.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
         assert_eq!(default_heap.dynamic, DYNAMIC);
-        assert_eq!(default_heap.count, nvidia_null - DYNAMIC);
+        assert_eq!(default_heap.count, nvidia_null - DYNAMIC - 1);
 
         let raised = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(393_216))
             .expect("PORTABLE_VIEWS heap with 393,216 dynamic slots");
         // SAFETY: live heap query.
         assert_eq!(unsafe { raised.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
         assert_eq!(raised.dynamic, 393_216);
-        assert_eq!(raised.count, nvidia_null - 393_216);
-        assert_eq!(raised.dynamic(393_216), Some(raised.count));
+        assert_eq!(raised.count, nvidia_null - 393_216 - 1);
+        assert_eq!(raised.dynamic(393_216), Some(raised.count + 1));
         assert_eq!(raised.dynamic(1), None);
 
         let capped = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(900_000))
             .expect("PORTABLE_VIEWS heap with capped dynamic slots");
         assert_eq!(capped.dynamic, PORTABLE_DYNAMIC_CAP);
-        assert_eq!(capped.count, nvidia_null - PORTABLE_DYNAMIC_CAP);
-        assert_eq!(capped.dynamic(PORTABLE_DYNAMIC_CAP), Some(capped.count));
+        assert_eq!(capped.count, nvidia_null - PORTABLE_DYNAMIC_CAP - 1);
+        assert_eq!(capped.dynamic(PORTABLE_DYNAMIC_CAP), Some(capped.count + 1));
     }
 
     /// Subprocess regression test running real `HostHeap::new(false, 1_000_000)`
@@ -9164,6 +9202,9 @@ mod audit_regressions {
         );
     }
 }
+
+#[cfg(all(test, windows))]
+mod limit_tests;
 
 #[cfg(all(test, windows))]
 mod review_geom;

@@ -1839,10 +1839,17 @@ pub fn sampled_marks_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and the limit of the title's own
+/// slots.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        super::shader::title_view_limit(),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -9906,7 +9913,29 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.title_slot(load, index))
+    }
+
+    /// `index`, taken by the descriptor load at `load`: the null slot behind
+    /// the title's if the program picks from the whole heap and it lies past
+    /// them ([`super::shader::title_view_limit`]).
+    fn title_slot(&mut self, load: Site, index: V) -> V {
+        let limit = super::shader::title_view_limit();
+        let whole = self
+            .scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap);
+        if limit == 0 || !whole {
+            return index;
+        }
+        let null = self.s.m.i32(limit);
+        let i32t = self.s.t.i32;
+        // (As `dx.op.binary` UMin, see `heap_handle_at`.)
+        let index = self.s.op(self.cur, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
+        self.s.m.tag(index, Tag::Clamp);
+        index
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -9946,7 +9975,8 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.title_slot(load, index))
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -15917,6 +15947,85 @@ mod tests {
             }]
         };
         lower_with(&words, layout(), used()).unwrap();
+    }
+
+    /// On a host that has fewer view slots than the title, a program that picks
+    /// from the whole heap reads the null slot behind the title's for an index
+    /// past them, however it takes the index: loaded, chosen by a condition, by
+    /// control flow, or per lane. Tables, which the host places past that slot,
+    /// are read where they are; and the caches tell the translations apart.
+    #[test]
+    fn whole_heap_picks_stop_at_the_titles_slots_and_tables_do_not() {
+        use super::super::shader::TEST_TITLE_LIMIT;
+        use crate::resource::tests::{WATERFALL_FETCHED_WAVE32, WATERFALL_PICKED_WAVE32};
+        let selected: &[u32] = &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], null
+            0xF408_0302,
+            0xFA00_0010, // s_load_dwordx4 s[12:15], s[4:5], 0x10
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0x8590_0C08, // s_cselect_b64 s[16:17], s[8:9], s[12:13]
+            0x8592_0E0A, // s_cselect_b64 s[18:19], s[10:11], s[14:15]
+            0xE030_1000,
+            0x8004_0100, // buffer_load_dword v1, v0, s[16:19], 0 offen
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let buffers = |heap: RootType| {
+            (
+                vec![root(heap, 0, 0), root(RootType::Constants, 1, 1)],
+                vec![UsedResource {
+                    kind: ResourceType::Srv,
+                    root: heap,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                }],
+            )
+        };
+        let textures = |heap: RootType| {
+            let (mut layout, mut used) = texture_tables();
+            layout[0].root = heap;
+            used[0].root = heap;
+            (layout, used)
+        };
+        let dxil = |words: &[u32], (layout, used): (Vec<RootParam>, Vec<UsedResource>), limit: u32| {
+            TEST_TITLE_LIMIT.set(Some(limit));
+            let out = lower_with(words, layout, used);
+            TEST_TITLE_LIMIT.set(None);
+            out.map(|s| s.dxil)
+        };
+        let mut seen = 0;
+        for (words, table, heap) in [
+            (selected, buffers(RootType::Table), buffers(RootType::ResourceHeap)),
+            (WATERFALL_PICKED_WAVE32, textures(RootType::Table), textures(RootType::ResourceHeap)),
+            (WATERFALL_FETCHED_WAVE32, textures(RootType::Table), textures(RootType::ResourceHeap)),
+        ] {
+            let plain = dxil(words, table.clone(), 0).unwrap();
+            assert!(dxil(words, table.clone(), 700_000).unwrap() == plain, "a table's index is left alone");
+            let whole = dxil(words, heap.clone(), 0).unwrap();
+            let bounded = dxil(words, heap.clone(), 700_000).unwrap();
+            assert!(bounded != whole, "a pick from the whole heap is bounded");
+            assert!(dxil(words, heap.clone(), 600_000).unwrap() != bounded, "by the limit");
+            assert!(dxil(words, heap, 700_000).unwrap() == bounded);
+            seen += 1;
+        }
+        assert_eq!(seen, 3);
+        let key = |limit| {
+            TEST_TITLE_LIMIT.set(Some(limit));
+            let key = (super::host_settings(), super::super::translation_fingerprint());
+            TEST_TITLE_LIMIT.set(None);
+            key
+        };
+        assert!(key(0).0 != key(700_000).0 && key(0).1 != key(700_000).1);
+        assert!(key(600_000).0 != key(700_000).0 && key(600_000).1 != key(700_000).1);
+        assert!(key(700_000) == key(700_000));
     }
 
     /// Tables of 2D textures at s0 and samplers at s1.

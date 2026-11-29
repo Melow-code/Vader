@@ -184,6 +184,34 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// On a host that caps its view heaps below the title's: the null slot right behind the title
+/// slots it has (0: none; every slot up to [`VIEW_LIMIT`] is the title's, or null). The slots
+/// between the two are the host's own, for tables it makes afresh for draws: an index the program
+/// takes from data that reached them read another draw's views, without a word. Programs that pick
+/// from the whole heap read this slot for any index at or past it; tables, which the host places
+/// there itself, and its views of title memory are bounded by [`VIEW_LIMIT`] alone.
+static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`title_view_limit`], for its thread only.
+    pub(super) static TEST_TITLE_LIMIT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`TITLE_LIMIT`]: `null_slot` is kept null.
+pub fn set_title_view_limit(null_slot: u32) {
+    TITLE_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TITLE_LIMIT`] (0: none).
+pub fn title_view_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_TITLE_LIMIT.get() {
+        return limit;
+    }
+    TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
 ///
 /// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever

@@ -87,8 +87,9 @@ const KEYED: [&str; 32] = [
 /// what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
 fn build() -> [u8; 32] {
-    // The view heap's null slot differs by host GPU: a translation cached
-    // without the clamp must not be served (`host_settings` below).
+    // The view heap's null slots differ by host GPU and by the slots kept for
+    // tables (`VICTORY_DYNAMIC_SLOTS`): a translation cached with other
+    // clamps must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
