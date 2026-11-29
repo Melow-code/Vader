@@ -189,9 +189,10 @@ others have not been sent yet:
       own now, and 1094, closed there, is no longer carried; 1014 and 1038
       still are.
     - Upstream leaves the reflections' miss program out for opaque and
-      transparent surfaces; that is kept here (`VICTORY_RAYMISS_KEEP=1` runs
-      it, and Neo's stand-in after it, as before the merge: 32.2 and 33.1
-      frames a second in the cell where it runs 33.5 without).
+      transparent surfaces; Vader runs it again, with the stand-in after it
+      (left out, reflective surfaces indoors showed red and green garbage).
+      `VICTORY_RAYMISS_KEEP=0` leaves it out; Neo measured 32.2 and 33.1
+      frames a second with it in the cell where it ran 33.5 without.
     The prologue's cell at 2560x1440 with frame generation: 33.5 frames a
     second in two runs (33.0 and 33.1 before), frames of 29.4 ms at the
     median and 41.5 at the 99th percentile (30.0 and 44 to 45). Over the

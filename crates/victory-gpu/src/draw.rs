@@ -4560,18 +4560,13 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
-    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the
-    /// ray-tracing structures nearly every ray the screen-space march does not resolve reaches it,
-    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain the
-    /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
-    /// those rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program and left out for the surfaces it
+    /// is of (`crate::ambient::miss_left_out`, `VICTORY_RAYMISS_KEEP=0`).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        static KEEP: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        let keep = KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP"));
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && crate::ambient::miss_left_out(keep.as_deref(), self.miss_layer(p))
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6053,7 +6048,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=0)");
             return crate::drops::because(crate::drops::Why::MissLeftOut);
         }
         // Indirect rectangles (the title's tiled lighting, 256
