@@ -1251,3 +1251,19 @@ fn the_first_lane_of_an_empty_exec_is_lane_0() {
         [t + 1, t + 2, t + 3, t + 4, if s0 >= 63 { 1 } else { s0 + 2 }, 2]
     });
 }
+
+/// An SDWA compare into EXEC by name.
+#[test]
+fn an_sdwa_compare_into_exec_by_name_is_the_consoles() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    // v_cmp_gt_u32 exec, s0, v0 src0_sel:DWORD src1_sel:DWORD
+    c.a.words.push(0b011_1110 << 25 | op(Encoding::Vopc, "v_cmp_gt_u32") << 17 | 0xF9);
+    c.a.words.push(6 << 24 | 1 << 23 | 6 << 16 | 1 << 15 | u32::from(EXEC) << 8);
+    c.a.sop1("s_bcnt1_i32_b64", 12, sgpr(EXEC));
+    c.vop2("v_add_nc_u32", 4, int(40), 4);
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[40], [3]], |&[s0], t| {
+        [t + 1, t + 2, t + 3, t + 4 + if t < s0 { 40 } else { 0 }, s0, 2]
+    });
+}

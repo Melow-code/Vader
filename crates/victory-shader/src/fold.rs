@@ -446,6 +446,7 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                     } else if inst.encoding == Encoding::Vopc {
                         if ext >> 15 & 1 == 1 {
                             let d = (ext >> 8 & 0x7F) as u8;
+                            t.exec |= d == EXEC_LO;
                             if d != NULL {
                                 side.writes.push(mask_console(d, half));
                             }
