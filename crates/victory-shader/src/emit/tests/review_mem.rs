@@ -358,3 +358,47 @@ fn the_card_marks_every_slot_it_reads_and_no_other() {
 fn set_bits(words: &[u32]) -> Vec<u32> {
     (0..words.len() as u32 * 32).filter(|b| words[*b as usize / 32] >> (b % 32) & 1 == 1).collect()
 }
+
+/// A texture's descriptor load is marked beside the read itself (the sizes it
+/// could tell are made for every load, and cleaned up, but not the mark): two
+/// marks for one read, one of them whether or not the read runs, and the block
+/// the first one ends makes the read's handle anew.
+#[test]
+#[ignore = "finding (cost): Lower::descriptor_data marks a load whose dwords nothing reads"]
+fn a_read_is_marked_once() {
+    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
+    let handles = |marks| {
+        let param = |user_data: u8| RootParam { user_data, slot: user_data, ..table()[0] };
+        let range = |kind, at, dwords, stride, user_data| UsedResource { dwords, stride, user_data, slot: user_data, ..used(kind, at) };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 32,
+            layout: vec![param(0), param(1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Uav, 16, 4, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 0, 1),
+            ],
+            io: StageIo::Cs(ComputeIo { rsrc2: 2 << 1, threads: [32, 1, 1] }),
+            code: WATERFALL_INDEXED_WAVE32.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, false, 32).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = super::super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        marked(marks, || super::super::lower::lower(&parts).unwrap().nonuniform_handles)
+    };
+    assert_eq!(handles(Some(MARKS)), handles(None));
+}
