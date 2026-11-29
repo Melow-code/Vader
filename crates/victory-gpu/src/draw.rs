@@ -237,6 +237,20 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// Whether the pass over textures picked by index runs
+/// (`VICTORY_HEAP_TEXTURES=0`: not).
+pub(crate) fn heap_textures_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0"))
+}
+
+/// Whether a bake's sources are brought whatever the queue of textures
+/// picked by index holds ([`State::bring_bake_sources`], before every bake,
+/// whether or not the queue's pass runs before it).
+pub(crate) fn bake_sources_brought() -> bool {
+    bake_sources_on()
+}
+
 /// Whether a draw of the title's bake finds the textures it picks by index
 /// as title memory has them at that moment (`VICTORY_BAKE_EXACT=0`: as the
 /// pass leaves them, as before). The pass looks at a slot whose memory was
@@ -3541,8 +3555,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
     ) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
+        if !heap_textures_on() {
             return true;
         }
         /// Marks this thread as the pass's while it runs
@@ -3902,26 +3915,48 @@ impl State {
             // it: parked too, unless a shader read this very slot since. (The
             // title writes its records again all the time, and upstream
             // nearly every texture let go came back by such a write, no
-            // shader asking.)
+            // shader asking.) Not when its memory holds something else now:
+            // a placed texture is known by its address and description
+            // alone, and what the title streams in there next is to be ready
+            // before shaders read it.
             if crate::feedback::evict_on()
                 && !baking
                 && !required
                 && sync.is_none()
-                && let Some(went) = held.as_ref().and_then(|view| match view {
+                && let Some((texture, first)) = held.as_ref().and_then(|view| match view {
                     View::Placed(false, resource, desc) => {
                         let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                        crate::resource::placed_known(address, resource)
+                        let texture = crate::resource::placed_known(address, resource)?;
+                        Some((texture, crate::resource::first_mip(desc)))
                     }
-                    View::Shader(object, _) => Some(*object as This),
+                    // (A texture object's copy has every level.)
+                    View::Shader(object, _) => Some((*object as This, 0)),
                     _ => None,
                 })
-                .and_then(crate::resource::unread_evicted)
-                && !crate::feedback::read_since(index, went)
+                && let Some(went) = crate::resource::unread_evicted(texture)
             {
-                crate::feedback::park(std::ptr::from_ref(heap) as usize, index, true);
-                outcome(slot_outcome::NOTHING);
-                tells.tell(index, write, Told::Done(None));
-                continue;
+                use crate::feedback_marks::Asked;
+                let span = || crate::texture::title_span(texture, went.first);
+                let unread = crate::feedback::unread_since(index, went.frame, frame);
+                let asked = went.asked(first, unread, || {
+                    span().map(|(at, len)| timed(0, || crate::texture::fingerprint(at, len)))
+                });
+                if asked == Asked::New {
+                    crate::resource::unread_over(texture, &went);
+                }
+                // (What the slot shows of another texture meanwhile goes: it
+                // would show that, and hold it, until a shader reads it.)
+                if asked == Asked::Parked && heap.handle(index).is_some_and(|handle| host.texture_slot_parked(index, handle)) {
+                    crate::feedback::park(std::ptr::from_ref(heap) as usize, index, texture as usize, true);
+                    outcome(slot_outcome::NOTHING);
+                    // (Looked at again as one uploaded: the title may fill
+                    // the memory after it writes the record.)
+                    tells.tell(index, write, match span().filter(|_| heap_recheck()) {
+                        Some(at) => Told::Recheck(frame + RECHECK_FRAMES[0], at, went.print, 0, frame),
+                        None => Told::Done(None),
+                    });
+                    continue;
+                }
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.

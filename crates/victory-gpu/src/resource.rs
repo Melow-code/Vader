@@ -1373,9 +1373,10 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
-    /// The frame (plus one) [`slot_evict`] let it go in while no shader read
-    /// it (`crate::feedback`); 0: not, or made again since.
-    unread_evicted: std::sync::atomic::AtomicU64,
+    /// As [`slot_evict`] let it go while no shader read it
+    /// (`crate::feedback`); `None`: not, or made again or another texture's
+    /// place since.
+    unread_evicted: std::sync::Mutex<Option<crate::feedback_marks::LetGo>>,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1949,7 +1950,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // Let go by `slot_evict` (`VICTORY_SLOT_EVICT=1`) and back: counted,
         // and not taken so again for a while (memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0).
-        r.host.unread_evicted.store(0, Relaxed);
+        *r.host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let evicted = r.host.slot_evicted.swap(0, Relaxed);
         if evicted != 0 {
             let now = crate::host::moment();
@@ -1966,10 +1967,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     made.clone()
 }
 
-/// The frame slot eviction let the host copy of title texture `this` go in
-/// while no shader read it (`crate::feedback`), if it has not been made since.
+/// How slot eviction let the host copy of title texture `this` go while no
+/// shader read it (`crate::feedback`), if it has not been made since.
 #[cfg(windows)]
-pub(crate) fn unread_evicted(this: This) -> Option<u64> {
+pub(crate) fn unread_evicted(this: This) -> Option<crate::feedback_marks::LetGo> {
     if this.is_null() {
         return None;
     }
@@ -1977,7 +1978,17 @@ pub(crate) fn unread_evicted(this: This) -> Option<u64> {
     if r.desc.dimension == BUFFER {
         return None;
     }
-    r.host.unread_evicted.load(std::sync::atomic::Ordering::Relaxed).checked_sub(1)
+    *r.host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Title texture `this`, let go as `went` says ([`unread_evicted`]), has
+/// other contents now: what was known of it holds no longer.
+#[cfg(windows)]
+pub(crate) fn unread_over(this: This, went: &crate::feedback_marks::LetGo) {
+    let mut now = resource(this).host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner());
+    if now.as_ref() == Some(went) {
+        *now = None;
+    }
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -3373,6 +3384,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let r = unsafe { &*(at as *const Resource) };
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
+        // (Its slots the queue comes to are parked too, while its memory
+        // holds what it does now.)
+        let unread = slots[&at].iter().any(|s| s.2);
+        let print = |first| {
+            let (memory, len) = crate::texture::title_span(at as This, first)?;
+            Some(crate::texture::fingerprint(memory, len))
+        };
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -3384,11 +3402,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.used.store(0, Relaxed);
                 r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                // (Its slots the queue comes to are parked too.)
-                if slots[&at].iter().any(|s| s.2) {
-                    r.host.unread_evicted.store(frame + 1, Relaxed);
+                let gone = made.take();
+                if unread && let Some((host, _)) = gone.as_ref() {
+                    let first = host.base;
+                    *r.host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner()) =
+                        print(first).map(|print| crate::feedback_marks::LetGo { frame, first, print });
                 }
-                made.take()
+                gone
             } else {
                 None
             }
@@ -4125,7 +4145,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
-            unread_evicted: std::sync::atomic::AtomicU64::new(0),
+            unread_evicted: std::sync::Mutex::new(None),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

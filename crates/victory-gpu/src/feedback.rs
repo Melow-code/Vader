@@ -6,7 +6,7 @@
 //! says whether a frame read one, so slot eviction (`crate::resource::slot_evict`) never takes
 //! a texture such a slot shows. With the switch translated shaders set the bit of every slot
 //! they read a texture through in a raw buffer, which lies in a heap slot of its own
-//! (`victory_shader::emit::feedback_slot`) below the null slot. Every
+//! (`victory_shader::emit::feedback_slot`) past the null slot. Every
 //! `VICTORY_BINDLESS_FEEDBACK_EVERY` frames (4) a list ahead of a submission copies the buffer
 //! down and clears it; when the card has run it, each slot found marked was read by then
 //! ([`read_since`]).
@@ -23,7 +23,8 @@
 //! With `VICTORY_BINDLESS_EVICT=1` too it takes it ([`evict_on`]). The slots shaders pick by
 //! index are parked then ([`park`]): null, and not made again by the queue of textures picked by
 //! index, whatever put them there (the title writes its records again all the time), until a
-//! shader is found reading one.
+//! shader is found reading one, its texture's host copy is made again, its memory holds
+//! something else (`LetGo::asked`), or the marks stop coming.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -33,7 +34,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use windows::core::Interface;
 
-use crate::feedback_marks::{Parked, Seen, used_words};
+use crate::feedback_marks::{Parked, STALE_FRAMES, Seen, fresh_frames, used_words};
 
 /// Whether shaders mark the texture slots they read.
 pub(crate) fn on() -> bool {
@@ -75,25 +76,61 @@ pub(crate) static UNREAD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// beside `VICTORY_BINDLESS_FEEDBACK=1` and `VICTORY_SLOT_EVICT=1`; off by default).
 pub(crate) fn evict_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_BINDLESS_EVICT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = on() && std::env::var_os("VICTORY_BINDLESS_EVICT").is_some_and(|v| v == "1");
+        // (The pass over textures picked by index alone makes a parked slot again; and a bake
+        // reads its sources once, which without that look at them it would read parked.)
+        let able = crate::draw::heap_textures_on() && crate::draw::bake_sources_brought();
+        if asked && !able {
+            tracing::warn!(
+                "VICTORY_BINDLESS_EVICT=1 has no effect with VICTORY_HEAP_TEXTURES=0 or VICTORY_BAKE_SOURCES=0: parked \
+                 slots would not come back, or not for a bake"
+            );
+        }
+        asked && able
+    })
 }
 
 static PARKED: Mutex<Parked> = Mutex::new(Parked::new());
 
 /// Since the start: slots parked as their texture was let go, slots the queue came to and parked
-/// instead of making them, and slots queued as a shader was found reading them.
+/// instead of making them, and slots queued as their texture came back.
 static PARKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn parked() -> std::sync::MutexGuard<'static, Parked> {
     PARKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Slot `index` of the view heap at `heap`, picked by index, went back to null as its texture
-/// is let go unread (`by_queue`: it showed nothing, and the queue came to it): made again only
-/// once a shader is found reading it (or by a draw that reads it through a table).
-pub(crate) fn park(heap: usize, index: u32, by_queue: bool) {
-    if parked().park(heap, index) {
+/// Slot `index` of the view heap at `heap` went back to null as `texture` is let go unread
+/// (`by_queue`: it showed nothing, and the queue came to it): made again only once a shader is
+/// found reading it, or the texture's host copy is made (a shader read another of its slots, a
+/// draw reads it through a table).
+pub(crate) fn park(heap: usize, index: u32, texture: usize, by_queue: bool) {
+    if parked().park(heap, index, texture) {
         PARKS[usize::from(by_queue)].fetch_add(1, Relaxed);
+    }
+}
+
+/// `texture` was given its host copy again: its parked slots are queued.
+pub(crate) fn texture_back(texture: usize) {
+    if evict_on() {
+        let slots = parked().back(texture);
+        queue_again(slots);
+    }
+}
+
+/// The view heap at `heap` is gone.
+pub(crate) fn heap_gone(heap: usize) {
+    if evict_on() {
+        parked().purge(heap);
+    }
+}
+
+/// Slots taken out of [`PARKED`] (its lock let go before: their locks).
+fn queue_again(slots: Vec<(usize, u32)>) {
+    PARKS[2].fetch_add(slots.len() as u64, Relaxed);
+    for (heap, index) in slots {
+        crate::descriptor::read_again(heap, index);
     }
 }
 
@@ -105,10 +142,17 @@ pub(crate) fn read_since(slot: u32, cutoff: u64) -> bool {
     SEEN.get().is_none_or(|s| s.since(slot, cutoff))
 }
 
-/// Whether the marks were watched from frame `cutoff` on to `frame`: a slot [`read_since`]
-/// denies was then not read.
+/// Whether the marks were watched from frame `cutoff` on to just before `frame`: a slot
+/// [`read_since`] denies was then not read.
 pub(crate) fn covers(cutoff: u64, frame: u64) -> bool {
-    SEEN.get().is_some_and(|s| s.covers(cutoff, frame))
+    SEEN.get().is_some_and(|s| s.covers(cutoff, frame, fresh_frames(every())))
+}
+
+/// Whether the marks, watched from frame `cutoff` on, say that no shader read a texture through
+/// slot `slot` since. (They may be some frames behind: one read meanwhile is found when they
+/// land. Not when they stopped coming.)
+pub(crate) fn unread_since(slot: u32, cutoff: u64, frame: u64) -> bool {
+    SEEN.get().is_some_and(|s| s.covers(cutoff, frame, STALE_FRAMES) && !s.since(slot, cutoff))
 }
 
 /// A buffer the marks are copied into.
@@ -234,13 +278,11 @@ pub(crate) fn pre_list(host: &crate::host::Host, completed: u64) -> Option<ID3D1
         land(state, completed, &mut marked);
         record(host, state, frame, completed)
     };
-    if evict_on() && !marked.is_empty() {
-        // (Let go before the slots are queued: their locks.)
-        let again = parked().read(&marked);
-        PARKS[2].fetch_add(again.len() as u64, Relaxed);
-        for (heap, index) in again {
-            crate::descriptor::read_again(heap, index);
-        }
+    if evict_on() {
+        // Nothing says any more what shaders read: no slot stays parked.
+        let stopped = SEEN.get().is_some_and(|s| s.stale(frame, STALE_FRAMES));
+        let again = if stopped { parked().all() } else { parked().read(&marked) };
+        queue_again(again);
     }
     copy
 }
@@ -296,7 +338,7 @@ fn line(marked: usize) {
             let [let_go, queue, again] = PARKS.each_ref().map(|c| c.load(Relaxed));
             format!(
                 "; slots parked (VICTORY_BINDLESS_EVICT=1): {let_go} with their texture, {queue} by the queue, {again} queued again \
-                 as a shader read them, {} parked now",
+                 as a shader read their texture or it came back, {} parked now",
                 parked().len()
             )
         } else {

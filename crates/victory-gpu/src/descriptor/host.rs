@@ -3793,6 +3793,9 @@ impl HostHeap {
     /// Title slot `index`, parked (`crate::feedback`), was found read by a
     /// shader: queued as a title write now is.
     pub(crate) fn texture_slot_read_again(&self, index: u32) {
+        if self.sampler || index >= self.count {
+            return;
+        }
         let frame = crate::frame::current();
         self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
     }
@@ -3810,6 +3813,24 @@ impl HostHeap {
         // (A wait of `texture_slot_gone` begun for this slot is over.)
         self.texture_slot_here(index);
         self.unmake(index);
+        true
+    }
+
+    /// Title slot `index`, whose record is at `handle`, is to be parked
+    /// (`crate::feedback`): what it shows of another texture goes
+    /// ([`keep_shown`]; it would show and hold that one until a shader reads
+    /// the slot). False if it shows what the record says: nothing to park.
+    pub(crate) fn texture_slot_parked(&self, index: u32, handle: u64) -> bool {
+        use crate::feedback_marks::Shows;
+        let _made = self.made.lock(index);
+        match Shows::of(self.made.get(index).unwrap_or(0), record_key(handle)) {
+            Shows::Own => return false,
+            Shows::Nothing => {}
+            Shows::Other => {
+                self.texture_slot_here(index);
+                self.unmake(index);
+            }
+        }
         true
     }
 

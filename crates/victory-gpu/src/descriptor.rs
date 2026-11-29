@@ -1003,6 +1003,8 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        drop(heaps);
+        crate::feedback::heap_gone(at);
     }
 }
 
@@ -1666,6 +1668,9 @@ pub(crate) fn make_waiting() {
         std::mem::take(&mut *guard)
     };
     for resource in made {
+        // (Its slots parked by bindless usage feedback, placed views among
+        // them, through the queue: shown when its upload has run.)
+        crate::feedback::texture_back(resource);
         let handles = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1784,7 +1789,10 @@ pub(crate) fn evictable_slots(
 #[cfg(windows)]
 pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 {
     let mut n = 0;
-    for &(at, index, indexed) in slots {
+    // (Let go as no shader read it: each of its slots is parked, so that all
+    // come back together.)
+    let unread = slots.iter().any(|s| s.2);
+    for &(at, index, _) in slots {
         // (The heap stays while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         if !heaps.iter().any(|&(_, _, h)| h == at) {
@@ -1796,10 +1804,12 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
             continue;
         };
         if host.texture_slot_evicted(index) {
-            drop(heaps);
-            if indexed {
-                crate::feedback::park(at, index, false);
+            // (While the heap stays: one that goes takes its parked slots
+            // along.)
+            if unread {
+                crate::feedback::park(at, index, resource, false);
             }
+            drop(heaps);
             let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
             let handles = waiting.entry(resource).or_default();
             if !handles.contains(&handle) {
@@ -1822,7 +1832,12 @@ pub(crate) fn read_again(at: usize, index: u32) {
         return;
     }
     // SAFETY: a registered heap, live while the lock is held.
-    if let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() {
+    let heap = unsafe { &*(at as *const Heap) };
+    // (The title may have written something else there since.)
+    if let Some(Some(host)) = heap.host.get()
+        && let Some(handle) = heap.handle(index)
+        && view(handle).as_ref().is_some_and(host::is_texture_view)
+    {
         host.texture_slot_read_again(index);
     }
 }
