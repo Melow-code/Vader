@@ -261,12 +261,18 @@ cell at 17 to 19 frames a second.
 - **Cloth looks faceted** in some close shots (a T-shirt's folds show their
   triangles, as in the picture at the sink above). Not looked into yet, nor
   compared with the console.
-- **Cards with 8 GB.** The title's own buffers, the textures and the render
-  targets do not fit together yet: the card goes over its budget after a
-  scene change and the frame rate falls to 2 or 3
-  ([issue 10](https://github.com/KyleS98/VIctory-Neo/issues/10)). Cards
-  with 16 GB kept room in the reports that came after the fix of
-  29 November (below); 12 GB is not measured here.
+- **Cards with 8 GB.** The card goes over its budget after a scene change,
+  Windows then pages its memory and the frame rate falls to 2 or 3
+  ([issue 10](https://github.com/KyleS98/VIctory-Neo/issues/10)). Held to a
+  7 GB budget on the test card, the layer ends at 7.1 GB with 1.6 GB of it
+  free space inside the 64 MiB blocks textures are cut from, which go back
+  to Windows only when empty. **To try on such a card:**
+  `--set VICTORY_TEXTURE_POOL=0 --set VICTORY_SLOT_EVICT=1` (every texture
+  an allocation of its own: 5.6 GB in the same run, 1.5 frames a second
+  less on a card that pages nothing), and no `VICTORY_TEXTURE_BUDGET_MB`.
+  Not confirmed on a card of 8 GB yet. Cards with 16 GB kept room in the
+  reports that came after the fix of 29 November (below); 12 GB is not
+  measured here.
 - **A dark patch on a wall, in some runs.** In about one run in eight (on
   28 November 7 of some 55, on builds with and without the changes below), the
   wall to the left of the character in the cell shows a dark patch with
@@ -302,11 +308,13 @@ game. The full list, with the numbers of each, is in
   its translator: the reflections' ray prepass, the temporal resolves, the
   particles' updates, the shadows' classification. Merged as it was, rooms
   came out white here and the sun did not reach characters. Neo takes both
-  rules back out and carries an open pull request that gives 17 of those
-  programs an exact form. A full preload leaves no shader untranslated.
+  rules back out and carries a pull request of that tree (merged there since)
+  that gives 17 of those programs an exact form. A full preload leaves no shader untranslated.
 - **Mirrors reflect.** The title draws what a mirror shows as a second view;
-  two faults kept it empty and then black. One was sent to that tree as a
-  [pull request](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1762).
+  two faults kept it empty and then black. The fix of the second went to
+  that tree as a
+  [pull request](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1762)
+  and was merged there on 29 November.
 - **A full card frees its textures while the PC is short of memory.** On
   PCs with 32 GB or less the card's own limit was not enforced, new textures
   waited and walls stayed black
@@ -353,10 +361,13 @@ people's:
   **BlackBookOfficial** (394) and **Ethan Anderson** (1094), whose open pull
   requests to that tree are carried too, and **gtport646**, who found the
   shader bins' fault and wrote it up here.
-- **aventureroestelar-source**, whose open
+- **aventureroestelar-source**, whose
   [pull request 1504](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1504)
-  to that tree (wave64 programs folded exactly onto 32-lane cards) is what
-  lets Neo run every compute program of the title on an NVIDIA card.
+  to that tree (wave64 programs folded exactly onto 32-lane cards; merged
+  there on 29 November) is what lets Neo run every compute program of the
+  title on an NVIDIA card. **RomanFama592**, whose open
+  [pull request 1944](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1944)
+  for cards of 8 GB is carried here.
 - **Melow-code**, for two pull requests here: the fix of the scalar minimum
   and maximum's flag ([8](https://github.com/KyleS98/VIctory-Neo/pull/8),
   after TaynanGT's in Vice-Tay), and the list of the five fixes of that

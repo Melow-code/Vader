@@ -451,12 +451,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
-        start(p, REQUESTED);
-        if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-            // Made here, or waited for while a worker makes it.
+        let compute = p.graphics.is_none() && compute_waits() && compute_room(frame);
+        if !compute || !make_beside(p) {
+            start(p, REQUESTED);
+        }
+        if compute {
+            // Waited for while a thread beside makes it at once, or a worker
+            // has it, for what is left of the frame's time and no longer.
             let began = Instant::now();
-            p.make();
+            make_within(p, compute_left(frame).min(held_room()));
             compute_spent(frame, began.elapsed());
+            // (One of those the faces need has a screen pass's budget.)
+            if p.screen && p.made.get().is_none() {
+                wait(p, crate::frame::current());
+            }
         } else {
             wait(p, crate::frame::current());
         }
@@ -521,6 +529,76 @@ fn compute_room(frame: u64) -> bool {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
     // (A dispatch of a frame that has passed: within the ordinary budget.)
     compute_tally(&mut spent, frame).is_some_and(|took| *took < compute_waits_most())
+}
+
+/// What is left of it.
+fn compute_left(frame: u64) -> Duration {
+    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    compute_tally(&mut spent, frame).map_or(Duration::ZERO, |took| compute_waits_most().saturating_sub(*took))
+}
+
+/// Compute pipelines being made by [`make_beside`].
+static BESIDE: AtomicU64 = AtomicU64::new(0);
+
+/// How many at once: as many threads of the title's as could make theirs
+/// before, with room for some that outlast a frame's wait.
+const BESIDE_MOST: u64 = 8;
+
+/// Makes compute pipeline `p` now, ahead of the workers' queue, on a thread of
+/// its own: whether there is one for it (a worker has it, or there are too
+/// many: the queue's).
+///
+/// The thread that records the dispatch made it itself, or waited for the one
+/// that did, until it was there: what the frame may wait ([`compute_room`])
+/// was asked before and not during that. A program that the driver took more
+/// than 30 s over on a cold start, with 1,140 pipelines behind it, held the
+/// frame until the title's watchdog ended the game (run of 2026-11-29,
+/// RTX 2080 Ti).
+fn make_beside(p: &Arc<Pending>) -> bool {
+    if BESIDE.fetch_add(1, Ordering::Relaxed) >= BESIDE_MOST {
+        BESIDE.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    if !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).claim(p) {
+        BESIDE.fetch_sub(1, Ordering::Relaxed);
+        return false;
+    }
+    let made = p.clone();
+    let spawned = std::thread::Builder::new().name("victory-pipeline-now".to_owned()).spawn(move || {
+        made.make();
+        BESIDE.fetch_sub(1, Ordering::Relaxed);
+        // (The library is saved as after a worker's, below the title's threads.)
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        if waiting() == 0 {
+            super::library::save(false);
+        } else {
+            super::library::save_while_busy();
+        }
+    });
+    if spawned.is_err() {
+        BESIDE.fetch_sub(1, Ordering::Relaxed);
+        // (It is nobody's else.)
+        p.make();
+    }
+    true
+}
+
+/// Waits until `p` is made, `most` at most.
+fn make_within(p: &Pending, most: Duration) {
+    let began = Instant::now();
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while p.made.get().is_none() {
+        let rest = most.saturating_sub(began.elapsed());
+        if rest.is_zero() {
+            return;
+        }
+        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline. (Of a
@@ -592,11 +670,63 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// When a frame last reached our window, in milliseconds from [`EPOCH`] plus
+/// one (0: none yet), for [`held_room`].
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// A frame reached our window.
+pub(crate) fn presented() {
+    PRESENTED.store(now_ms() + 1, Ordering::Relaxed);
+}
+
+/// How long the title may go without a present before waits for pipelines
+/// stop (`VICTORY_HELD_FRAME_MS`, 15 s; 0: no such limit). Its watchdog ends
+/// the game after 30 s without a frame; the waits' own budgets are each
+/// frame's, and several of them add up. After 101Leafy's 62ddb99d9
+/// (trustno1-coder/VIctory-NVIDIA), there off and for draws alone.
+fn held_limit() -> Duration {
+    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let ms = std::env::var("VICTORY_HELD_FRAME_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000);
+        if ms == 0 { Duration::MAX } else { Duration::from_millis(ms) }
+    })
+}
+
+/// What is left of [`held_limit`] since the last present. Past it, says so
+/// once for that present.
+fn held_room() -> Duration {
+    let (at, now) = (PRESENTED.load(Ordering::Relaxed), now_ms());
+    let room = held_left(held_limit(), at, now);
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    if room.is_zero() && TOLD.swap(at, Ordering::Relaxed) != at {
+        tracing::warn!(
+            held_ms = now.saturating_sub(at - 1),
+            still_being_made = waiting(),
+            "a frame held past VICTORY_HELD_FRAME_MS: nothing waits for pipelines until the next present"
+        );
+    }
+    room
+}
+
+/// [`held_room`] with the last present at `at` (as [`PRESENTED`]) and `now`.
+fn held_left(limit: Duration, at: u64, now: u64) -> Duration {
+    if at == 0 {
+        return Duration::MAX;
+    }
+    limit.saturating_sub(Duration::from_millis(now.saturating_sub(at - 1)))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    let room = held_room();
+    if budget.is_zero() || room.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -609,7 +739,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(room);
         if shared {
             spent.1 += left;
         }
@@ -725,6 +855,25 @@ impl Queue {
             self.early.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Takes `p` for the caller to make: false if it is another's already.
+    fn claim(&mut self, p: &Arc<Pending>) -> bool {
+        match p.queue_state.load(Ordering::Relaxed) {
+            MAKING => return false,
+            NOT_QUEUED => {}
+            before => {
+                // (An early one is passed over when its turn comes.)
+                if before == REQUESTED {
+                    for list in [&mut self.screen, &mut self.requested] {
+                        list.retain(|other| !Arc::ptr_eq(other, p));
+                    }
+                }
+                WAITING.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        true
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
@@ -1014,13 +1163,6 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `VICTORY_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
-            assert!(p.made.get().is_some());
-            return;
-        }
         assert!(r.is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));

@@ -175,7 +175,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    shader_variant(container, None)
+    shader_variant_as(container, None, false)
 }
 
 pub(crate) enum MeshLink<'a> {
@@ -183,8 +183,11 @@ pub(crate) enum MeshLink<'a> {
     Mesh(Option<&'a [u8]>),
 }
 
-pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>) -> Result<HostShader, String> {
-    shader_variant(container, Some(link))
+/// `masked`: for draws under the console's sample mask, as
+/// [`host_shader_masked`] (a pixel program).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn linked_shader(container: &[u8], link: MeshLink<'_>, masked: bool) -> Result<HostShader, String> {
+    shader_variant_as(container, Some(link), masked)
 }
 
 /// The translation of a pixel shader container for draws under the
@@ -195,25 +198,10 @@ pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String>
     shader_variant_as(container, None, true)
 }
 
-fn shader_variant(container: &[u8], link: Option<MeshLink<'_>>) -> Result<HostShader, String> {
-    shader_variant_as(container, link, false)
-}
-
-fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
-    use victory_shader::emit;
-    // (The container's name as run logs give it, for the settings that name programs.)
-    let translate = |c: &[u8]| {
-        let hash = blake3::hash(c).to_hex();
-        let run = || match &link {
-            None => emit::translate(c),
-            Some(MeshLink::Pixel) => emit::link_pixel(c),
-            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
-        };
-        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
-        .map_err(|e| e.to_string())
-    };
+/// The key a container's translation is kept under: each form has its own.
+fn variant_key(link: Option<&MeshLink<'_>>, masked: bool) -> [u8; 32] {
     let mut key = build();
-    if let Some(link) = &link {
+    if let Some(link) = link {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
         match link {
@@ -235,6 +223,23 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         hasher.update(b"pixel-mask");
         key = *hasher.finalize().as_bytes();
     }
+    key
+}
+
+fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool) -> Result<HostShader, String> {
+    use victory_shader::emit;
+    // (The container's name as run logs give it, for the settings that name programs.)
+    let translate = |c: &[u8]| {
+        let hash = blake3::hash(c).to_hex();
+        let run = || match &link {
+            None => emit::translate(c),
+            Some(MeshLink::Pixel) => emit::link_pixel(c),
+            Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
+        };
+        emit::with_program(&hash[..16], || if masked { emit::with_pixel_mask(run) } else { run() })
+        .map_err(|e| e.to_string())
+    };
+    let key = variant_key(link.as_ref(), masked);
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
@@ -669,3 +674,23 @@ mod tests {
 
 #[cfg(test)]
 mod review_mem;
+
+#[cfg(test)]
+mod review_base2 {
+    //! Review of work/vader-base2.
+    use super::*;
+
+    /// Linked or not and masked or not, each form has its own key: a masked
+    /// draw is not served the linked program without the mask.
+    #[test]
+    fn a_linked_pixel_programs_masked_form_has_its_own_key() {
+        let keys: Vec<_> = [None, Some(MeshLink::Pixel), Some(MeshLink::Mesh(None)), Some(MeshLink::Mesh(Some(b"pixel")))]
+            .iter()
+            .flat_map(|link| [variant_key(link.as_ref(), false), variant_key(link.as_ref(), true)])
+            .collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert!(!keys[i + 1..].contains(a), "{i}");
+        }
+        assert_eq!(keys[0], build(), "the plain one's is as it was");
+    }
+}
