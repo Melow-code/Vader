@@ -359,12 +359,11 @@ fn set_bits(words: &[u32]) -> Vec<u32> {
     (0..words.len() as u32 * 32).filter(|b| words[*b as usize / 32] >> (b % 32) & 1 == 1).collect()
 }
 
-/// A texture's descriptor load is marked beside the read itself (the sizes it
-/// could tell are made for every load, and cleaned up, but not the mark): two
-/// marks for one read, one of them whether or not the read runs, and the block
-/// the first one ends makes the read's handle anew.
+/// A texture's descriptor load is not marked beside the read itself (the sizes
+/// it could tell are made for every load, and cleaned up, but a mark is not):
+/// two marks for one read, one of them whether or not the read runs, and the
+/// block the first one ends makes the read's handle anew.
 #[test]
-#[ignore = "finding (cost): Lower::descriptor_data marks a load whose dwords nothing reads"]
 fn a_read_is_marked_once() {
     use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
     let handles = |marks| {

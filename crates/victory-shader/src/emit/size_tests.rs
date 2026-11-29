@@ -155,6 +155,26 @@ fn the_size_of_a_heap_texture_nothing_reads() {
     }
 }
 
+/// With bindless usage feedback a texture whose size alone is read is marked
+/// (let go, it would have none): it is the load that is, as nothing else
+/// reads through it.
+#[test]
+fn a_texture_whose_size_alone_is_read_is_marked() {
+    use super::shader::FEEDBACK_HERE;
+    let words = [TABLE, FROM_HEAP, SIZES, STORE].concat();
+    let dxil = |slot| {
+        FEEDBACK_HERE.set(slot);
+        let shader = build(&words, (8, 0));
+        FEEDBACK_HERE.set(None);
+        shader.expect("translates").dxil
+    };
+    let off = dxil(None);
+    let on = dxil(Some(999_999));
+    assert_ne!(on, off);
+    assert_ne!(on, dxil(Some(999_998)), "in the slot it is told");
+    assert_eq!(off, dxil(None));
+}
+
 /// Without the height nothing tells a 2D texture from the others: taken for
 /// one, as most are. A volume's depth or an array's layers are no 2D
 /// texture's.

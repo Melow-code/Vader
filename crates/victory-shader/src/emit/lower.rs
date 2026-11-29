@@ -8677,7 +8677,13 @@ impl<'a> Lower<'a> {
         };
         let src = Source::Loaded { load: site, first };
         let h = self.handle(site, &src, false, props)?;
-        if image.is_some() && !uav {
+        // Marked if a size is read of it: the query is made for every load of
+        // a descriptor, and cleaned up where nothing reads it; the reads
+        // through it are marked by themselves.
+        if image.is_some()
+            && !uav
+            && (1..=4).any(|k| inst.write(Reg::S(code + first + k)).is_some_and(|v| self.read_as_number(v)))
+        {
             self.pending_marks.push(h);
         }
         let c = self.cur;
