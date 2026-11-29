@@ -293,7 +293,8 @@ fn the_whole_turn_of_an_unread_texture() {
     assert!(ok, "{text}");
 }
 
-/// The same with D3D12's debug layer (builds with `diagnostics`).
+/// The same with D3D12's debug layer (builds with `diagnostics`, and where
+/// Windows has it: the lines say whether it was there).
 #[test]
 fn the_whole_turn_by_the_debug_layer() {
     let mut all = SWITCHES.to_vec();
