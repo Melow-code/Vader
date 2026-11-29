@@ -6184,8 +6184,9 @@ impl<'a> Lower<'a> {
                     return self.boolean(m, c);
                 }
                 // A carry-in joined by paths is the structure's to follow.
+                // Nor is one held as a number taken where lanes part: there the fold is exact.
                 if self.mask_data != MaskData::Console
-                    || inst.name() != "v_cndmask_b32" && self.phi_at.contains_key(&m)
+                    || inst.name() != "v_cndmask_b32" && (!FOLDED.get() || self.phi_at.contains_key(&m))
                 {
                     return Err(untracked);
                 }
@@ -6213,7 +6214,8 @@ impl<'a> Lower<'a> {
                 if k == 0 || k == u32::MAX {
                     return Ok(self.s.m.bool(k != 0));
                 }
-                if self.mask_data != MaskData::Console || !self.console_lanes || self.local {
+                // (as above: until the fold, no program with one translated)
+                if !FOLDED.get() || self.mask_data != MaskData::Console || !self.console_lanes || self.local {
                     return Err(untracked);
                 }
                 let lo = self.s.m.i32(k);
