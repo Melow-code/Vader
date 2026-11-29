@@ -518,6 +518,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// The reasons its drops were named for (`crate::drops`).
+    #[cfg(windows)]
+    drops: std::sync::atomic::AtomicU16,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -605,6 +608,38 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
+}
+
+/// Why the title pipeline `this` has no host pipeline (`crate::drops`);
+/// `None` if it has one.
+#[cfg(windows)]
+pub(crate) fn unmade(this: This) -> Option<crate::drops::Why> {
+    if this.is_null() {
+        return Some(crate::drops::Why::NoPipeline);
+    }
+    make::unmade(&pipeline(this).host)
+}
+
+/// `f` with the reasons `this` was named for, and how to name it: its
+/// programs by stage and hash, and what more is known of why it has no host
+/// pipeline. (None set: nothing to name.)
+#[cfg(windows)]
+pub(crate) fn drop_named(this: This, f: impl FnOnce(&std::sync::atomic::AtomicU16, &dyn Fn() -> (String, String)) -> bool) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    f(&p.drops, &|| {
+        let programs: Vec<String> = p
+            .shaders
+            .iter()
+            .map(|s| {
+                let name = if s.stage == "compute" { crate::drops::program_name(&s.container) } else { "" };
+                format!("{} {}{}{name}", s.stage, s.hash, if name.is_empty() { "" } else { " " })
+            })
+            .collect();
+        (programs.join(" + "), make::unmade_more(&p.host))
+    });
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -755,6 +790,8 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        drops: Default::default(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

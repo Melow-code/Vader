@@ -11368,6 +11368,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::drops::line(frames);
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(

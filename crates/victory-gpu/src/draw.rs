@@ -2266,6 +2266,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        crate::drops::begins();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2280,7 +2281,7 @@ impl State {
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
-            return false;
+            return crate::drops::because(crate::drops::Why::OtherKind);
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -2342,7 +2343,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                return false;
+                return crate::drops::because(crate::drops::Why::NoIndices);
             };
             shadow.refresh(list, v.address, u64::from(v.size));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -2394,6 +2395,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        crate::drops::begins();
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2500,7 +2502,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
-                return false;
+                return crate::drops::because(crate::drops::Why::NoSlots);
             }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
@@ -2792,7 +2794,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return crate::drops::because(crate::drops::Why::NoSlots);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
@@ -2868,7 +2870,7 @@ impl State {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
-                return false;
+                return crate::drops::because(crate::drops::Why::NoSlots);
             };
             self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
@@ -4409,6 +4411,11 @@ impl State {
         served
     }
 
+    /// An indirect execution of the pipeline that is set did not run.
+    pub(crate) fn indirect_dropped(&self) {
+        crate::drops::note(self.pipeline as This);
+    }
+
     /// For the frame listing, after a dropped dispatch's line: its group
     /// counts and the compute root arguments it was recorded with (root
     /// constants as hex dwords, root views with the title buffer they
@@ -4458,6 +4465,8 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::because(crate::drops::Why::Builder);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4471,6 +4480,8 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::begins();
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4487,6 +4498,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -5242,6 +5254,7 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5729,6 +5742,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5913,6 +5927,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::drops::note(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6020,8 +6035,9 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
+        crate::drops::begins();
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            return false;
+            return crate::drops::because(crate::drops::Why::Builder);
         }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
@@ -6038,7 +6054,7 @@ impl State {
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
-            return false;
+            return crate::drops::because(crate::drops::Why::MissLeftOut);
         }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
@@ -6068,7 +6084,7 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         }
         // The copies and clamp passes below are recorded past no mesh
         // pipeline (`crate::mesh_rest`; an execution's own one is bound
@@ -6077,14 +6093,14 @@ impl State {
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         };
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
-                    return false;
+                    return crate::drops::because(crate::drops::Why::Indirect);
                 }
             },
             None => None,
@@ -6094,11 +6110,11 @@ impl State {
             .flatten()
         else {
             why("no host signature");
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
-            return false;
+            return crate::drops::because(crate::drops::Why::Indirect);
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
@@ -6178,7 +6194,7 @@ impl State {
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                    return false;
+                    return crate::drops::because(crate::drops::Why::Indirect);
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;

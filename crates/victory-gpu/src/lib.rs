@@ -42,6 +42,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod drops;
+#[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
