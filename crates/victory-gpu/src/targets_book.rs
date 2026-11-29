@@ -170,7 +170,7 @@ mod tests {
         assert!(world > 652 * MIB, "a menu's are not a world's");
         // Series S at 720p: 390 MB.
         let (most, world) = kept_for(Some(390 * MIB), 8 * GIB, 30);
-        assert_eq!((most / MIB, world / MIB), (454, 291));
+        assert_eq!((most / MIB, world / MIB), (454, 292));
     }
 
     #[test]

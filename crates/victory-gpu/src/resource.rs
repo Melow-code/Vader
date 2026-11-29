@@ -3407,9 +3407,9 @@ fn sparsest_covering(
     let mut old: Vec<(u64, usize, u64, usize)> = old
         .into_iter()
         .map(|at| match blocks.get(&at) {
-            Some(block) => (left[block], *block, used[&at], at),
-            // (An allocation of its own is all the card's again.)
-            None => (0, usize::MAX, used[&at], at),
+            Some(block) => (left[block], block + 1, used[&at], at),
+            // (An allocation of its own is all the card's again, by itself.)
+            None => (0, 0, used[&at], at),
         })
         .collect();
     old.sort_unstable();
