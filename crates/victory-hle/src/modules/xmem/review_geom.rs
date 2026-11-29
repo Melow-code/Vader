@@ -55,7 +55,6 @@ fn reserving_until_it_is_full_never_goes_outside() {
 /// Memory asked for from the top does not land on the directory's last page,
 /// which shaders read as nothing.
 #[test]
-#[ignore = "finding (minor): the last 64 KiB below 128 GiB are the directory's cap page"]
 fn memory_from_the_top_stays_below_the_cap_page() {
     let p = alloc(64 << 10, MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN);
     assert!(!p.is_null());

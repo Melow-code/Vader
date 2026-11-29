@@ -112,6 +112,9 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// (page 0x1fffff, "pages that had no copy"); placed there it loses vehicle
 /// panels and faces (#218). Kept here: this crate does not depend on the shader crate.
 const TITLE_TOP_BITS: u32 = 37;
+/// And where title memory ends below it: the directory's last page (64 KiB)
+/// stands for everything past it, so nothing may lie there.
+const TITLE_END: usize = (1 << TITLE_TOP_BITS) - (64 << 10);
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -128,7 +131,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     };
     // Below the by-address directory's reach: the title's pools fit there
     // many times over, and shaders read nothing above it.
-    (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
+    (1 << 32, (1usize << bits).min(TITLE_END) - 1)
 }
 
 pub extern "system" fn XMemVirtualAlloc(

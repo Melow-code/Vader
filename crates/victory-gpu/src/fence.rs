@@ -128,9 +128,11 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     S_OK
 }
 
-/// After this long a blocking wait says so in the log, once, and runs what
-/// queues still hold as a present would: the thread blocked here cannot
-/// present.
+/// Each time a blocking wait has lasted this long more it runs what queues
+/// still hold, as a present would: the thread blocked here cannot present, and
+/// what is submitted during the wait may be held again. The first time it says
+/// so in the log. With the card lost nothing will ever set the value: the run
+/// ends there, as it does for a submission that finds the card gone.
 const BLOCKED_LONG: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A null event: the call "will not return until the specified fence
@@ -140,7 +142,7 @@ const BLOCKED_LONG: std::time::Duration = std::time::Duration::from_secs(2);
 /// (`crate::host::late`), and what queues hold behind a wait.
 fn block_until(fence: &Fence, value: u64) {
     let start = std::time::Instant::now();
-    let mut said = false;
+    let mut late = Late::default();
     loop {
         #[cfg(windows)]
         if crate::host::late() {
@@ -169,18 +171,40 @@ fn block_until(fence: &Fence, value: u64) {
         }
         #[cfg(windows)]
         crate::queue::release_held(false);
-        if !said && start.elapsed() >= BLOCKED_LONG {
-            said = true;
-            tracing::warn!(
-                value,
-                now = fence.value.load(Ordering::Acquire),
-                "a blocking fence wait has not been met for two seconds: what queues hold runs, and the wait goes on"
-            );
+        if let Some(first) = late.due(start.elapsed()) {
+            if first {
+                tracing::warn!(
+                    value,
+                    now = fence.value.load(Ordering::Acquire),
+                    "a blocking fence wait has not been met for two seconds: what queues hold runs, and the wait goes on"
+                );
+            }
             #[cfg(windows)]
-            crate::queue::release_forced();
+            {
+                if let Some(why) = crate::descriptor::host::device_removed() {
+                    crate::host::fail(format_args!("a blocking fence wait for {value} cannot end: the host GPU device is gone ({why})"));
+                }
+                crate::queue::release_forced();
+            }
         }
     }
 }
+
+/// How many times [`BLOCKED_LONG`] a blocking wait has lasted.
+#[derive(Default)]
+struct Late(u32);
+
+impl Late {
+    /// Whether one that began `ago` is late once more since it was asked
+    /// last: whether that is the first time.
+    fn due(&mut self, ago: std::time::Duration) -> Option<bool> {
+        let times = u32::try_from(ago.as_nanos() / BLOCKED_LONG.as_nanos()).unwrap_or(u32::MAX);
+        let before = self.0;
+        self.0 = times.max(before);
+        (times > before).then_some(before == 0)
+    }
+}
+
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
@@ -403,6 +427,9 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }
+
+#[cfg(all(test, windows))]
+mod late_tests;
 
 #[cfg(all(test, windows))]
 mod review_geom;

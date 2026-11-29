@@ -51,7 +51,6 @@ fn a_frame_waits_its_most_and_no_more() {
 /// A thread that began its wait in the frame before and ends it in this one
 /// does not give this frame its time back.
 #[test]
-#[ignore = "finding (minor): COMPUTE_SPENT starts over for an older frame"]
 fn a_wait_that_began_a_frame_ago_gives_no_time_back() {
     let (ok, text) = child("late_child");
     assert!(ok, "{text}");
