@@ -7713,6 +7713,43 @@ mod tests {
         assert_eq!(slots(u64::MAX), [2]);
     }
 
+    /// A slot to be parked lets go of the texture it shows in place of the one
+    /// its record says (`VICTORY_KEEP_SHOWN`); one that shows that one stays.
+    #[test]
+    fn a_slot_parked_lets_go_of_another_texture() {
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        let at = 0x7fec_0000_0000u64;
+        let recorded = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            let mut record = Box::new([0u64; 4]);
+            super::super::record(record.as_mut_ptr() as u64, view);
+            record
+        };
+        let (a, b) = (recorded(at), recorded(at + 0x10_0000));
+        let handle = |record: &[u64; 4]| record.as_ptr() as u64;
+        let shows = |record: &[u64; 4]| {
+            let _made = heap.made.lock(1);
+            heap.made.set(1, record_key(handle(record)));
+            heap.keep(1, host.uav_buffer(256));
+            assert!(heap.kept_in(1).is_some());
+        };
+        shows(&a);
+        assert!(!heap.texture_slot_parked(1, handle(&a)), "its own");
+        assert!(heap.made(1) && heap.kept_in(1).is_some());
+        assert!(heap.texture_slot_parked(1, handle(&b)), "another");
+        assert!(!heap.made(1) && heap.kept_in(1).is_none());
+        assert!(heap.texture_slot_parked(1, handle(&b)), "nothing");
+        // Queued again as a shader reads it: only a slot of the title's.
+        heap.texture_slot_read_again(8);
+        assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
+        heap.texture_slot_read_again(1);
+        assert_eq!(heap.texture_slots_due(u64::MAX, 8).0[0].0, 1);
+    }
+
     /// A write of no placed texture view forgets the slot in the spans
     /// whether it goes by their lock or not (`spans_quick`): slots that are
     /// in them stay marked, also one another's view made stale.
