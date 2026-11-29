@@ -44,10 +44,10 @@ pub(crate) fn counts() -> (u64, u64) {
 /// translations an earlier run of the same executable had cached with the
 /// switch unset. Runs with `VICTORY_LOOPS_WAVE=0`, `VICTORY_LDS_FIRST_INIT=0`
 /// (the water light's tests, #739), `VICTORY_LDS_INIT_HOIST=0`,
-/// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
+/// `VICTORY_HDR_CLAMP=0` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 32] = [
+const KEYED: [&str; 31] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_FOLDED",
     "VICTORY_WAVE_FOLDED_ONLY",
@@ -78,7 +78,6 @@ const KEYED: [&str; 32] = [
     "VICTORY_LDS_FIRST_INIT",
     "VICTORY_LDS_INIT_HOIST",
     "VICTORY_HDR_CLAMP",
-    "VICTORY_SAMPLED_MARKS",
     "VICTORY_DEFRAG",
 ];
 
