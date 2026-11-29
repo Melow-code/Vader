@@ -157,6 +157,7 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    crate::list::note_named_again(lists, first);
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)

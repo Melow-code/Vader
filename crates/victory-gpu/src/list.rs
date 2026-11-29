@@ -502,6 +502,28 @@ pub(crate) fn cut_list(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
+/// Whether a list is named among the first `first` of `lists` and again
+/// after them.
+#[cfg(any(windows, test))]
+fn named_on_both_sides<T: PartialEq>(lists: &[T], first: usize) -> bool {
+    let (now, rest) = lists.split_at(first.min(lists.len()));
+    rest.iter().any(|l| now.contains(l))
+}
+
+/// Logs, once, a submission that names a list before its first wait and
+/// again behind it: the list's host side is taken with the first part, and
+/// its second run does nothing (as a second naming behind another wait,
+/// which [`detach_parts`] logs). No run has shown the title doing it.
+#[cfg(windows)]
+pub(crate) fn note_named_again(lists: &[This], first: usize) {
+    if first > 0 && first < lists.len() && named_on_both_sides(lists, first) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(lists = lists.len(), first, "a list named before a wait and again behind it: its second run does nothing")
+        });
+    }
+}
+
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
 /// and leaves each list a new, closed host list for its next reset, as
 /// [`detach`] does. What comes back is in the order the queue runs it: a
@@ -2673,6 +2695,15 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_list_named_before_and_behind_a_wait_is_seen() {
+        assert!(super::named_on_both_sides(&["k", "l", "m", "l"], 2));
+        assert!(!super::named_on_both_sides(&["k", "l", "l", "m"], 3));
+        assert!(!super::named_on_both_sides(&["k", "m", "l", "l"], 2));
+        assert!(!super::named_on_both_sides(&["k", "k"], 0));
+        assert!(!super::named_on_both_sides(&["k", "k"], 2));
+    }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).

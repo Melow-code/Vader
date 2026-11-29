@@ -892,6 +892,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
             super::queue(this).kind
         )
     });
+    crate::list::note_named_again(lists, first);
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
