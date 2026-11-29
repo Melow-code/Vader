@@ -421,6 +421,13 @@ impl Module {
             {
                 Some(eval(args[1])?.min(eval(args[2])?))
             }
+            // Floats by their bits; halves normal or zero.
+            Op::Cast(Cast::Bitcast, a) => eval(*a),
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.legacyF16ToF32" => {
+                let half = eval(args[1])? & 0xFFFF;
+                let (sign, rest) = ((half & 0x8000) << 16, half & 0x7FFF);
+                Some(sign | if rest == 0 { 0 } else { (rest << 13) + (112 << 23) })
+            }
             _ => None,
         }
     }

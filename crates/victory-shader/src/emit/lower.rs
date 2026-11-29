@@ -13077,10 +13077,11 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(r)).ok_or("an image address")?;
             l.i32_of(v)
         };
-        // With a16, two 16-bit components per VGPR starting at `base_reg`, low half first.
-        let addr_packed = |l: &mut Self, base_reg: usize, k: usize| -> Result<V, Why> {
-            let x = addr_u32(l, base_reg + if *a16 { k / 2 } else { k })?;
-            if !*a16 {
+        // Component `k` of those from `base_reg` on: a VGPR each or, with `half`, two 16-bit
+        // ones per VGPR, low half first.
+        let addr_part = |l: &mut Self, base_reg: usize, k: usize, half: bool| -> Result<V, Why> {
+            let x = addr_u32(l, base_reg + if half { k / 2 } else { k })?;
+            if !half {
                 return Ok(x);
             }
             let c = l.cur;
@@ -13088,6 +13089,8 @@ impl<'a> Lower<'a> {
             let x = l.s.m.bin(c, Bin::LShr, x, sh);
             Ok(l.s.m.bin(c, Bin::And, x, mask))
         };
+        let addr_packed =
+            |l: &mut Self, base_reg: usize, k: usize| addr_part(l, base_reg, k, *a16);
         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> { addr_packed(l, 0, k) };
         let src = self
             .descriptors
@@ -13297,13 +13300,17 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
             return Ok(());
         }
-        let has_cl = name.ends_with("_cl");
+        // 16-bit gradients are the opcode's (`_g16`), not a16's: with a16 alone each is a
+        // whole VGPR.
+        let g16 = name.ends_with("_g16");
+        let has_cl = name.trim_end_matches("_g16").ends_with("_cl");
         let (op, sample) = match name {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
             "image_sample_c_lz" => (65, true),
-            "image_sample_d" | "image_sample_d_cl" => (63, true),
+            "image_sample_d" | "image_sample_d_cl" | "image_sample_d_g16"
+            | "image_sample_d_cl_g16" => (63, true),
             "image_get_lod" if self.s.pixel => (81, true),
             // Implicit derivatives: pixel shaders only.
             "image_sample_c" if self.s.pixel => (64, true),
@@ -13399,7 +13406,7 @@ impl<'a> Lower<'a> {
             // A cube's gradients are the two of its face coordinates.
             let grads = if kind == 5 { 2 } else { spatial };
             let deriv_regs = if op == 63 {
-                if *a16 {
+                if g16 {
                     grads.div_ceil(2)
                 } else {
                     grads
@@ -13409,14 +13416,19 @@ impl<'a> Lower<'a> {
             };
             let coord_base = first + 2 * deriv_regs;
             let mut cs = vec![fu; 4];
-            // With a16, sampling coordinates, gradients, LOD and clamp are f16.
-            let to_float = |l: &mut Self, x: V| {
-                if *a16 {
+            // With a16, sampling coordinates, LOD and clamp are f16, with `_g16` the gradients.
+            let half_float = |l: &mut Self, x: V, half: bool| {
+                if half {
                     let f = l.s.t.f32;
                     l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x])
                 } else {
                     l.as_float(x)
                 }
+            };
+            let to_float = |l: &mut Self, x: V| half_float(l, x, *a16);
+            let gradient = |l: &mut Self, axis: usize, k: usize| -> Result<V, Why> {
+                let x = addr_part(l, first + axis * deriv_regs, k, g16)?;
+                Ok(half_float(l, x, g16))
             };
             if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
@@ -13628,8 +13640,7 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = gradient(self, axis, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -13660,10 +13671,8 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = gradient(self, 0, k)?;
+                        g[3 + k] = gradient(self, 1, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -15976,6 +15985,88 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
+    }
+
+    /// Lowers 2D samples with gradients of the same numbers, each an opcode (its low seven
+    /// bits, its high one), a16 and the address registers, and checks what each passes on. The
+    /// last one has a least level.
+    fn gradient_samples(cases: &[(u32, u32, u32, &[u32])]) {
+        let mut words = vec![
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xBE86_0301, // s_mov_b32 s6, s1
+            0xBE87_0380, // s_mov_b32 s7, 0
+            0xF40C_0402,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[4:5], 0
+            0xF408_0302,
+            0xFA00_0040, // s_load_dwordx4 s[12:15], s[4:5], 0x40
+            0xF408_0603,
+            0xFA00_0000, // s_load_dwordx4 s[24:27], s[6:7], 0
+        ];
+        for &(op, high, a16, addr) in cases {
+            for reg in 0..8u32 {
+                // v_mov_b32 v<reg>, the address or a number no sample may read
+                let value = addr.get(reg as usize).copied().unwrap_or(100f32.to_bits());
+                words.extend([0x7E00_02FF | reg << 17, value]);
+            }
+            words.extend([
+                0xF000_0108 | op << 18 | high,
+                0x00C4_0A00 | a16 << 30, // image_sample_d* v10, v0.., s[16:23], s[24:27]
+                0xE070_0000,
+                0x8003_0A00, // buffer_store_dword v10, off, s[12:15], 0
+            ]);
+        }
+        words.push(S_ENDPGM);
+        INSPECT_OFFSETS.set(Some(|m| {
+            let mut level = None;
+            for (n, args) in m.call_args("dx.op.sampleGrad.f32").enumerate() {
+                let f = |i: usize| m.address_value(args[i], &[]).map(f32::from_bits);
+                assert_eq!([f(10), f(11)], [Some(1.0), Some(0.5)], "d/dx of sample {n}");
+                assert_eq!([f(13), f(14)], [Some(3.0), Some(2.0)], "d/dy of sample {n}");
+                assert_eq!([f(3), f(4)], [Some(0.75), Some(0.25)], "place of sample {n}");
+                level = f(16);
+            }
+            assert_eq!(level, Some(4.0), "the least level");
+        }));
+        let (layout, used) = texture_and_uav_tables();
+        lower_with(&words, layout, used).unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+    }
+
+    /// f16 pairs, the first in the low half: (1.0, 0.5), (3.0, 2.0), (0.75, 0.25).
+    const HALF_PAIRS: [u32; 3] = [0x3800_3C00, 0x4000_4200, 0x3400_3A00];
+    const FULL: [u32; 6] = [
+        1f32.to_bits(),
+        0.5f32.to_bits(),
+        3f32.to_bits(),
+        2f32.to_bits(),
+        0.75f32.to_bits(),
+        0.25f32.to_bits(),
+    ];
+
+    /// a16 packs the coordinates and the least level, not the gradients (GFX10).
+    #[test]
+    fn a16_samples_read_whole_gradients() {
+        let [a, b, c, d, s, t] = FULL;
+        let st = HALF_PAIRS[2];
+        gradient_samples(&[
+            (0x22, 0, 0, &[a, b, c, d, s, t]),
+            (0x22, 0, 1, &[a, b, c, d, st]),
+            (0x23, 0, 1, &[a, b, c, d, st, 0x4400]), // image_sample_d_cl
+        ]);
+    }
+
+    /// The `_g16` opcodes pack the gradients, each direction by itself.
+    #[test]
+    fn g16_samples_read_packed_gradients() {
+        let [dx, dy, st] = HALF_PAIRS;
+        let [.., s, t] = FULL;
+        gradient_samples(&[
+            (0x22, 1, 0, &[dx, dy, s, t]),
+            (0x22, 1, 1, &[dx, dy, st]),
+            (0x23, 1, 0, &[dx, dy, s, t, 4f32.to_bits()]), // image_sample_d_cl_g16
+            (0x23, 1, 1, &[dx, dy, st, 0x4400]),
+        ]);
     }
 
     #[test]

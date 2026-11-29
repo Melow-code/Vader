@@ -909,6 +909,29 @@ mod tests {
     }
 
     #[test]
+    fn image_gradients_are_packed_by_the_opcode_and_coordinates_by_a16() {
+        // LLVM's GFX10 `sample_d_2d` forms (`llvm.amdgcn.image.sample.a16.dim.ll`,
+        // `...g16.ll`): `_g16` and a16 count apart.
+        for (high, a16, addr) in [(0, 0, 5), (0, 1, 4), (1, 0, 3), (1, 1, 2)] {
+            let words = [0xF088_0F08 | high, 0x0040_0002 | a16 << 30];
+            assert_eq!(
+                one(&words, false),
+                format!(
+                    "image_sample_d{} v[0:3], v[2:{}], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D{}",
+                    if high == 1 { "_g16" } else { "" },
+                    2 + addr,
+                    if a16 == 1 { " a16" } else { "" },
+                )
+            );
+        }
+        // Three gradients a direction take two registers each.
+        assert!(
+            one(&[0xF088_0F11, 0x4040_0002], false)
+                .starts_with("image_sample_d_g16 v[0:3], v[2:7], ")
+        );
+    }
+
+    #[test]
     fn image_d16_data_is_packed() {
         // Three f16 channels occupy two VGPRs; NSA lists the addresses.
         let words = [0xF09C_070A, 0x8024_0801, 0x0000_0005];
