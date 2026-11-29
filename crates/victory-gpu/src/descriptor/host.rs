@@ -9544,3 +9544,21 @@ mod limit_tests;
 mod review_geom;
 #[cfg(all(test, windows))]
 mod review_mandy;
+
+/// For the review of [`crate::shadow::heat`]: a raw unordered access view of
+/// title memory, made as a slot's is, where nothing reads it.
+#[cfg(test)]
+pub(crate) fn review_unordered_view(address: u64, len: u64) -> bool {
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: (len / 4) as u32,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    staged(false, 0).is_some_and(|at| buffer_uav(address, len, desc, at, None).is_some())
+}

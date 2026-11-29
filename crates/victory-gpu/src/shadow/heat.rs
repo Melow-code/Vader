@@ -271,6 +271,11 @@ pub(super) fn verdict() -> Option<bool> {
     (on() && FULL.load(Relaxed)).then_some(false)
 }
 
+/// Whether window `s` may change places; `older`: a slot may show the copy it came in the place of.
+fn free(s: &Shadow, older: bool) -> bool {
+    !older && !s.mapped && !s.written.load(Relaxed)
+}
+
 /// Once a second, with the table of windows held alone: counts, and with the
 /// switch moves. Returns the copies to be let go. `most`: the windows' room
 /// on the card, `there`: the bytes of it taken, those leaving among them.
@@ -299,7 +304,7 @@ pub(super) fn look(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, most: u64, there
                 card: s.card.is_some() || s.mapped,
                 asks,
                 heat,
-                free: !older && !s.mapped && !s.written.load(Relaxed),
+                free: free(s, older),
             }
         })
         .collect();
@@ -368,11 +373,15 @@ mod tests {
     /// [`on`], for tests that move windows (one at a time).
     pub(super) static ON: AtomicBool = AtomicBool::new(false);
 
+    /// The tests that use the table of what is due, one at a time.
+    pub(super) static ALONE: Mutex<()> = Mutex::new(());
+
     /// A window is replaced while a slot shows its old copy: the old copy goes
     /// on being brought up to date with the new one, and is let go when nothing
     /// shows it any more.
     #[test]
     fn the_old_copy_is_kept_up_to_date_while_a_slot_shows_it() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else {
             return;
@@ -501,3 +510,6 @@ mod tests {
         assert!(there >= 2000, "{there}");
     }
 }
+
+#[cfg(test)]
+mod review;

@@ -102,3 +102,86 @@ fn how_long_a_look_takes() {
         println!("{what}: {} looked at, {found} found, {:.2} ms", if whole { table.len() } else { with_copy().len() }, began.elapsed().as_secs_f64() * 1e3);
     }
 }
+
+/// Review: a copy asked for through a descriptor's view (its texture's plain
+/// address) while the title lets its last reference go: `hosted` may run
+/// behind the table's removal (`Drop for Resource` takes the views out last).
+/// The address must not stay for the sweep to look at when the texture is gone.
+#[test]
+fn a_texture_that_is_gone_is_not_looked_at() {
+    if crate::host::host().is_none() {
+        eprintln!("no host GPU; skipped");
+        return;
+    }
+    crate::frame::test_advance();
+    // (An address no texture has: one of a texture that was freed.)
+    let gone = Box::into_raw(Box::new([0u64; 512])) as usize;
+    with_copy().insert(gone);
+    let table = textures();
+    let set = swept(&table);
+    let there = set.contains(&gone);
+    with_copy().remove(&gone);
+    drop(table);
+    // SAFETY: made above.
+    drop(unsafe { Box::from_raw(gone as *mut [u64; 512]) });
+    assert!(!there, "the sweep would read memory that was freed");
+}
+
+/// Review: uses on several threads, sweeps and releases at once: the index
+/// is what the textures' stamps say when all is done.
+#[test]
+fn uses_sweeps_and_releases_at_once_keep_the_index() {
+    if crate::host::host().is_none() {
+        eprintln!("no host GPU; skipped");
+        return;
+    }
+    crate::frame::test_advance();
+    let all = made(96);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for t in 0..3usize {
+            let (all, stop) = (&all, &stop);
+            s.spawn(move || {
+                let mut k = t * 31;
+                while !stop.load(Relaxed) {
+                    k = k.wrapping_mul(1103515245).wrapping_add(12345);
+                    let _ = host_copy(all[(k >> 8) % all.len()] as This);
+                    std::thread::yield_now();
+                }
+            });
+        }
+        s.spawn(|| {
+            // Textures made and released meanwhile.
+            for _ in 0..200 {
+                let mut image = std::ptr::null();
+                let desc = ResourceDesc { width: 4, height: 4, ..resource(all[0] as This).desc };
+                let null = std::ptr::null();
+                if create_committed(null, &REVIEW_HEAP, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image) == S_OK {
+                    let _ = host_copy(image);
+                    crate::object::release_boxed::<Resource>(image);
+                }
+            }
+        });
+        for _ in 0..4 {
+            for _ in 0..6 {
+                crate::frame::test_advance();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            ask_flush(FLUSH_HARD);
+            let_go_idle();
+        }
+        stop.store(true, Relaxed);
+    });
+    consistent();
+    let table = textures();
+    for &at in &all {
+        assert!(table.contains(&at));
+        // SAFETY: the table is held, and nothing uses ours any more.
+        let r = unsafe { &*(at as *const Resource) };
+        let copy = r.host.made.lock().unwrap().is_some();
+        assert!(!copy || with_copy().contains(&at), "a copy the sweep does not know");
+    }
+}
+
+/// A default heap's properties.
+const REVIEW_HEAP: HeapProperties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
