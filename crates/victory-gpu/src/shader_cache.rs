@@ -148,6 +148,10 @@ fn build() -> [u8; 32] {
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
+    // (By thread: the pixel programs of some pipelines, translated apart.)
+    if victory_shader::emit::is_late_depth() {
+        hash.update(b"late depth");
+    }
     *hash.finalize().as_bytes()
 }
 

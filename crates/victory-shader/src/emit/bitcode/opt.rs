@@ -2710,6 +2710,36 @@ impl Module {
         u
     }
 
+    /// Whether the code reached from the entry writes through the view
+    /// `marks` and, but for its outputs, nothing else: no other unordered
+    /// view, no discard, nothing this does not know; and reads no coverage.
+    pub(crate) fn writes_only(&self, marks: V) -> bool {
+        let reached = self.reached();
+        let mut writes = false;
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                let f = &self.funcs[*f as usize];
+                let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+                if name.starts_with("atomicBinOp") && args.get(1) == Some(&marks) {
+                    writes = true;
+                    continue;
+                }
+                // (Coverage and inner coverage tell what the early test
+                // left of a pixel.)
+                let pure = matches!(f.attr, Some(Attr::ReadNone | Attr::ReadOnly))
+                    && !name.to_ascii_lowercase().contains("coverage");
+                let known = name.starts_with("storeOutput") || name.starts_with("wave") || name.starts_with("quad");
+                if !pure && !known {
+                    return false;
+                }
+            }
+        }
+        writes
+    }
+
     /// A constant table no remaining load reads leaves the module (the
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.

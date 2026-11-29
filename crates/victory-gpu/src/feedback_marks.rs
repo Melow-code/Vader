@@ -126,9 +126,34 @@ impl Parked {
     }
 }
 
+/// Whether the early depth test gives what the late one does under this
+/// pipeline state for a program that takes no coverage away itself: the state
+/// takes none away after the program either. (`alpha`: alpha to coverage;
+/// `mask`: the sample mask, of `samples` samples.)
+pub(crate) fn coverage_is_the_rasterizers(alpha: bool, mask: u32, samples: u32) -> bool {
+    let all = match samples {
+        0..=1 => 1,
+        2..=31 => (1 << samples) - 1,
+        _ => u32::MAX,
+    };
+    !alpha && mask & all == all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_that_takes_coverage_away_keeps_the_late_test() {
+        assert!(coverage_is_the_rasterizers(false, u32::MAX, 1));
+        assert!(coverage_is_the_rasterizers(false, 1, 1));
+        assert!(coverage_is_the_rasterizers(false, 0xf, 4));
+        assert!(coverage_is_the_rasterizers(false, u32::MAX, 32));
+        assert!(!coverage_is_the_rasterizers(true, u32::MAX, 1));
+        assert!(!coverage_is_the_rasterizers(false, 0, 1));
+        assert!(!coverage_is_the_rasterizers(false, 0b101, 4));
+        assert!(!coverage_is_the_rasterizers(false, u32::MAX >> 1, 32));
+    }
 
     #[test]
     fn a_parked_slot_waits_until_a_shader_reads_it() {

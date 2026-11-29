@@ -994,6 +994,8 @@ mod tests {
                 masked: false,
                 #[cfg(windows)]
                 masked_twin: OnceLock::new(),
+                late: OnceLock::new(),
+                is_late: false,
             })
         };
         let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
@@ -1214,6 +1216,8 @@ mod tests {
                 translated: OnceLock::from(None),
                 masked: false,
                 masked_twin: OnceLock::new(),
+                late: OnceLock::new(),
+                is_late: false,
             })
         };
         let skip_dead_only = DeadRtPolicy {

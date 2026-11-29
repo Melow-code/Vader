@@ -473,7 +473,15 @@ impl HostPipeline {
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            // (Only with bindless usage feedback, whose marks may bring the
+            // early test: not where the state takes coverage away after it.)
+            let late = crate::feedback::on()
+                && g.is_some_and(|g| {
+                    let alpha = g.blend.AlphaToCoverageEnable.as_bool();
+                    !crate::feedback_marks::coverage_is_the_rasterizers(alpha, g.sample_mask, g.samples.Count)
+                });
+            let pixel = find("pixel").map(|ps| if late { ps.late() } else { ps });
+            stages.extend(pixel.map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
@@ -702,7 +710,10 @@ impl HostPipeline {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
                     .get(1)
-                    .map(|(pixel, _)| linked_shader(&pixel.container, MeshLink::Pixel))
+                    .map(|(pixel, _)| {
+                        let _late = pixel.is_late.then(victory_shader::emit::late_depth);
+                        linked_shader(&pixel.container, MeshLink::Pixel)
+                    })
                     .transpose()
                     .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature link failed"))
                     .ok()?;

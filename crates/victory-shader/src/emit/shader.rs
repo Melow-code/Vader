@@ -260,19 +260,54 @@ thread_local! {
 }
 
 /// The view heap slot of the buffer shaders translated now mark the texture slots they read in
-/// ([`bindless_feedback`]): the one below the null slot ([`VIEW_LIMIT`]), which the host keeps
-/// out of the title's and of its own. `None` without the switch or without a null slot.
+/// ([`bindless_feedback`]): the last one, where the null slot ([`VIEW_LIMIT`]) is without the
+/// switch. The null slot is the one below it then ([`null_slot`]): an index of the title's is
+/// clamped to that one, so none reaches the buffer. `None` without the switch or without a null
+/// slot.
 pub fn feedback_slot() -> Option<u32> {
     #[cfg(test)]
     if let Some(slot) = FEEDBACK_HERE.get() {
         return Some(slot);
     }
-    feedback_slot_below(bindless_feedback(), view_heap_limit())
+    feedback_slot_of(bindless_feedback(), view_heap_limit())
 }
 
-/// See [`feedback_slot`]: the null slot is `null` (0: none).
-fn feedback_slot_below(on: bool, null: u32) -> Option<u32> {
-    (on && null > 1).then(|| null - 1)
+/// See [`feedback_slot`]: the last slot is `last` (0: none).
+fn feedback_slot_of(on: bool, last: u32) -> Option<u32> {
+    (on && last > 1).then_some(last)
+}
+
+/// The null slot view indices are clamped to (0: none): [`VIEW_LIMIT`], or the slot below it
+/// when that is the buffer of marks at `feedback` ([`feedback_slot`]).
+fn null_slot(feedback: Option<u32>, last: u32) -> u32 {
+    feedback.map_or(last, |slot| slot - 1)
+}
+
+thread_local! {
+    /// See [`late_depth`].
+    static LATE_DEPTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See [`late_depth`]: until it is dropped (by the thread that asked for it: not `Send`).
+pub struct LateDepth(bool, std::marker::PhantomData<*const ()>);
+
+impl Drop for LateDepth {
+    fn drop(&mut self) {
+        LATE_DEPTH.set(self.0);
+    }
+}
+
+/// The pixel programs this thread translates until what this returns is dropped are left with
+/// the late depth test the marks gave them ([`Shader::finish`]): for pipelines whose own state
+/// takes coverage away after the program (alpha to coverage, a sample mask). Changes nothing
+/// without [`bindless_feedback`].
+pub fn late_depth() -> LateDepth {
+    LateDepth(LATE_DEPTH.replace(true), std::marker::PhantomData)
+}
+
+/// Whether this thread's translations are such ([`late_depth`]).
+pub fn is_late_depth() -> bool {
+    LATE_DEPTH.get()
 }
 
 pub(crate) struct Shader {
@@ -585,7 +620,7 @@ impl Shader {
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        let limit = if bounded { 0 } else { null_slot(feedback_slot(), view_heap_limit()) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
@@ -670,6 +705,26 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        // The marks ([`feedback_slot`]) make a pixel program a writer of an
+        // unordered view, which the host then tests for depth and stencil
+        // only after it has run, for every pixel. The early test is asked
+        // for where it gives what the late one does: nothing the program
+        // does changes whether a sample is covered, its depth or its
+        // stencil value (no discard, no such output, no coverage read), so
+        // both tests decide and write the same; and it writes nothing else
+        // (no other unordered view), so a rejected pixel's run leaves
+        // nothing but marks: that of a texture no pixel shows. (Without the
+        // marks the host tests such a program early by itself.) What the
+        // pipeline's state does to coverage after the program is not known
+        // here: [`late_depth`].
+        if self.pixel
+            && !is_late_depth()
+            && self.flags & flags::ROVS == 0
+            && self.outputs.iter().all(|o| o.kind == 16)
+            && self.feedback.is_some_and(|marks| self.m.writes_only(marks))
+        {
+            self.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
@@ -1185,11 +1240,27 @@ mod tests {
         assert_eq!(elems[3].interp, 3);
     }
 
+    /// Whatever index the title's data names, it is clamped below the buffer
+    /// of marks.
     #[test]
-    fn the_feedback_slot_lies_below_the_null_slot() {
-        assert_eq!(feedback_slot_below(true, 999_999), Some(999_998));
-        assert_eq!(feedback_slot_below(false, 999_999), None);
-        assert_eq!(feedback_slot_below(true, 0), None, "no null slot known");
-        assert_eq!(feedback_slot_below(true, 1), None, "no slot beside the title's");
+    fn no_index_of_the_titles_reaches_the_feedback_slot() {
+        for last in [2, 999_999, (1 << 21) - 1] {
+            let slot = feedback_slot_of(true, last);
+            assert_eq!(slot, Some(last));
+            let null = null_slot(slot, last);
+            for index in [0, last - 2, last - 1, last, last + 1, u32::MAX] {
+                assert!(index.min(null) < last, "{index} of {last}");
+            }
+        }
+        assert_eq!(feedback_slot_of(true, 0), None, "no null slot known");
+        assert_eq!(feedback_slot_of(true, 1), None, "no slot beside the title's");
+    }
+
+    #[test]
+    fn without_feedback_the_null_slot_is_the_last() {
+        for last in [0, 1, 999_999] {
+            assert_eq!(feedback_slot_of(false, last), None);
+            assert_eq!(null_slot(None, last), last);
+        }
     }
 }

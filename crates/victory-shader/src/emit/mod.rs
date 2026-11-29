@@ -129,9 +129,9 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    FEEDBACK_MARKS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
-    bindless_feedback, feedback_slot, raw_views, set_raw_views, set_title_view_limit, set_view_heap_limit, title_view_limit, view_heap_limit,
+    raw_views, set_raw_views, set_title_view_limit, set_view_heap_limit, title_view_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -178,6 +178,11 @@ thread_local! {
     /// [`early_depth`] for the tests of one thread.
     static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+#[cfg(test)]
+mod feedback_tests;
+// Bindless usage feedback.
+pub use shader::{FEEDBACK_MARKS, bindless_feedback, feedback_slot, is_late_depth, late_depth};
 
 /// `VICTORY_EARLY_DEPTH=1`: a pixel program whose console code tests depth and
 /// stencil before it runs ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early

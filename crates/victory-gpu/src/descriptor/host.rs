@@ -2401,7 +2401,7 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
-        let end = victory_shader::emit::feedback_slot().unwrap_or(views - 1);
+        let end = victory_shader::emit::feedback_slot().map_or(views - 1, |slot| slot - 1);
         let title = title_limit_of(end, dynamic_slots_override());
         if title != 0 {
             tracing::info!(
@@ -2571,11 +2571,11 @@ impl HostHeap {
         } else {
             victory_shader::emit::raw_views()
         };
-        // With bindless usage feedback (`crate::feedback`) the slot below the
-        // null one holds the buffer shaders mark slots in: the title's slots
-        // and the dynamic ones end before it.
+        // With bindless usage feedback (`crate::feedback`) the last slot holds
+        // the buffer shaders mark slots in, and the one below it is the null
+        // one: the title's slots and the dynamic ones end before that.
         let feedback = if sampler || null_override.is_some() { None } else { victory_shader::emit::feedback_slot() };
-        let end = feedback.unwrap_or(null);
+        let end = feedback.map_or(null, |slot| slot - 1);
         let title = if sampler { 0 } else { title_limit_of(end, requested_dynamic) };
         let extra = match title {
             _ if sampler => 0,

@@ -75,6 +75,12 @@ pub(crate) struct Shader {
     masked: bool,
     #[cfg(windows)]
     masked_twin: OnceLock<Arc<Shader>>,
+    /// See [`Shader::late`].
+    #[cfg(windows)]
+    late: OnceLock<Arc<Shader>>,
+    /// It is the one [`Shader::late`] gives.
+    #[cfg(windows)]
+    is_late: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -133,6 +139,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 masked: false,
                 #[cfg(windows)]
                 masked_twin: OnceLock::new(),
+                late: OnceLock::new(),
+                #[cfg(windows)]
+                is_late: false,
             })
         })
         .clone()
@@ -160,9 +169,31 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// This pixel program as a pipeline has it whose state takes coverage
+    /// away after it (`crate::feedback_marks::coverage_is_the_rasterizers`):
+    /// translated without the early depth test the marks of bindless usage
+    /// feedback brought.
+    fn late(self: &Arc<Self>) -> &Arc<Shader> {
+        self.late.get_or_init(|| {
+            Arc::new(Shader {
+                stage: self.stage,
+                hash: self.hash.clone(),
+                container: self.container.clone(),
+                ambient: self.ambient,
+                mirror: self.mirror,
+                translated: OnceLock::new(),
+                masked: self.masked,
+                masked_twin: OnceLock::new(),
+                late: OnceLock::new(),
+                is_late: true,
+            })
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        let _late = self.is_late.then(victory_shader::emit::late_depth);
         self.translated
             .get_or_init(|| {
                 let done = translate(&self.container, self.masked);
@@ -171,7 +202,8 @@ impl Shader {
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
+                    let late = if self.is_late { ".late" } else { "" };
+                    let stem = format!("{}.{}{late}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
@@ -219,6 +251,8 @@ impl Shader {
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
+                    late: OnceLock::new(),
+                    is_late: self.is_late,
                 })
             })
             .clone()

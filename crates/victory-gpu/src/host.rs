@@ -7242,7 +7242,7 @@ impl Host {
                         .device
                         .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                            NumDescriptors: marks.map_or(1, |slot| slot + 2),
+                            NumDescriptors: marks.map_or(1, |slot| slot + 1),
                             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                             NodeMask: 0,
                         })
@@ -7261,13 +7261,39 @@ impl Host {
                         heap.GetCPUDescriptorHandleForHeapStart(),
                     );
                     if let Some(slot) = marks {
-                        let first = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        let at = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + slot as usize * step as usize };
-                        for null in 1..=slot + 1 {
-                            self.device.CreateShaderResourceView(None, Some(&desc), at(null));
+                        // (Copied in blocks, as `HostHeap::fill_null` does:
+                        // one by one the 2,097,152 slots of the largest heap
+                        // would be made while a draw waits.)
+                        const BLOCK: u32 = 1 << 16;
+                        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                        let block: ID3D12DescriptorHeap = self
+                            .device
+                            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                Type: kind,
+                                NumDescriptors: BLOCK,
+                                ..Default::default()
+                            })
+                            .ok()?;
+                        let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
+                        let (from, to) =
+                            (block.GetCPUDescriptorHandleForHeapStart(), heap.GetCPUDescriptorHandleForHeapStart());
+                        let at = |start: D3D12_CPU_DESCRIPTOR_HANDLE, slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                            ptr: start.ptr + slot as usize * step,
+                        };
+                        self.device.CreateShaderResourceView(None, Some(&desc), from);
+                        let mut filled = 1;
+                        while filled < BLOCK {
+                            let n = filled.min(BLOCK - filled);
+                            self.device.CopyDescriptorsSimple(n, at(from, filled), from, kind);
+                            filled += n;
                         }
-                        crate::feedback::install(self, at(slot));
+                        let mut done = 0;
+                        while done < slot {
+                            let n = BLOCK.min(slot - done);
+                            self.device.CopyDescriptorsSimple(n, at(to, done), from, kind);
+                            done += n;
+                        }
+                        crate::feedback::install(self, at(to, slot));
                     }
                     Some(heap)
                 }
