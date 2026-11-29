@@ -847,6 +847,15 @@ pub(crate) fn sync_line(frames: f64) {
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     let short = SYNC_SHORT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let [asked, refused] = [0, 1].map(|i| host::DYNAMIC_ASKED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    let left = host::DYNAMIC_LEFT.swap(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+    if asked > 0 {
+        tracing::info!(
+            "dynamic descriptor slots: {:.0} asks per frame, {refused} refused since the last line (asked once more after a \
+             wait; refused again, the draw is not made); {left} slots free when the fewest were",
+            asked as f64 / frames
+        );
+    }
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if quick[0] > 0.0 || sync_jobs().0 == SYNC_PAGES_FINE {
         tracing::info!(

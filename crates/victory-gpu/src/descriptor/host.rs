@@ -2400,6 +2400,14 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// Since the last frame line: asks for dynamic slots ([`HostHeap::dynamic`]),
+/// and those of them refused. A refused table asks once more after a wait;
+/// refused again, its draw is not made.
+pub(crate) static DYNAMIC_ASKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Since the last frame line: the fewest dynamic slots there were free.
+pub(crate) static DYNAMIC_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// Maximum dynamic slots permitted on a host view heap capped at
 /// [`PORTABLE_VIEWS`] (`1_000_000`, e.g. NVIDIA where `null == 999_999`):
 /// `524_288`, leaving at least `475_711` title descriptor slots and ensuring
@@ -2809,7 +2817,9 @@ impl HostHeap {
                 break;
             }
         }
+        DYNAMIC_ASKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(first) = found else {
+            DYNAMIC_ASKED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
@@ -2826,7 +2836,8 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        let left = self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed) - n as u32;
+        DYNAMIC_LEFT.fetch_min(left, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
