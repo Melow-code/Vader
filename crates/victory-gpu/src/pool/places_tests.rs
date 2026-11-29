@@ -230,6 +230,124 @@ fn on_the_card_a_scope_never_grows_the_cards_use() {
     assert_eq!(host.log_messages(), None, "the debug layer found an error");
 }
 
+/// Fills `textures` (256x256 or 512x512 RGBA8, in COPY_DEST) each with a byte
+/// of its own (`values`), or reads the texels of their first level back.
+fn copy_all(host: &crate::host::Host, textures: &[(&ID3D12Resource, u64)], values: Option<&[u8]>, state: D3D12_RESOURCE_STATES) -> Vec<Vec<u8>> {
+    let device = &host.device;
+    let rows = |side: u64| side * 4;
+    let bytes: u64 = textures.iter().map(|t| rows(t.1) * t.1).sum();
+    let (buffer, data) = match values {
+        Some(_) => host.upload_buffer_own(bytes).expect("an upload buffer"),
+        None => host.shared_buffer_own(bytes).expect("a shared buffer"),
+    };
+    let mut at = 0u64;
+    // SAFETY: plain creation and copies between live resources, waited for
+    // before they go; the mapping is written and read inside the buffer.
+    unsafe {
+        let queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        for (i, &(t, side)) in textures.iter().enumerate() {
+            let len = rows(side) * side;
+            if let Some(values) = values {
+                std::ptr::write_bytes(data.add(at as usize), values[i], len as usize);
+            }
+            let whole = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let linear = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: at,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: side as u32,
+                            Height: side as u32,
+                            Depth: 1,
+                            RowPitch: rows(side) as u32,
+                        },
+                    },
+                },
+            };
+            let (to, from) = if values.is_some() { (&whole, &linear) } else { (&linear, &whole) };
+            if values.is_none() && state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+                            Subresource: 0,
+                            StateBefore: state,
+                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        }),
+                    },
+                }]);
+            }
+            list.CopyTextureRegion(to, 0, 0, 0, from, None);
+            at += len;
+        }
+        list.Close().expect("the list closed");
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        let started = std::time::Instant::now();
+        while fence.GetCompletedValue() < 1 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "the copies never ran");
+            std::thread::yield_now();
+        }
+        let mut out = Vec::new();
+        if values.is_none() {
+            let mut at = 0;
+            for &(_, side) in textures {
+                let len = (rows(side) * side) as usize;
+                out.push(std::slice::from_raw_parts(data.add(at), len).to_vec());
+                at += len;
+            }
+        }
+        out
+    }
+}
+
+/// On the card: what is filled into textures placed in holes is what is read
+/// back, and the textures that were beside the holes hold what they held.
+#[test]
+fn on_the_card_placed_textures_hold_their_own_texels() {
+    let Some(host) = crate::host::host() else { return };
+    let kept = holes_on_the_card(host, 64);
+    let kept: Vec<_> = kept.iter().map(|t| (t, 1024u64)).collect();
+    let marks: Vec<u8> = (0..kept.len()).map(|i| 0x80 | i as u8).collect();
+    copy_all(host, &kept, Some(&marks), D3D12_RESOURCE_STATE_COPY_DEST);
+    let scope = Scope::enter();
+    let mut placed = Vec::new();
+    for i in 0..48 {
+        let side = if i % 3 == 0 { 512 } else { 256 };
+        // SAFETY: a valid description.
+        if let Some(t) = unsafe { texture(&host.device, &square(side), D3D12_RESOURCE_STATE_COPY_DEST) } {
+            placed.push((t, side));
+        }
+    }
+    drop(scope);
+    assert!(placed.len() >= 40, "{} placed, the free part: {:?}", placed.len(), census());
+    let placed: Vec<_> = placed.iter().map(|(t, side)| (t, *side)).collect();
+    let values: Vec<u8> = (0..placed.len()).map(|i| 1 + i as u8).collect();
+    copy_all(host, &placed, Some(&values), D3D12_RESOURCE_STATE_COPY_DEST);
+    let read = copy_all(host, &placed, None, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (i, texels) in read.iter().enumerate() {
+        assert!(texels.iter().all(|&b| b == values[i]), "placed texture {i} holds another's bytes");
+    }
+    let read = copy_all(host, &kept, None, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (i, texels) in read.iter().enumerate() {
+        assert!(texels.iter().all(|&b| b == marks[i]), "the texture beside hole {i} was written over");
+    }
+    assert_eq!(host.log_messages(), None, "the debug layer found an error");
+}
+
 /// On the card: a title texture that found no place is not refused for good;
 /// it is made in a place once there is one, and its copy is there afterwards.
 #[test]
