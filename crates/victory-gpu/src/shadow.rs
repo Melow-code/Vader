@@ -3687,7 +3687,16 @@ pub(crate) fn places() -> [Places; 2] {
     let one = |s: &Arc<Shadow>| {
         (s.card.is_some() || s.mapped, s.len, !crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, LATELY))
     };
-    let windows = Places::of(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().filter(|s| !s.in_place()).map(one));
+    // Each copy once: a window may stand under several keys.
+    let mut seen = std::collections::HashSet::new();
+    let windows = Places::of(
+        LOOSE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|s| !s.in_place() && seen.insert(Arc::as_ptr(s) as usize))
+            .map(one),
+    );
     let buffers = Places::of(buffers_read().values().filter_map(|e| e.shadow.as_ref()).filter(|s| !s.in_place()).map(one));
     [windows, buffers]
 }
