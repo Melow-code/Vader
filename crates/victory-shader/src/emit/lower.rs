@@ -1729,22 +1729,6 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
-/// host wave as a wave of its own ("local"): no exchange between the two
-/// halves of a console wave, so no barriers and no need for every lane to
-/// reach the code. What HLSL's wave operations promise holds for any
-/// division of the threads into waves, and the idiom the title's compute
-/// programs use them for does not care which wave a thread is in: count or
-/// sum over the wave, the first lane reserves that many slots with an atomic
-/// add, every lane takes the base (`WaveReadLaneFirst`) plus its prefix.
-/// Each lane still gets a slot of its own; only the order differs.
-/// Only that idiom's operations are lowered this way: a lane mask read as
-/// a number by anything but a bit count, a first-set-bit or `v_mbcnt`, and
-/// lane reads and writes outside whole-wave sections, stop the translation.
-/// shortcut: where a count or sum goes is not checked. A program that uses
-/// a wave-wide result as data for the whole console wave (a tile's maximum,
-/// say, with one wave per thread group) gets its half's result. It is used
-/// only for programs that do not translate otherwise.
 #[cfg(all(test, windows))]
 pub(super) fn in_folded() -> bool {
     FOLDED.get()
@@ -1784,6 +1768,22 @@ fn strict_values() -> bool {
     FOLDED.get() && !ZEROS.get()
 }
 
+/// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
+/// host wave as a wave of its own ("local"): no exchange between the two
+/// halves of a console wave, so no barriers and no need for every lane to
+/// reach the code. What HLSL's wave operations promise holds for any
+/// division of the threads into waves, and the idiom the title's compute
+/// programs use them for does not care which wave a thread is in: count or
+/// sum over the wave, the first lane reserves that many slots with an atomic
+/// add, every lane takes the base (`WaveReadLaneFirst`) plus its prefix.
+/// Each lane still gets a slot of its own; only the order differs.
+/// Only that idiom's operations are lowered this way: a lane mask read as
+/// a number by anything but a bit count, a first-set-bit or `v_mbcnt`, and
+/// lane reads and writes outside whole-wave sections, stop the translation.
+/// shortcut: where a count or sum goes is not checked. A program that uses
+/// a wave-wide result as data for the whole console wave (a tile's maximum,
+/// say, with one wave per thread group) gets its half's result. It is used
+/// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -15243,8 +15243,34 @@ impl<'a> Lower<'a> {
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
+        // Filling a join may ask for lane-mask joins (a ballot), and filling those may read
+        // joins of numbers (a mask chosen by a scalar test): both until neither asks for more.
+        // Only then are the joins nothing reads filled, with zero where a path brings no DXIL
+        // value. No join of numbers comes up meanwhile (`data_phis` is filled as the blocks are
+        // lowered, before this): one is only marked read.
+        let mut joins = std::mem::take(&mut self.data_phis);
+        loop {
+            self.fill_mask_phis()?;
+            self.read_through_joins();
+            let (read, rest): (Vec<_>, Vec<_>) = joins
+                .into_iter()
+                .partition(|&(_, b, i)| self.read_phis.contains(&self.x.p.blocks[b].phis[i].value));
+            joins = rest;
+            if read.is_empty() {
+                break;
+            }
+            self.fill_data_phis(read)?;
+        }
+        self.fill_data_phis(joins)?;
+        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
+            self.s.m.set_phi(phi, incoming);
+        }
+        Ok(())
+    }
+
+    /// Marks read the joins a read join reads (`VICTORY_STRICT_JOINS`).
+    fn read_through_joins(&mut self) {
         let p = self.x.p;
-        self.fill_mask_phis()?;
         // A join that only another join reads is read wherever that one is. Left
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
@@ -15273,7 +15299,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+    }
+
+    fn fill_data_phis(&mut self, joins: Vec<(V, usize, usize)>) -> Result<(), Stop> {
+        let p = self.x.p;
+        for (v, b, i) in joins {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             // A join of numbers with dead registers (`dead`): the paths that bring those
@@ -15364,12 +15394,6 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
-        }
-        // (a join of numbers one of which is a lane mask takes that mask's ballot, which may ask
-        // for lane-mask joins nothing else read)
-        self.fill_mask_phis()?;
-        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
-            self.s.m.set_phi(phi, incoming);
         }
         Ok(())
     }
