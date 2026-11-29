@@ -1590,6 +1590,8 @@ pub(crate) struct HostList {
     /// ([`crate::mesh_rest`]): a draw state that saw another number binds
     /// its pipeline and root signature again.
     rests: std::sync::atomic::AtomicU64,
+    /// What the recording holds, for [`parts`].
+    pub(crate) counts: parts::Counts,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4696,6 +4698,7 @@ mod font;
 mod lazy;
 mod menu;
 mod panel;
+pub(crate) mod parts;
 pub(crate) mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -5134,6 +5137,7 @@ impl Host {
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
+                counts: parts::Counts::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5252,7 +5256,13 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        timed: Option<&mut parts::Submission>,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5413,7 +5423,14 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let sent = list.cast()?;
+                    match timed {
+                        Some(timed) => {
+                            let front = timed.stamp(parts::Part::Begin);
+                            self.queue.ExecuteCommandLists(&[Some(front), Some(sent), Some(timed.stamp(parts::Part::Up))]);
+                        }
+                        None => self.queue.ExecuteCommandLists(&[Some(sent)]),
+                    }
                     Ok(())
                 })()
             };
@@ -6840,7 +6857,8 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        let mut timed = if late { parts::Submission::begin(self, runs.len()) } else { None };
+        let card = self.card_before(&declared, &picked, flown, timed.as_mut());
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -6871,6 +6889,20 @@ impl Host {
             let completed = unsafe { self.fence.GetCompletedValue() };
             if let Some(copy) = crate::feedback::pre_list(self, completed) {
                 lists.insert(0, Some(copy));
+                firsts.iter_mut().skip(1).for_each(|first| *first += 1);
+            }
+        }
+        if let Some(timed) = timed.as_mut() {
+            let of: Vec<parts::Part> = runs
+                .iter()
+                .enumerate()
+                .map(|(i, list)| if i == 0 && own.is_some() { parts::Part::Steps } else { list.counts.part() })
+                .collect();
+            let compare = card.as_ref().is_some_and(|c| c.check.is_some());
+            let front = (!timed.begun()).then(|| timed.stamp(parts::Part::Begin));
+            lists = parts::among(std::mem::take(&mut lists), &mut firsts, compare, &of, |part| Some(timed.stamp(part)));
+            if let Some(front) = front {
+                lists.insert(0, Some(front));
                 firsts.iter_mut().skip(1).for_each(|first| *first += 1);
             }
         }
@@ -6907,6 +6939,9 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
+            if let Some(timed) = timed {
+                timed.sent(*submitted);
+            }
             if crate::feedback::on() {
                 crate::feedback::sent(*submitted);
             }
@@ -7549,7 +7584,14 @@ impl HostList {
         let at = at.min(deferred.copies.len());
         deferred
             .copies
-            .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+            .splice(
+                at..at,
+                found.into_iter().flat_map(|(shadow, from, to)| {
+                    // (As [`HostList::defer_refresh`].)
+                    let older = shadow.heat.older();
+                    std::iter::once(shadow).chain(older).map(move |s| Step::Refresh(s, from as usize, (to - from) as usize))
+                }),
+            );
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -7627,6 +7669,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.counts.reset();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -8567,12 +8610,16 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // (The copy it came in the place of, while a slot shows that one.)
+        let older = shadow.heat.older();
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        for shadow in std::iter::once(shadow).chain(&older) {
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if deferred.refreshed.insert(key) {
+                deferred
+                    .copies
+                    .push(Step::Refresh(shadow.clone(), address, len));
+            }
         }
     }
 
@@ -8587,10 +8634,14 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        // (A slot may show the copy it came in the place of: then shaders write that one.)
+        let older = shadow.heat.older();
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        for shadow in std::iter::once(shadow).chain(&older) {
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if deferred.gpu_written.insert(key) || !declare_once() {
+                deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            }
         }
     }
 
@@ -10943,6 +10994,7 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
+        parts::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -11334,6 +11386,7 @@ impl Meter {
                         p.pc_lately >> 20,
                     );
                 }
+                crate::shadow::heat::line(frames);
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(

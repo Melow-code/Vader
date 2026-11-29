@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod heat;
+
 struct Copied {
     /// Per page of title memory from the copy's start: the write-watch
     /// asking after which it was last copied (0: never).
@@ -93,6 +95,8 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// How often it is asked for, and the copy it came in the place of ([`heat`]).
+    pub(crate) heat: heat::Heat,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -663,9 +667,15 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let due = heat::verdict();
+    if due == Some(false) {
+        return None;
+    }
     // Windows keep a fifth of the budget free, as title buffers do, and never
-    // pass the texture line either.
-    if let Some([budget, used, ..]) = host.video_memory()
+    // pass the texture line either. (One that takes others' place on the card
+    // needs no more than they had.)
+    if due.is_none()
+        && let Some([budget, used, ..]) = host.video_memory()
         && (used + size > budget / 10 * 8 || !crate::resource::card_copy_fits(budget, used, size))
     {
         return None;
@@ -3718,13 +3728,14 @@ pub(crate) fn places() -> [Places; 2] {
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
-    let gone: Vec<Arc<Shadow>> = {
+    let (gone, moved): (Vec<Arc<Shadow>>, Vec<Arc<Shadow>>) = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             return;
         }
+        let moved = heat::look(&mut map, window_card_most(), WINDOW_CARD_BYTES.load(Ordering::Relaxed));
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -3732,11 +3743,14 @@ pub(crate) fn let_go_idle() {
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
+                    && s.heat.older().is_none()
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        (idle.into_iter().filter_map(|key| map.remove(&key)).collect(), moved)
     };
+    // (Lists may name these still.)
+    moved.into_iter().for_each(crate::host::retire);
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
@@ -3900,6 +3914,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            heat: heat::Heat::default(),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -6459,6 +6474,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
+        shadow.heat.asked();
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
@@ -6506,6 +6522,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    let making = heat::Making::of((start, len));
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
@@ -6542,6 +6559,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         carded(&shadow);
     }
+    making.done(&shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
     Some(shadow)
