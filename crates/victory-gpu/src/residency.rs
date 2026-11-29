@@ -106,6 +106,19 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
+        && (bake
+            || staging_under(
+                crate::texture::live_staging_bytes(),
+                crate::memprofile::keeps().staging_most_mb * MIB,
+                crate::memwatch::now() == crate::memwatch::State::Edge,
+            ))
+}
+
+/// Whether textures nobody waits for may have more staging than the `live`
+/// bytes there are: up to `most`, and to 64 MiB of it with the PC at its
+/// `edge` (so that they go on, a few at a time, as staging comes free).
+fn staging_under(live: u64, most: u64, edge: bool) -> bool {
+    live < if edge { most.min(64 * MIB) } else { most }
 }
 
 pub(crate) fn limited_host_ram() -> bool {
@@ -264,6 +277,13 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn staging_of_textures_nobody_waits_for_is_bounded_and_never_shut() {
+        let most = 384 * MIB;
+        assert!(staging_under(0, most, true) && staging_under(63 * MIB, most, true) && staging_under(383 * MIB, most, false));
+        assert!(!staging_under(64 * MIB, most, true) && !staging_under(384 * MIB, most, false));
     }
 
     #[test]

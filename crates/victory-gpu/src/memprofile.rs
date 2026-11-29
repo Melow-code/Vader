@@ -119,6 +119,8 @@ pub struct Keeps {
     pub exact_pool_mb: u64,
     /// Empty 64 MiB blocks of texture staging.
     pub staging_blocks: usize,
+    /// Staging of textures nobody waits for, in use at once.
+    pub staging_most_mb: u64,
     /// List scratch nobody holds.
     pub scratch_mb: u64,
     /// Whether small buffers the CPU maps are cut from blocks
@@ -162,6 +164,11 @@ impl Keeps {
             send_card_mb: if small || matches!(card, Card::Small) { 64 } else { 256 },
             exact_pool_mb,
             staging_blocks,
+            staging_most_mb: match ram {
+                Ram::Small => 384,
+                Ram::Middle => 1024,
+                Ram::Large => 8192,
+            },
             scratch_mb,
             buffer_pool: !small,
             // Windows on the card spare the PC's memory. They take the card's:
@@ -212,6 +219,8 @@ pub(crate) fn card_is(bytes: u64) {
         "memory profile (VICTORY_MEMORY_PROFILE=auto, off, <ram GB> or <ram GB>/<card GB>): ram {ram:?}, card {card:?}: {:?}",
         keeps()
     );
+    #[cfg(windows)]
+    crate::memwatch::start();
 }
 
 fn asked() -> Asked {

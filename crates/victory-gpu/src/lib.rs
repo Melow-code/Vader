@@ -100,6 +100,7 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 pub mod memprofile;
+pub mod memwatch;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

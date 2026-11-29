@@ -2714,6 +2714,25 @@ fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
     }
 }
 
+/// Bytes of copy sources and of list scratch nobody holds.
+pub(crate) fn spares() -> [u64; 2] {
+    let uploads = UPLOAD_SPARE.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes).sum();
+    [uploads, ALIVE[4].load(Ordering::Relaxed)]
+}
+
+/// Lets go of the spares a submission would be given, down to what
+/// [`spare_trim_to`] says, and of the empty blocks; how many bytes of the
+/// first went. For a PC at its edge, whatever the submissions do
+/// (`crate::memwatch`): nothing names what is in these lists.
+pub(crate) fn let_spares_go() -> u64 {
+    let before: u64 = spares().iter().sum();
+    trim_spare_uploads();
+    trim_spare_chunks();
+    send::trim();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+    before.saturating_sub(spares().iter().sum())
+}
+
 /// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure:
 /// with 8 GiB or more of the PC's memory free. The pressure is then the
 /// commit limit's, not the memory's: with 64 GB and a system-managed page
