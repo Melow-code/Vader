@@ -87,6 +87,8 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        #[cfg(test)]
+        refuse::make()?;
         Self::for_device(&host.device, format, shadow_lift())
     }
 
@@ -154,6 +156,8 @@ impl Composer {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
+        #[cfg(test)]
+        refuse::record()?;
         while self.views.len() <= slot {
             let heap = unsafe {
                 host.device
@@ -559,5 +563,34 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+}
+
+/// How many composers this thread's presents are refused, after how many
+/// are made, and how many records.
+#[cfg(test)]
+pub(crate) mod refuse {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static MAKE: Cell<u32> = const { Cell::new(0) };
+        pub(crate) static MAKE_AFTER: Cell<u32> = const { Cell::new(0) };
+        pub(crate) static RECORD: Cell<u32> = const { Cell::new(0) };
+    }
+    pub(super) fn make() -> windows::core::Result<()> {
+        if MAKE_AFTER.get() > 0 {
+            MAKE_AFTER.set(MAKE_AFTER.get() - 1);
+            return Ok(());
+        }
+        take(&MAKE)
+    }
+    pub(super) fn record() -> windows::core::Result<()> {
+        take(&RECORD)
+    }
+    fn take(left: &'static std::thread::LocalKey<Cell<u32>>) -> windows::core::Result<()> {
+        if left.get() == 0 {
+            return Ok(());
+        }
+        left.set(left.get() - 1);
+        Err(windows::Win32::Foundation::E_OUTOFMEMORY.into())
     }
 }

@@ -13746,3 +13746,158 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// A composer refused in [`Host::present_planes`]: the base plane alone is
+/// shown by the same call, which does not wait for its own lock.
+#[cfg(test)]
+mod present_lock_tests {
+    use super::*;
+    use crate::compose::refuse;
+
+    fn texture(host: &Host, format: DXGI_FORMAT, size: (u64, u32)) -> ID3D12Resource {
+        let mut made = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: size.0,
+                    Height: size.1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+        }
+        .unwrap();
+        made.unwrap()
+    }
+
+    /// The three ways into the base plane alone, for a base of the swap
+    /// chain's two-plane format and one of another (the chain is made again).
+    #[test]
+    fn a_refused_composer_shows_the_base_plane_and_lets_the_lock_go() {
+        const CHILD: &str = "VICTORY_TEST_PRESENT_LOCK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // As it is, and with presents sent ahead; with the debug layer
+            // in diagnostics builds, where there is one.
+            for late in ["0", "3"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["a_refused_composer_shows_the_base_plane_and_lets_the_lock_go", "--nocapture", "--test-threads=1"])
+                    .env(CHILD, "1")
+                    .env("VICTORY_LATE_WAIT", late)
+                    .env("VICTORY_D3D12_DEBUG", "1")
+                    .spawn()
+                    .unwrap();
+                let until = Instant::now() + Duration::from_secs(90);
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if Instant::now() > until {
+                        let _ = child.kill();
+                        panic!("the present never came back: it waits for its own lock");
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                assert!(status.success(), "{status:?}");
+            }
+            return;
+        }
+        let Some(host) = host() else {
+            eprintln!("present-lock: no device");
+            return;
+        };
+        let size = (64, 64);
+        let over = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, size);
+        let eight = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, size);
+        let ten = texture(host, DXGI_FORMAT_R10G10B10A2_UNORM, size);
+        let larger = texture(host, DXGI_FORMAT_R8G8B8A8_UNORM, (96, 64));
+        if host.present(&eight, 0, 0).is_none() {
+            eprintln!("present-lock: no swap chain here");
+            return;
+        }
+        // Where the presenter stands: format, composer there, lists and
+        // what they last flew as.
+        let look = |what: &str| {
+            let p = host.presenter.try_lock().expect("the lock is free after a present");
+            let p = p.presenter.as_ref().unwrap();
+            // SAFETY: a plain query.
+            let removed = unsafe { host.device.GetDeviceRemovedReason() };
+            eprintln!(
+                "present-lock: {what}: format {} {}x{} composer {} ahead {:?} removed {removed:?}",
+                p.format.0,
+                p.width,
+                p.height,
+                p.composer.is_some(),
+                p.ahead.iter().map(|a| a.1).collect::<Vec<_>>()
+            );
+            assert!(removed.is_ok());
+            (p.format, p.composer.is_some(), p.ahead.len())
+        };
+        eprintln!("present-lock: sent ahead {}", late_free_present());
+        look("base alone");
+        let mut frame = 1;
+        let mut present = |base: &ID3D12Resource| {
+            frame += 1;
+            host.present_planes(base, 0, Some((&over, 0)), frame, false)
+        };
+        for (name, base, format) in
+            [("8", &eight, DXGI_FORMAT_R8G8B8A8_UNORM), ("10", &ten, DXGI_FORMAT_R10G10B10A2_UNORM)]
+        {
+            // Not made (the first place).
+            refuse::MAKE.set(u32::MAX);
+            for _ in 0..4 {
+                assert!(present(base).is_some());
+                assert_eq!(look(&format!("{name}: not made")), (format, false, look("again").2));
+            }
+            // Made, then not recorded (the third place), many times over:
+            // no list is lost each time.
+            refuse::MAKE.set(0);
+            refuse::RECORD.set(u32::MAX);
+            for _ in 0..8 {
+                assert!(present(base).is_some());
+                let (now, composer, lists) = look(&format!("{name}: not recorded"));
+                assert_eq!((now, composer), (format, format == DXGI_FORMAT_R8G8B8A8_UNORM));
+                assert!(lists <= 8, "{lists} lists");
+            }
+            refuse::RECORD.set(0);
+            // And composed, the lists reset and closed above among those used.
+            for _ in 0..8 {
+                assert!(present(base).is_some());
+                assert_eq!(look(&format!("{name}: composed")).0, DXGI_FORMAT_R8G8B8A8_UNORM);
+            }
+            settle_now(WHY_SYNC);
+        }
+        // Made again after the chain is (the second place): made while the
+        // chain still has the base's ten bits, let go at the resize, refused.
+        assert!(host.present(&ten, 0, 100).is_some());
+        assert_eq!(look("ten alone").0, DXGI_FORMAT_R10G10B10A2_UNORM);
+        refuse::MAKE_AFTER.set(1);
+        refuse::MAKE.set(1);
+        assert!(present(&ten).is_some());
+        assert_eq!(refuse::MAKE.get(), 0, "the second place was reached");
+        look("not made after the resize");
+        // Another size with the composer there, not recorded.
+        refuse::RECORD.set(1);
+        assert!(present(&larger).is_some());
+        look("larger, not recorded");
+        assert!(present(&larger).is_some());
+        assert!(look("larger, composed").1);
+        settle_now(WHY_SYNC);
+        host.drop_presenter();
+        let said = host.log_messages();
+        eprintln!("present-lock: done; debug layer {}, its first error {said:?}", host.messages.is_some());
+        assert_eq!(said, None);
+        // The window's thread and the settling ones do not end by themselves.
+        std::process::exit(0);
+    }
+}
