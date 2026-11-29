@@ -56,7 +56,7 @@ pub(super) fn from_asked(asked: Option<&str>, profile_mb: u64) -> Option<u64> {
         Some("0") => None,
         Some("1") => Some(0),
         Some(t) => Some(t.parse::<u64>().unwrap_or(profile_mb) << 20),
-        None => Some(profile_mb << 20),
+        None => (profile_mb > 0).then_some(profile_mb << 20),
     }
 }
 

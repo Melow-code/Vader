@@ -22,15 +22,23 @@ pub const WORLD_TEXTURES: u64 = 2048 * MIB;
 
 /// Kept for targets of which nothing is known, at most.
 pub const UNKNOWN: u64 = 3072 * MIB;
+/// And of which an earlier run wrote something down (4K).
+pub const KNOWN_MOST: u64 = 6144 * MIB;
 
 /// What is kept for targets in all, and from what they hold on a world's are
 /// taken to be there: `known` their most in an earlier run, else `percent` of
 /// the card's own memory (`card`; 0: not known).
 pub fn kept_for(known: Option<u64>, card: u64, percent: u64) -> (u64, u64) {
     match known {
-        // (A sixteenth more: another scene. Three quarters: no menu's, and
-        // what a room has that a street does not.)
-        Some(known) => (known + (known / 16).max(64 * MIB), known / 4 * 3),
+        // (A sixteenth more: another scene. They are taken to be there from
+        // what nothing known says on, or three quarters of a smaller world's:
+        // the most an earlier run held may be a moment's between two
+        // resolutions, another card's or a damaged line, and what this run's
+        // targets never come to would be kept from the textures for the run.)
+        Some(known) => {
+            let half = if card == 0 { u64::MAX } else { card / 2 };
+            ((known + (known / 16).max(64 * MIB)).min(KNOWN_MOST).min(half), (known / 4 * 3).min(UNKNOWN / 4))
+        }
         None => {
             let most = if card == 0 { UNKNOWN } else { UNKNOWN.min(card / 100 * percent) };
             (most, (UNKNOWN / 4).min(most / 2))
@@ -110,7 +118,7 @@ mod run {
     fn book() -> Option<&'static Mutex<Book>> {
         static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
         BOOK.get_or_init(|| {
-            if std::env::var_os("VICTORY_TARGETS_BOOK").is_some_and(|v| v == "0") {
+            if crate::memprofile::off() || std::env::var_os("VICTORY_TARGETS_BOOK").is_some_and(|v| v == "0") {
                 return None;
             }
             let dir = crate::pipeline::library_folder()?;
@@ -171,6 +179,19 @@ mod tests {
         // Series S at 720p: 390 MB.
         let (most, world) = kept_for(Some(390 * MIB), 8 * GIB, 30);
         assert_eq!((most / MIB, world / MIB), (454, 292));
+    }
+
+    /// Whatever the book says, the targets of a 1440p world (2,072 MB), of a
+    /// room at 1706x960 (1,402 MB), settled, give the room back.
+    #[test]
+    fn no_line_of_the_book_keeps_the_room_for_good() {
+        for mb in [128, 390, 2_072, 4_400, 9_000, 16_384] {
+            for card in [0, 8 * GIB, 11_027 * MIB, 24 * GIB] {
+                let (most, world) = kept_for(Some(mb * MIB), card, 40);
+                assert!(world <= 1_402 * MIB, "{mb} {card}");
+                assert!(most <= KNOWN_MOST && (card == 0 || most <= card / 2), "{mb} {card}: {most}");
+            }
+        }
     }
 
     #[test]

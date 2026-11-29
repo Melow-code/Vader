@@ -106,12 +106,17 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
-        && (bake
-            || staging_under(
-                crate::texture::live_staging_bytes(),
-                crate::memprofile::keeps().staging_most_mb * MIB,
-                crate::memwatch::now() == crate::memwatch::State::Edge,
-            ))
+}
+
+/// Whether the pass over textures nobody waits for may make the next one:
+/// asked before anything of it is made. (Asked as its staging was, the host
+/// copy stood already, holding whatever lay in its place before, and the
+/// slots of a texture object show a copy as soon as it stands.) By the
+/// staging the pass has in the air alone, so that it goes on once that is up.
+pub(crate) fn staging_left() -> bool {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    let most = *MOST.get_or_init(|| crate::memprofile::number_or("VICTORY_STAGING_MOST_MB", crate::memprofile::keeps().staging_most_mb).max(1)) * MIB;
+    staging_under(crate::texture::picked_staging_bytes(), most, crate::memwatch::now() == crate::memwatch::State::Edge)
 }
 
 /// Whether textures nobody waits for may have more staging than the `live`

@@ -2591,7 +2591,15 @@ pub(crate) fn places_open(memory: Option<[u64; 4]>) -> bool {
     let Some([budget, used, ..]) = memory else { return false };
     let weighed =
         used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    places_below(budget, weighed, room_line(budget)) && crate::pool::places::worth()
+    let credited = weighed < room_line(budget).saturating_sub(face_headroom_bytes());
+    places_below(budget, weighed, room_line(budget)) && places_worth(crate::pool::places::worth(), credited, budget, used)
+}
+
+/// Whether the holes are `worth` looking into, or the `credited` room is all
+/// in them: refused by [`real_budget_blocks`] alone, a texture has no other way.
+#[cfg(any(windows, test))]
+fn places_worth(worth: bool, credited: bool, budget: u64, used: u64) -> bool {
+    worth || real_budget_blocks(credited, budget, used)
 }
 
 #[cfg(any(windows, test))]
@@ -7123,6 +7131,20 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+
+    /// A card of 24 GB at its budget with 950 MB in holes, under the line of
+    /// 1,024 from where holes are looked into: what the real budget refuses
+    /// alone goes there.
+    #[test]
+    fn what_the_real_budget_refuses_has_the_holes_left() {
+        const MIB: u64 = 1 << 20;
+        let (budget, used) = (23_000 * MIB, 22_800 * MIB);
+        assert!(!super::room_allowed(true, budget, used, true));
+        assert!(super::places_worth(false, true, budget, used));
+        assert!(!super::places_worth(false, false, budget, used));
+        assert!(!super::places_worth(false, true, budget, budget - 2_000 * MIB));
+        assert!(super::places_worth(true, false, budget, used));
     }
 
     #[test]

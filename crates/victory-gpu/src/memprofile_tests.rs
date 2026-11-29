@@ -29,6 +29,13 @@ fn the_classes_are_of_what_windows_reports() {
 }
 
 #[test]
+fn off_is_as_it_was() {
+    let k = Keeps::off();
+    assert_eq!((k.places_over_mb, k.physical_floor_mb, k.spare_blocks), (0, 0, 64));
+    assert_eq!(Keeps { places_over_mb: 1024, physical_floor_mb: 1536, staging_most_mb: 8192, ..k }, Keeps::of(Ram::Large, Card::Large));
+}
+
+#[test]
 fn a_large_pc_keeps_what_it_kept() {
     let k = Keeps::of(Ram::Large, Card::Large);
     assert_eq!((k.upload_pool_mb, k.buffers_ahead, k.send_mb, k.send_card_mb, k.exact_pool_mb), (1024, 4096, 768, 256, 320));

@@ -835,8 +835,19 @@ mod tests {
             settle_now(WHY_SYNC);
             assert_eq!(title[1024..1280], [round as u8 + 1; 256], "round {round}: what the shader wrote");
             let held = card(host, &shadow);
-            let wrong = held.iter().zip(title.iter()).position(|(a, b)| a != b);
-            assert_eq!(wrong, None, "round {round}: the card holds what the title does");
+            // SAFETY: a plain query. (A copy of a device that went is half done.)
+            unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is there");
+            let wrong: Vec<usize> = (0..LEN).filter(|&i| held[i] != title[i]).collect();
+            // SAFETY: the CPU's side, LEN bytes, which nothing writes now.
+            let mirror = unsafe { std::slice::from_raw_parts(shadow.card_data(), LEN) };
+            let stale = wrong.iter().filter(|&&i| mirror[i] != title[i]).count();
+            assert!(
+                wrong.is_empty(),
+                "round {round}: {} bytes of the card's are not the title's, {:?} to {:?}; {stale} of them the CPU's side has not either",
+                wrong.len(),
+                wrong.first(),
+                wrong.last()
+            );
             lists.push(list);
         }
         // SAFETY: a plain query.

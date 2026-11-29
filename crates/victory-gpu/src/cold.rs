@@ -114,7 +114,18 @@ mod file {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("cold-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n == 0 {
+            // (Left by a PC that went off: the process's end deletes them
+            // else. One of a process that runs stays its own until then.)
+            for old in std::fs::read_dir(dir)?.flatten() {
+                let name = old.file_name();
+                if name.to_str().is_some_and(|n| n.starts_with("cold-") && n.ends_with(".tmp")) {
+                    let _ = std::fs::remove_file(old.path());
+                }
+            }
+        }
+        let path = dir.join(format!("cold-{}-{}.tmp", std::process::id(), n));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

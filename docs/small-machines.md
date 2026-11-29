@@ -45,7 +45,7 @@ counted (`physical pages:` in the log).
 ## The profile
 
 `VICTORY_MEMORY_PROFILE`: `auto` (unset), `off` (all as on a large PC with a
-large card), `<RAM GB>` or `<RAM GB>/<card GB>` to stand in for a smaller PC.
+large card, no places in holes, no `targets.txt`, no line of free memory), `<RAM GB>` or `<RAM GB>/<card GB>` to stand in for a smaller PC.
 The log's first `memory profile` line says what was chosen. A switch of its
 own decides over it (`--set NAME=VALUE` with `victory play`).
 
@@ -56,7 +56,7 @@ own decides over it (`--set NAME=VALUE` with `victory play`).
 | Send memory kept | 128 MB | 256 | 768 | |
 | Exact views' pool | 64 MB | 128 | 320 | `VICTORY_EXACT_POOL_MB` |
 | Staging blocks kept | 2 | 4 | 8 | |
-| Staging of textures nobody waits for, at most | 384 MB | 1,024 | 8,192 | |
+| Staging in the air of textures nobody waits for, at most | 384 MB | 1,024 | 8,192 | `VICTORY_STAGING_MOST_MB` |
 | The CPU's side of card buffers is pageable | yes | yes | no | `VICTORY_CARD_CPU_HEAP` |
 | Shaders in a mapped file | yes | yes | no | `VICTORY_SHADERS_COLD` |
 | Allocators and scratch trimmed, budgets packed | yes | yes | no (yes on a card < 9 GiB) | `VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK` |
@@ -72,7 +72,9 @@ own decides over it (`--set NAME=VALUE` with `victory play`).
 | Kept for targets of which nothing is known | 30 % of the card | 40 % | 3,072 MB | `VICTORY_CARD_ROOM_FOR_TARGETS_MB` |
 
 `targets.txt`, beside the pipeline library, remembers what a world's targets
-held by console and resolution; from the second run on that much is kept.
+held by console and resolution; from the second run on that much is kept (6,144
+MB and half the card at most), and given back once 768 MB of targets, or three
+quarters of what is remembered, have stood still, as before there was a file.
 
 ## What is never done
 

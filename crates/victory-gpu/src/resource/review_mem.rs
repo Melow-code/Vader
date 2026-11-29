@@ -460,3 +460,63 @@ fn eviction_holds_no_table_at_a_slots_lock() {
     let (ok, text) = child("resource::review_mem::order_child", &SWITCHES);
     assert!(ok, "{text}");
 }
+
+/// With a bound of 1 MiB on the staging of textures nobody waits for: the
+/// staging of textures draws read through a table all the time does not count
+/// (it never goes, and the pass would stop for the run), and what the pass has
+/// no staging for yet is not made at all.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn staging_child() {
+    if !here() {
+        return;
+    }
+    const MANY: usize = 31;
+    let mut rig = Rig { heaps: Vec::new(), read: vec![1], bake: false };
+    let h = rig.heap();
+    let host = crate::host::host().unwrap();
+    let tabled: Vec<Texture> = (0..16).map(Texture::new).collect();
+    let draws = || {
+        let list = host.new_list().unwrap();
+        for t in &tabled {
+            let copy = host_copy(t.this()).unwrap();
+            crate::texture::upload(&list, t.this(), &copy.texture);
+        }
+        list.close();
+        host.execute(&[&list]);
+    };
+    draws();
+    let live = crate::texture::live_staging_bytes();
+    assert!(live > 1 << 20, "{live}");
+    let many: Vec<Texture> = (0..MANY).map(|i| Texture::new(100 + i)).collect();
+    for (i, t) in many.iter().enumerate() {
+        rig.write(h, i as u32 + 1, t, 0);
+    }
+    let shown = || (0..MANY).filter(|&i| rig.shows(h, i as u32 + 1)).count();
+    let (mut first, mut frames) = (0, 0);
+    for _ in 0..400 {
+        draws();
+        rig.frame();
+        frames += 1;
+        let made = many.iter().filter(|t| t.has_copy()).count();
+        if first == 0 {
+            first = made;
+        }
+        if shown() == MANY {
+            break;
+        }
+    }
+    eprintln!("REVIEW {live} bytes read through tables; {first} made in the first frame, {} of {MANY} shown after {frames} frames", shown());
+    assert!((1..MANY / 2 + 1).contains(&first), "{first}");
+    assert_eq!(shown(), MANY);
+    assert!(many.iter().all(Texture::on_the_card));
+    alive();
+}
+
+#[test]
+fn staging_of_tables_stops_no_picked_texture() {
+    let mut set = SWITCHES.to_vec();
+    set.extend([("VICTORY_STAGING_MOST_MB", "1"), ("VICTORY_TEXTURE_POOL", "0")]);
+    let (ok, text) = child("resource::review_mem::staging_child", &set);
+    assert!(ok, "{text}");
+}

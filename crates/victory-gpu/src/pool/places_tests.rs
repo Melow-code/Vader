@@ -583,6 +583,7 @@ fn places_are_looked_for_by_the_switch_else_once_the_holes_hold_enough() {
     assert_eq!(from_asked(Some("600"), 192), Some(600 * MIB));
     assert_eq!(from_asked(Some("auto"), 192), Some(192 * MIB));
     assert_eq!(from_asked(None, 384), Some(384 * MIB));
+    assert_eq!(from_asked(None, 0), None);
     // The logs' holes, MB, on a card of 11 GB (384): open from 384, shut under
     // 192, so that it does not come and go around one line.
     let mut open = false;

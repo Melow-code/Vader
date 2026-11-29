@@ -15,7 +15,8 @@
 //!   that. The PC's free memory is then counted as that PC's would be
 //!   ([`as_if_free`]), so a PC with more can be tried as a smaller one
 //!   (the card's budget: `VICTORY_VRAM_BUDGET_MB`);
-//! - `off`: every size as on a large PC with a large card.
+//! - `off`: every size as on a large PC with a large card, and none of what
+//!   came with the profile ([`Keeps::off`]).
 //!
 //! A switch of its own decides over the profile, as before.
 
@@ -141,7 +142,7 @@ pub struct Keeps {
     /// (`VICTORY_SLOT_EVICT`).
     pub slot_evict: bool,
     /// Textures are placed in the holes of the blocks once those hold this
-    /// much (`VICTORY_TEXTURE_PLACES`).
+    /// much (`VICTORY_TEXTURE_PLACES`); 0: never.
     pub places_over_mb: u64,
     /// The most of the card's budget kept for render targets not made yet
     /// while nothing is known of this resolution's, in percent.
@@ -151,11 +152,18 @@ pub struct Keeps {
     pub tight_blocks: bool,
     /// Shaders lie in a file of our own, mapped (`VICTORY_SHADERS_COLD`).
     pub cold_shaders: bool,
-    /// Physical memory under which uploads nobody waits for are rationed.
+    /// Physical memory under which uploads nobody waits for are rationed; 0:
+    /// never.
     pub physical_floor_mb: u64,
 }
 
 impl Keeps {
+    /// As before there was a profile: no places in holes, no line of the PC's
+    /// free memory, no bound on staging.
+    pub const fn off() -> Keeps {
+        Keeps { places_over_mb: 0, physical_floor_mb: 0, staging_most_mb: 1 << 20, ..Keeps::of(Ram::Large, Card::Large) }
+    }
+
     pub const fn of(ram: Ram, card: Card) -> Keeps {
         let (upload_pool_mb, buffers_ahead, send_mb, exact_pool_mb, staging_blocks, scratch_mb) = match ram {
             Ram::Small => (128, 512, 128, 64, 2, 64),
@@ -309,7 +317,12 @@ pub(crate) fn classes() -> (Ram, Card) {
 
 pub(crate) fn keeps() -> Keeps {
     let (ram, card) = classes();
-    Keeps::of(ram, card)
+    if off() { Keeps::off() } else { Keeps::of(ram, card) }
+}
+
+/// `VICTORY_MEMORY_PROFILE=off`.
+pub(crate) fn off() -> bool {
+    asked() == Asked::Off
 }
 
 /// A switch that is on or off as `name` says, else as the profile does: `0`

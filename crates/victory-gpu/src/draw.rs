@@ -3655,6 +3655,8 @@ impl State {
             before(0, || host.texture_slots_waiting(frame));
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // (A bake samples what it asks for in the draw being recorded.)
+        let staging_left = || required || baking || crate::residency::staging_left();
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
@@ -3984,6 +3986,7 @@ impl State {
                     && looks_in_turn(index, turn, parts)
                     && rest(6, || crate::residency::admit_texture_pass(required))
                     && !crate::residency::upload_refused()
+                    && staging_left()
                 {
                     scope = Some(crate::pool::places::Scope::enter());
                 }
@@ -4054,7 +4057,7 @@ impl State {
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
-            if !rest(6, || crate::residency::admit_texture_pass(required)) {
+            if !rest(6, || crate::residency::admit_texture_pass(required)) || !staging_left() {
                 served = false;
                 break;
             }

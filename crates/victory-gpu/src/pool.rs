@@ -375,11 +375,16 @@ impl<B: Clone> Pool<B> {
     /// either there, and the fullest block first as well.
     fn cut_tight(&mut self, len: u64, align: u64, ripe: Ripe) -> Option<(usize, u64)> {
         let mut best: Option<(u64, usize, u64)> = None;
-        for (i, block) in self.blocks.iter().enumerate() {
+        'all: for (i, block) in self.blocks.iter().enumerate() {
             let Some(block) = block.as_ref().filter(|b| ripe.is(b)) else { continue };
             for (&start, &size) in &block.free.0 {
                 if start.next_multiple_of(align) + len <= start + size && best.is_none_or(|b| (size, i, start) < b) {
                     best = Some((size, i, start));
+                    // (None is narrower, and none as narrow comes before it: the
+                    // thousands of ranges there are need not be looked at.)
+                    if size == len {
+                        break 'all;
+                    }
                 }
             }
         }
