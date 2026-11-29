@@ -2346,8 +2346,10 @@ pub(crate) fn first_upload_reasons() -> [u64; 6] {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (0: none; unset, what the
+/// targets of an earlier run like this one held, else 3,072 or the memory
+/// profile's share of the card, `crate::targets_book`) less what such copies
+/// hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -2375,13 +2377,21 @@ pub(crate) fn first_upload_reasons() -> [u64; 6] {
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let (most, world) = match asked {
+        Some(most) => (most, most / 4),
+        None => crate::targets_book::kept_for(
+            crate::targets_book::known(),
+            crate::memprofile::card_bytes(),
+            crate::memprofile::keeps().targets_percent,
+        ),
+    };
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -2396,8 +2406,7 @@ pub(crate) fn targets_room_kept() -> u64 {
         .saturating_add(crate::alias_rt::allocated_bytes());
     // The most the targets have held this run: what the room is sized by
     // (`targets_kept_from_peak`) if asked.
-    static PEAK: AtomicU64 = AtomicU64::new(0);
-    let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
+    let peak = TARGETS_PEAK[0].fetch_max(targets, Relaxed).max(targets);
     // The targets' bytes at their last change of 64 MiB or more, and when
     // they last grew by that much.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2406,9 +2415,26 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
+    TARGETS_PEAK[1].store(since, Relaxed);
     static RULE: std::sync::OnceLock<TargetsRule> = std::sync::OnceLock::new();
     let rule = *RULE.get_or_init(|| TargetsRule::asked(|name| std::env::var(name).ok()));
+    if rule == TargetsRule::Quarter {
+        return targets_kept_from(most, world, targets, now.saturating_sub(since), settle);
+    }
     rule.kept(most, targets, peak, now.saturating_sub(since), settle)
+}
+
+/// The most the targets have held this run, as [`targets_room_kept`] saw
+/// them, and when they last grew by 64 MiB.
+#[cfg(windows)]
+static TARGETS_PEAK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The most the targets have held this run, and how long they have stood
+/// still, in milliseconds.
+#[cfg(windows)]
+pub(crate) fn targets_peak() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TARGETS_PEAK[0].load(Relaxed), crate::host::now_ms().saturating_sub(TARGETS_PEAK[1].load(Relaxed)))
 }
 
 /// When [`targets_room_kept`] gives the targets' reserve back.

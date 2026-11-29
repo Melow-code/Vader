@@ -107,6 +107,7 @@ pub(crate) fn start() {
                 let now = state(was, sample, floor);
                 STATE.store(now as u8, Ordering::Relaxed);
                 crate::residency::refresh();
+                crate::targets_book::note();
                 let freed = if now == State::Edge { crate::host::let_spares_go() } else { 0 };
                 let ms = crate::host::now_ms();
                 if says(was, now, ms.saturating_sub(said)) || freed >= 64 * MIB {

@@ -115,6 +115,12 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// The folder of what is kept from run to run, once it is known.
+#[cfg(windows)]
+pub(crate) fn library_folder() -> Option<std::path::PathBuf> {
+    library::folder()
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);

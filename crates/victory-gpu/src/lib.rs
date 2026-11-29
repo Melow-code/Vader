@@ -108,6 +108,7 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+pub mod targets_book;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;

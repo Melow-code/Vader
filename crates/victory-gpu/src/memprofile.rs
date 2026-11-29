@@ -258,6 +258,16 @@ pub(crate) fn free_ram(free: u64) -> u64 {
     as_if_free(real_ram(), free, total_ram())
 }
 
+/// The card's own memory the layer goes by; 0: not known.
+pub(crate) fn card_bytes() -> u64 {
+    let real = CARD.load(Ordering::Relaxed);
+    match asked() {
+        Asked::As(_, Some(card)) => card.min(real),
+        Asked::Off => 0,
+        _ => real,
+    }
+}
+
 pub(crate) fn classes() -> (Ram, Card) {
     asked().classes(real_ram(), CARD.load(Ordering::Relaxed))
 }
