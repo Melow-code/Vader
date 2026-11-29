@@ -832,3 +832,25 @@ fn a_program_nothing_takes_is_given_up_soon() {
         println!("REVIEW time {what}: before {:?} whole {:?} fold {:?}", time(before), time(whole), time(alone));
     }
 }
+
+/// What each form makes of each random program (its length and hash), to compare two commits.
+#[test]
+fn hashes_for_comparing() {
+    if std::env::var_os("REVIEW_FOLD_HASHES").is_none() {
+        return;
+    }
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    for seed in 0..300 {
+        let (list, threads, _) = program(seed);
+        let n = native(&list, threads);
+        let h = |r: Result<HostShader, String>| match r {
+            Ok(s) => {
+                let mut h = DefaultHasher::new();
+                s.dxil.hash(&mut h);
+                format!("{:x}", h.finish())
+            }
+            Err(_) => "refused".into(),
+        };
+        println!("HASH {seed} {} {} {}", h(before(&n)), h(whole(&n)), h(alone(&n)));
+    }
+}
