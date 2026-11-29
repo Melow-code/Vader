@@ -1695,14 +1695,25 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
+#[cfg(test)]
+pub(super) fn in_folded() -> bool {
+    FOLDED.get()
+}
+
 /// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
 /// written in a block every lane runs is a ballot of every console lane's bit, whatever
 /// lanes it holds outside EXEC ([`Lower::mask_dword`]).
 pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
-    let was = FOLDED.replace(true);
-    let r = f();
-    FOLDED.set(was);
-    r
+    // (put back when `f` panics too: pipeline workers catch that and go on to other programs on
+    // this thread)
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOLDED.set(self.0);
+        }
+    }
+    let _was = Reset(FOLDED.replace(true));
+    f()
 }
 
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {

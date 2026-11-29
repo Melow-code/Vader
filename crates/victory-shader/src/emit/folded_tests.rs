@@ -1302,3 +1302,12 @@ fn a_range_past_the_programs_vgprs_is_not_folded() {
     n.code[at + 1] = 1;
     assert!(crate::fold::fold(&n).is_err(), "v16 of a program of 16 VGPRs");
 }
+
+/// A panic in a folded program's lowering, which a pipeline worker catches, leaves no mark on
+/// the programs translated after it on that thread.
+#[test]
+fn a_panic_in_a_folded_lowering_does_not_fold_the_next_program() {
+    let r = std::panic::catch_unwind(|| lower::with_folded(|| panic!("on purpose")));
+    assert!(r.is_err());
+    assert!(!lower::in_folded());
+}
