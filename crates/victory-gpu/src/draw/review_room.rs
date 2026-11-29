@@ -59,17 +59,17 @@ fn show(heap: &Heap, slot: u32, at: u64, side: u32) {
     create_placed_srv(std::ptr::null(), &words(side), &d, heap.handle(slot).unwrap());
 }
 
-/// A card whose texture blocks have `n` places of 4 MiB free, as many taken,
+/// A card whose texture blocks have `n` places of a square RGBA8 texture free, as many taken,
 /// and the queue's line 1 % of the budget behind it.
-fn full(n: usize) -> Option<Vec<ID3D12Resource>> {
+fn full(n: usize, side: u32) -> Option<Vec<ID3D12Resource>> {
     std::env::var_os(CHILD)?;
     let host = crate::host::host()?;
     wait(200);
     crate::frame::test_advance();
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: 1024,
-        Height: 1024,
+        Width: u64::from(side),
+        Height: side,
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -192,7 +192,7 @@ fn on() -> bool {
 #[test]
 #[ignore = "run by its parent, in a process of its own"]
 fn served_child() {
-    let Some(kept) = full(48) else { return };
+    let Some(kept) = full(48, 1024) else { return };
     let host = crate::host::host().unwrap();
     const N: u32 = 120;
     let heap = test_heap(512);
@@ -231,6 +231,15 @@ fn served_child() {
         used_before >> 10,
         used_after >> 10,
         crate::pool::places::placed()
+    );
+    let left: Vec<_> = (0..N).filter(|&i| !slots.texture_slot_made_from(i, heap.handle(i).unwrap())).collect();
+    eprintln!(
+        "REVIEW left {left:?}, open {}, weighed {:?}, outcomes {:?}, passes {:?}, queue {:?}",
+        crate::resource::places_open(host.video_memory()),
+        crate::resource::room_terms(host.video_memory()),
+        HEAP_TEXTURE_SLOTS.each_ref().map(|n| n.load(Ordering::Relaxed)),
+        HEAP_TEXTURE_PASSES.each_ref().map(|n| n.load(Ordering::Relaxed)),
+        HEAP_TEXTURES_QUEUE.each_ref().map(|n| n.load(Ordering::Relaxed)),
     );
     assert_eq!(blocks(), blocks_before, "a block was made");
     assert_eq!(there_now, [true; 2]);
@@ -275,14 +284,14 @@ fn slots_are_served_from_places_and_only_when_asked() {
 #[test]
 #[ignore = "run by its parent, in a process of its own"]
 fn behind_child() {
-    let Some(mut kept) = full(64) else { return };
+    let Some(mut kept) = full(480, 256) else { return };
     let number = |name: &str| -> u32 { std::env::var(name).unwrap().parse().unwrap() };
     let (n, pause) = (number("VICTORY_REVIEW_SLOTS"), number("VICTORY_REVIEW_PAUSE"));
     const SMALL: u32 = 40;
     let heap = test_heap(n + SMALL);
     let slots = heap.host().unwrap();
     let passes = Passes::new();
-    const WIDE: u32 = 3328;
+    const WIDE: u32 = 320;
     let wide = memory(bytes(WIDE));
     for i in 0..n / 2 {
         show(heap, i, wide, WIDE);
@@ -302,7 +311,7 @@ fn behind_child() {
         count += 1;
         took += one;
         longest = longest.max(one);
-        if freed.elapsed() > Duration::from_millis(400) && kept.len() > 40 {
+        if freed.elapsed() > Duration::from_millis(400) && kept.len() > 300 {
             freed = Instant::now();
             kept.pop();
         }

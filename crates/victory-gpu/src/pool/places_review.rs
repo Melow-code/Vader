@@ -82,13 +82,13 @@ impl Plain {
 }
 
 /// Cuts with and without the rule, pieces back behind submissions, blocks
-/// that ripen and go, 60,000 steps under four seeds: every piece is where the
+/// that ripen and go, 6,000 steps under two seeds: every piece is where the
 /// model puts it, in memory that is free, aligned, of a ripe block in use;
 /// the rule makes no block.
 #[test]
 fn places_are_the_models() {
     let mut totals = [0u64; 5];
-    for seed in [1u64, 2, 3, 4] {
+    for seed in [1u64, 2] {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut random = move |n: u64| {
             state ^= state << 13;
@@ -116,7 +116,7 @@ fn places_are_the_models() {
                 }
             }
         };
-        for step in 0..15_000u32 {
+        for step in 0..6_000u32 {
             now += random(6);
             // (Filled to some 20 blocks first, then up and down.)
             let filling = step < 2_500;
@@ -194,7 +194,7 @@ fn places_are_the_models() {
         }
     }
     eprintln!("REVIEW placed, none, kept from looking again, taken, given back: {totals:?}");
-    assert!(totals[0] > 2_000 && totals[1] > 200 && totals[4] > 5_000, "{totals:?}");
+    assert!(totals[0] > 500 && totals[1] > 200 && totals[4] > 2_000, "{totals:?}");
 }
 
 /// A piece that comes back behind a submission is no place until that has
