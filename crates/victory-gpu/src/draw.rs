@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// 人脸重定位计算 CS_DefragHeap_ComputeRelocations 的调度统计。
 /// Direct dispatches of CS_DefragHeap_ComputeRelocations, the groups they named,
@@ -981,6 +981,22 @@ fn places_news() -> bool {
     }
     let freed = crate::pool::places::freed();
     LAST[1].swap(freed, Ordering::Relaxed) != freed
+}
+
+/// Whether the last pass that looked for places got to the end of the slots
+/// due. Until one has, pieces that come free make none of the held due again:
+/// with more held than the passes of a second get to, those in front came back
+/// each time and the ones behind were never reached (textures that only want
+/// bringing up to date among them).
+static PLACES_THROUGH: AtomicBool = AtomicBool::new(true);
+
+/// Whether a pass that has `parts` times as many slots as it may look for
+/// places looks at slot `index` in turn `turn`: one part of them, another
+/// each turn. (The first of them alone, always the same, would keep those
+/// behind them from places they fit in.)
+fn looks_in_turn(index: u32, turn: u32, parts: u32) -> bool {
+    let mixed = |n: u32| n.wrapping_mul(0x9e37_79b1) >> 12;
+    parts <= 1 || mixed(index) % parts == mixed(turn) % parts
 }
 
 /// [`crate::resource::place_copy`] of the texture view a slot holds.
@@ -3603,10 +3619,12 @@ impl State {
         // are held without looking for one.
         let mut no_place = 0;
         const NO_PLACE_MOST: u32 = 128;
+        static PLACES_TURN: AtomicU32 = AtomicU32::new(0);
+        let turn = PLACES_TURN.load(Ordering::Relaxed);
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
-            if room || (places && places_news()) {
+            if room || (places && PLACES_THROUGH.load(Ordering::Relaxed) && places_news()) {
                 host.texture_slots_room(frame);
             }
             // Slots whose texture's memory the runtime mapped, unmapped or
@@ -3748,7 +3766,13 @@ impl State {
         let mut served = true;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
+        let looked_for_places = places;
+        let parts = (on_time as u32).min(1024).div_ceil(NO_PLACE_MOST);
+        let mut behind = due.len();
+        // (As many as were asked for: there may be more.)
+        let all_due = behind < 4096;
         for ((index, write), knew) in due.into_iter().zip(known) {
+            behind -= 1;
             let at_time = began.elapsed() > span;
             if at_time || SPENT.load(Ordering::Relaxed) >= bytes_at_most {
                 HEAP_TEXTURE_PASSES[if at_time { 6 } else { 7 }].fetch_add(1, Ordering::Relaxed);
@@ -3904,6 +3928,7 @@ impl State {
                 if !has_its_texture
                     && places
                     && no_place < NO_PLACE_MOST
+                    && looks_in_turn(index, turn, parts)
                     && rest(6, || crate::residency::admit_texture_pass(required))
                     && !crate::residency::upload_refused()
                 {
@@ -4241,6 +4266,12 @@ impl State {
         }
         // Told before anything after the loop looks at the queue.
         tells.flush();
+        if looked_for_places {
+            PLACES_THROUGH.store(all_due && behind == 0, Ordering::Relaxed);
+            if parts > 1 {
+                PLACES_TURN.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
