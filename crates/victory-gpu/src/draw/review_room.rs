@@ -344,6 +344,51 @@ fn behind_child() {
     }
 }
 
+/// A slot that lost what it shows after its upload, with nothing to tell of
+/// it, is shown again by a later look at its memory.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn lost_child() {
+    if std::env::var_os(CHILD).is_none() || crate::host::host().is_none() {
+        return;
+    }
+    let heap = test_heap(64);
+    let slots = heap.host().unwrap();
+    let passes = Passes::new();
+    let at = memory(bytes(256));
+    // SAFETY: memory of our own.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 7, bytes(256)) };
+    show(heap, 3, at, 256);
+    let shown = || slots.texture_slot_made_from(3, heap.handle(3).unwrap());
+    let within = |seconds: u64| {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(seconds) && !shown() {
+            passes.run(heap);
+            wait(40);
+        }
+        shown()
+    };
+    assert!(within(10), "never served");
+    // (Not in the second in which its texture counts as made just now.)
+    wait(1200);
+    slots.test_lose(3);
+    assert!(!shown());
+    assert!(within(12), "never shown again");
+    let copy = made_copy(texture_at(at, &words(256)).unwrap()).unwrap();
+    let got = texels(&copy.texture, copy.state.load(Ordering::Relaxed), 256);
+    assert!(got.iter().all(|&b| b == 7));
+    assert_eq!(crate::host::host().unwrap().log_messages(), None, "the debug layer found an error");
+}
+
+#[test]
+fn a_slot_that_lost_its_texture_is_shown_again() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    child("lost_child", &[]);
+    child("lost_child", &[("VICTORY_SHOW_AFTER", "1")]);
+}
+
 /// Slots that fit nowhere do not keep those that fit from being looked at,
 /// in the pass (`NO_PLACE_MOST`) or in the queue (the ones behind when all
 /// are due again every second).

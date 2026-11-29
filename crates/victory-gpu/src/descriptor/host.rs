@@ -399,7 +399,7 @@ fn begun_before(view: &View) -> Option<u64> {
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
-static LATE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// What a texture slot showed before its last write: its record (0: null or
 /// the neutral texture), when (ms), and the submissions begun and finished.
@@ -3546,6 +3546,25 @@ impl HostHeap {
         true
     }
 
+    /// Whether slot `index` is to show the record at `handle` once an upload
+    /// has run, or its list is sent.
+    pub(crate) fn texture_slot_flips(&self, index: u32, handle: u64) -> bool {
+        let (own, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let is = |f: &Flip| (f.heap, f.index, f.key) == (own, index, key);
+        // (In the order a flip goes from the one to the other.)
+        PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| is(&p.flip))
+            || FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(is)
+    }
+
+    /// A slot loses what it shows, with nothing to tell of it (tests).
+    #[cfg(test)]
+    pub(crate) fn test_lose(&self, index: u32) {
+        let _made = self.made.lock(index);
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        self.keep(index, None);
+    }
+
     /// The texture the record at `handle` views waits for room on the card
     /// (for seconds, or for as long as the card is full): slot `index` does
     /// not go on showing another texture of the same description
@@ -3808,6 +3827,11 @@ impl HostHeap {
         }
         let mut flipped = 0;
         let mut late_flipped = 0;
+        // Slots whose record is still the one to show and that could not be
+        // made from it now: queued again below. Nothing else asked for them
+        // (the pass was done with them when it recorded the upload), and
+        // they showed the neutral texture for good.
+        let mut lost: Vec<u32> = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3823,6 +3847,9 @@ impl HostHeap {
             let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                if f.key != 0 && record_key(f.handle) == f.key {
+                    lost.push(f.index);
+                }
                 continue;
             };
             // Its memory went meanwhile: the texture pass finds that.
@@ -3833,6 +3860,7 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    lost.push(f.index);
                     continue;
                 }
             }
@@ -3857,16 +3885,23 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
+                            "slots shown after their texture's upload (VICTORY_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then; {} could not be made then and were queued again",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
-                            LATE[4].load(Relaxed)
+                            LATE[4].load(Relaxed),
+                            LATE[5].load(Relaxed)
                         );
                     }
                 } else {
                     flipped += 1;
                 }
+            } else {
+                lost.push(f.index);
             }
+        }
+        for index in lost {
+            LATE[5].fetch_add(1, Relaxed);
+            self.texture_slot_read_again(index);
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
@@ -7997,6 +8032,45 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// A slot that could not be made from its record when its upload had run
+    /// (its memory was away that moment) is queued again; one written with
+    /// another record since is that write's.
+    #[test]
+    fn a_flip_that_cannot_be_made_is_queued_again() {
+        let (Some(_host), Some(heap)) = (host(), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        // Nothing is mapped there.
+        let at = 0x7feb_0000_0000u64;
+        let record = |at: u64| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[5]) = (98, 4, 5768, 1);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            let mut record = Box::new([0u64; 4]);
+            super::super::record(record.as_mut_ptr() as u64, view);
+            record
+        };
+        let (kept, rewritten) = (record(at), record(at + 0x10_0000));
+        let (mine, theirs) = (kept.as_ptr() as u64, rewritten.as_ptr() as u64);
+        let flip = |index, key| Flip {
+            after: 0,
+            heap: std::ptr::from_ref(&heap) as usize,
+            index,
+            handle: mine,
+            key,
+            late: Some(crate::frame::current()),
+        };
+        assert!(!heap.texture_slot_flips(1, mine));
+        FLIPS.lock().unwrap().extend([flip(1, record_key(mine)), flip(2, record_key(theirs))]);
+        assert!(heap.texture_slot_flips(1, mine) && !heap.texture_slot_flips(3, mine));
+        assert_ne!(record_key(mine), record_key(theirs));
+        heap.texture_slots_flip();
+        assert!(!heap.texture_slot_flips(1, mine));
+        let due: Vec<u32> = heap.texture_slots_due(u64::MAX, 8).0.into_iter().map(|d| d.0).collect();
+        assert_eq!(due, [1]);
     }
 
     /// A slot whose texture waits for room shows no other texture of that

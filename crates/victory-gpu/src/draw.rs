@@ -1019,6 +1019,22 @@ fn looks_in_turn(index: u32, turn: u32, parts: u32) -> bool {
     parts <= 1 || mixed(index) % parts == mixed(turn) % parts
 }
 
+/// Slots a look found not to show the texture they were uploaded for.
+static HEAP_TEXTURES_LOST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the host copy of the placed texture `view` shows was filled from
+/// the bytes its memory holds now.
+fn holds_its_bytes(view: &View) -> bool {
+    let first = match view {
+        View::Placed(false, _, desc) => crate::resource::first_mip(desc),
+        _ => return false,
+    };
+    matches!(
+        crate::descriptor::host::placed_texture(view),
+        Some(View::Shader(resource, _)) if crate::texture::unchanged(resource as This, first)
+    )
+}
+
 /// [`crate::resource::place_copy`] of the texture view a slot holds.
 fn place_slot(held: Option<&View>, scope: &crate::pool::places::Scope) -> crate::resource::PlaceCopy {
     match held {
@@ -3863,7 +3879,33 @@ impl State {
             };
             if let Some((at, len, print, look, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
-                if looked == print {
+                // Its memory is as it was uploaded, and the slot shows
+                // something else, with no flip to come: what was to show it
+                // was lost (its list never sent, the view not made then). It
+                // was passed over at every look, then out of the queue, and
+                // showed the neutral texture, or a stranger's, for good.
+                let shown_not = looked == print
+                    && rest(1, || {
+                        heap.handle(index).is_some_and(|handle| {
+                            !host.texture_slot_made_from(index, handle) && !host.texture_slot_flips(index, handle)
+                        })
+                    });
+                // Its copy holds those bytes: it is shown now. (Else it goes
+                // the whole way again.)
+                let filled = shown_not
+                    && rest(1, || {
+                        heap.handle(index).is_some_and(|handle| {
+                            let held = crate::descriptor::view(handle).is_some_and(|view| holds_its_bytes(&view));
+                            held && host.mirror(index, handle, true).is_some()
+                        })
+                    });
+                if shown_not {
+                    let n = HEAP_TEXTURES_LOST.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::info!(n, slot = index, filled, "a slot passed over as up to date did not show its texture: shown now, or uploaded again");
+                    }
+                }
+                if looked == print && (filled || !shown_not) {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
                     tells.tell(index, write, match looks.next(look, &pace) {
@@ -3872,12 +3914,12 @@ impl State {
                     });
                     continue;
                 }
-                changed = true;
-                if looks.painted_ms > 0 {
+                changed = !shown_not;
+                if changed && looks.painted_ms > 0 {
                     PAINTED_AT.lock().unwrap_or_else(|e| e.into_inner()).note(at);
                 }
-                let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                let n = if changed { HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed) } else { 1 };
+                if changed && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
