@@ -850,6 +850,8 @@ pub(crate) fn sync_line(frames: f64) {
     let [asked, refused] = [0, 1].map(|i| host::DYNAMIC_ASKED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let left = host::DYNAMIC_LEFT.swap(u32::MAX, std::sync::atomic::Ordering::Relaxed);
     if asked > 0 {
+        // (None was given since the last line: every ask was refused.)
+        let left = if left == u32::MAX { "an unknown number of".to_owned() } else { left.to_string() };
         tracing::info!(
             "dynamic descriptor slots: {:.0} asks per frame, {refused} refused since the last line (asked once more after a \
              wait; refused again, the draw is not made); {left} slots free when the fewest were",

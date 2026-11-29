@@ -50,7 +50,9 @@ fn a_direct_mesh_grid_is_legal_or_not_sent() {
         for y in sizes {
             for z in sizes {
                 let total = |d: [u32; 3]| d.into_iter().map(u128::from).product::<u128>();
-                let cut = [x, y, z].map(|n| n.min(65_535));
+                // (The first alone, as the console has it: that many groups.)
+                let asked = if x > 0 && y == 0 && z == 0 { [x, 1, 1] } else { [x, y, z] };
+                let cut = asked.map(|n| n.min(65_535));
                 match direct_mesh_grid([x, y, z]) {
                     Some((d, n)) => {
                         assert_eq!(d, cut);

@@ -5136,7 +5136,7 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, groups: [u32; 3]) {
         self.window = None;
         let grid = direct_mesh_grid(groups);
-        if grid.map(|(dims, _)| dims) != Some(groups) {
+        if grid.map(|(dims, _)| dims) != Some(mesh_groups(groups)) {
             once!(?groups, "mesh dispatch exceeds D3D12 grid limits");
         }
         #[cfg(feature = "diagnostics")]
@@ -6929,11 +6929,21 @@ fn texspk_cap_ms(
     scaled.min(1000)
 }
 
+/// The groups of a mesh dispatch as the host is told: the console's has one
+/// dimension, the first, and with the other two 0 draws that many, as the host
+/// did before all three were passed on.
+fn mesh_groups(groups: [u32; 3]) -> [u32; 3] {
+    match groups {
+        [x, 0, 0] if x > 0 => [x, 1, 1],
+        groups => groups,
+    }
+}
+
 /// Preserve the existing per-axis clamp and check the grid before submitting it.
 fn direct_mesh_grid(groups: [u32; 3]) -> Option<([u32; 3], u32)> {
     // DirectX-Headers d3d12.h. The pinned windows bindings omit this constant.
     const D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID: u64 = 0x3f_ffff;
-    let dims = groups.map(|n| n.min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION));
+    let dims = mesh_groups(groups).map(|n| n.min(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION));
     let [x, y, z] = dims.map(u64::from);
     let total = x * y * z;
     (total <= D3D12_MS_DISPATCH_MAX_THREAD_GROUPS_PER_GRID).then_some((dims, total as u32))
@@ -6965,6 +6975,9 @@ mod tests {
         assert_eq!(direct_mesh_grid([65_536, 1, 1]), Some(([65_535, 1, 1], 65_535)));
         assert_eq!(direct_mesh_grid([4, 0, 2]), Some(([4, 0, 2], 0)));
         assert_eq!(direct_mesh_grid([4, 3, 0]), Some(([4, 3, 0], 0)));
+        assert_eq!(direct_mesh_grid([4, 0, 0]), Some(([4, 1, 1], 4)));
+        assert_eq!(direct_mesh_grid([65_536, 0, 0]), Some(([65_535, 1, 1], 65_535)));
+        assert_eq!(direct_mesh_grid([0, 0, 0]), Some(([0, 0, 0], 0)));
     }
 
     #[test]
