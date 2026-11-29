@@ -520,11 +520,12 @@ fn solid_for(
 ) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => (0, 0),
     };
+    let dimension = if whole_numbers(crate::resource::pc_format(format)) { 0 } else { dimension };
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -559,11 +560,15 @@ fn solid_for(
 /// What a texture whose slot the host cannot make shows (`VICTORY_MISSING_TEXTURE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Missing {
-    /// Unset: the neutral texture for every 2D view, whatever its format.
+    /// `neutral`: the neutral texture for every 2D view but whole numbers
+    /// (Neo's main).
     Neutral,
     /// `zeros`: a null view, a black surface.
     Zeros,
-    /// `grey`: the neutral texture for colours alone, zeros for the rest.
+    /// Unset, or `grey`: the neutral texture for colours alone, zeros for
+    /// the rest. (Neutral is what albedo and YCoCg or BC5 blocks want. Depth
+    /// 0.5 is a wall halfway, a mask of 0.5 half a lamp, light of 0.5 grey
+    /// fog, where zeros are none of them.)
     Grey,
     /// `magenta`: to see which surfaces are such; zeros for the rest.
     Magenta,
@@ -572,9 +577,9 @@ enum Missing {
 fn parse_missing(set: &str) -> Missing {
     match set.trim() {
         "zeros" => Missing::Zeros,
-        "grey" => Missing::Grey,
+        "neutral" => Missing::Neutral,
         "magenta" => Missing::Magenta,
-        _ => Missing::Neutral,
+        _ => Missing::Grey,
     }
 }
 
@@ -582,7 +587,7 @@ fn missing() -> Missing {
     static SET: std::sync::OnceLock<Missing> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
         let set = parse_missing(&std::env::var("VICTORY_MISSING_TEXTURE").unwrap_or_default());
-        if set != Missing::Neutral {
+        if set != Missing::Grey {
             tracing::info!(?set, "what textures that are not there show (VICTORY_MISSING_TEXTURE)");
         }
         set
@@ -592,9 +597,21 @@ fn missing() -> Missing {
 /// Whether a colour may stand in for a texture of the DXGI format `format`:
 /// the 8-bit colours (R8G8B8A8, B8G8R8A8) and BC1, 2, 3, 5 and 7. Not
 /// whole numbers (a table of indices), depth, single channels (a mask: grey
-/// would be half a lamp) or light (BC6H, floats).
+/// would be half a lamp) or light (BC6H, floats). Not BC5_SNORM (84): a flat
+/// normal is zeros there.
 fn colour_format(format: u32) -> bool {
-    matches!(format, 27..=29 | 70..=78 | 82..=84 | 87 | 90 | 91 | 97..=99)
+    matches!(format, 27..=29 | 70..=78 | 82 | 83 | 87 | 90 | 91 | 97..=99)
+}
+
+/// Whether views of the DXGI format `format` read whole numbers: the neutral
+/// texture, whose view is R8G8B8A8_UNORM, is not for shaders that declare
+/// those (D3D12 leaves what they read undefined; an index out of a texture of
+/// floats is past every table).
+fn whole_numbers(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64
+    )
 }
 
 /// Whether [`missing_for`] gives the texture `view` names a colour: one the
@@ -613,7 +630,7 @@ fn missing_colour(view: &View) -> bool {
 /// make now, as `VICTORY_MISSING_TEXTURE` says.
 ///
 /// The neutral stand-in for null slots is Eduardo Oliveira's
-/// (trustno1-coder/VIctory-NVIDIA c9c53541, on for every 2D view).
+/// (trustno1-coder/VIctory-NVIDIA c9c53541, there for every 2D view).
 fn missing_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     missing_as(missing(), view, at)
 }
@@ -6666,23 +6683,60 @@ mod tests {
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
     }
 
-    /// Null slots show the neutral texture unless asked, and with the switch
-    /// a colour only for what is one.
+    /// Null slots show the neutral texture for colours alone, unless asked.
     #[test]
-    fn a_missing_texture_is_neutral_unless_asked() {
-        assert_eq!(parse_missing(""), Missing::Neutral);
-        assert_eq!(parse_missing("0"), Missing::Neutral);
+    fn a_missing_colour_is_neutral_and_the_rest_zeros_unless_asked() {
+        assert_eq!(parse_missing(""), Missing::Grey);
+        assert_eq!(parse_missing("0"), Missing::Grey);
+        assert_eq!(parse_missing("neutral"), Missing::Neutral);
         assert_eq!(parse_missing("zeros"), Missing::Zeros);
         assert_eq!(parse_missing("grey"), Missing::Grey);
         assert_eq!(parse_missing(" magenta "), Missing::Magenta);
         // BC1, BC3, BC5, BC7 with their sRGB forms; R8G8B8A8.
-        for format in [27, 28, 29, 71, 72, 77, 78, 83, 84, 87, 91, 98, 99] {
+        for format in [27, 28, 29, 71, 72, 77, 78, 83, 87, 91, 98, 99] {
             assert!(colour_format(format), "{format}");
         }
         // R32G32B32A32_FLOAT, R8G8B8A8_UINT, R16_UINT, D32, R8, BC4, BC6H.
-        for format in [2, 30, 57, 40, 61, 80, 95] {
+        for format in [2, 30, 57, 40, 61, 80, 84, 95] {
             assert!(!colour_format(format), "{format}");
         }
+        for format in 0..132 {
+            assert!(!(whole_numbers(format) && colour_format(format)), "{format}");
+        }
+    }
+
+    /// The default and every caller of the neutral texture (a slot that waits
+    /// for its upload too): a view of whole numbers, of depth or of a mask is
+    /// not given half.
+    #[test]
+    fn views_that_are_no_colours_are_not_given_half() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let texture = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let view = |format: u32| {
+            let mut d = [0u32; 16];
+            (d[0], d[1], d[2], d[5]) = (format, 4, 5768, 1);
+            View::Placed(false, texture, d)
+        };
+        let default = parse_missing("");
+        // R32_UINT, R16_UINT, R8G8B8A8_UINT, R24G8's stencil, R32_SINT.
+        for format in [42, 57, 30, 47, 43] {
+            for set in [default, Missing::Neutral, Missing::Magenta] {
+                assert!(missing_as(set, &view(format), heap.cpu(0)).is_none(), "{format} {set:?}");
+            }
+            assert!(neutral_for(&view(format), heap.cpu(0)).is_none(), "{format}, waiting for its upload");
+        }
+        // Depth as a shader reads it (R32_FLOAT, R16_UNORM, 24 bits), BC4, R8, BC6H, BC5_SNORM.
+        for format in [41, 56, 46, 80, 61, 95, 84] {
+            assert!(missing_as(default, &view(format), heap.cpu(0)).is_none(), "{format}");
+            assert!(missing_as(Missing::Neutral, &view(format), heap.cpu(0)).is_some(), "{format}: Neo's form");
+        }
+        for format in [28, 29, 71, 77, 83, 98, 99] {
+            assert!(missing_as(default, &view(format), heap.cpu(0)).is_some(), "{format}: a colour");
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// Against a plain model of the rule, over views packed at random: a view

@@ -7,7 +7,7 @@ const WHITE: [u32; 7] = [
     0x7E00_02F2, 0x7E02_02F2, 0x7E04_02F2, 0x7E06_02F2, 0xF800_180F, 0x0302_0100, 0xBF81_0000,
 ];
 
-fn white() -> Result<HostShader, ShaderError> {
+pub(super) fn white() -> Result<HostShader, ShaderError> {
     let out = SigElement {
         name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0,
         row: Some(0), col: 0, cols: 4, usage: 15, half: false,
@@ -24,7 +24,7 @@ fn white() -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
-fn asks(s: &HostShader) -> bool {
+pub(super) fn asks(s: &HostShader) -> bool {
     s.user_data.iter().any(|u| u.root == RootType::Other(USER_PIXEL_MASK))
 }
 

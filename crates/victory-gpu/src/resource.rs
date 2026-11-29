@@ -2323,7 +2323,7 @@ pub(crate) fn targets_room_kept() -> u64 {
         .saturating_sub(KINDS[1].load(Relaxed))
         .saturating_add(crate::alias_rt::allocated_bytes());
     // The most the targets have held this run: what the room is sized by
-    // (`targets_kept_from_peak`), unless the switch above set it flat.
+    // (`targets_kept_from_peak`) if asked.
     static PEAK: AtomicU64 = AtomicU64::new(0);
     let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
     // The targets' bytes at their last change of 64 MiB or more, and when
@@ -2334,18 +2334,55 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    // From half of the reserve on; `VICTORY_CARD_ROOM_FOR_TARGETS_HALF=0`: sized by
-    // the peak, which lets the textures have the room of a world's targets
-    // before it makes them.
-    static HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *HALF.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_HALF").is_none_or(|v| v != "0")) {
-        return targets_kept_from(most, most / 2, targets, now.saturating_sub(since), settle);
+    static RULE: std::sync::OnceLock<TargetsRule> = std::sync::OnceLock::new();
+    let rule = *RULE.get_or_init(|| TargetsRule::asked(|name| std::env::var(name).ok()));
+    rule.kept(most, targets, peak, now.saturating_sub(since), settle)
+}
+
+/// When [`targets_room_kept`] gives the targets' reserve back.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetsRule {
+    /// Once they hold a quarter of it and rest ([`targets_kept`]). The
+    /// default: what they hold before the world (652 MB at 1440p) lies under
+    /// the 768 MB, what a world makes of them from 1080p up (1,402 MB at
+    /// 1706x960, 2.1 to 3.1 GB at 1440p, 2,571 to 2,888 MB in the logs of
+    /// 2026-11-29) over it. Textures get the rest of the reserve 20 s later,
+    /// but not the room of a world that is still to come.
+    Quarter,
+    /// Once they hold half of it (`VICTORY_CARD_ROOM_FOR_TARGETS_HALF=1`): a
+    /// world whose targets rest between the two (1,402 MB) never gives it back,
+    /// and 53,235 first uploads were refused in five seconds.
+    Half,
+    /// Sized by the peak ([`targets_kept_from_peak`],
+    /// `VICTORY_CARD_ROOM_FOR_TARGETS_PEAK=1`): for a world of less than the
+    /// quarter (720p, 390 MB). On a larger one the textures are given all but
+    /// 325 MB of the world's room while it loads.
+    Peak,
+}
+
+#[cfg(any(windows, test))]
+impl TargetsRule {
+    /// What the switches, read by `var`, ask for. (With the reserve's size
+    /// set by hand the peak does not count, as in Neo's main.)
+    fn asked(var: impl Fn(&str) -> Option<String>) -> TargetsRule {
+        let on = |name| var(name).is_some_and(|v| v.trim() == "1");
+        if on("VICTORY_CARD_ROOM_FOR_TARGETS_HALF") {
+            TargetsRule::Half
+        } else if on("VICTORY_CARD_ROOM_FOR_TARGETS_PEAK") && var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_none() {
+            TargetsRule::Peak
+        } else {
+            TargetsRule::Quarter
+        }
     }
-    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return targets_kept(most, targets, now.saturating_sub(since), settle);
+
+    fn kept(self, most: u64, targets: u64, peak: u64, still_ms: u64, settle: u64) -> u64 {
+        match self {
+            TargetsRule::Quarter => targets_kept(most, targets, still_ms, settle),
+            TargetsRule::Half => targets_kept_from(most, most / 2, targets, still_ms, settle),
+            TargetsRule::Peak => targets_kept_from_peak(most, targets, peak),
+        }
     }
-    targets_kept_from_peak(most, targets, peak)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2392,7 +2429,7 @@ fn targets_kept_from(most: u64, floor: u64, targets: u64, still_ms: u64, settle:
     }
 }
 
-/// What [`targets_room_kept`] keeps of `most` without the flat switch: half
+/// What [`TargetsRule::Peak`] keeps of `most`: half
 /// as much again as the targets have held at their most (`peak`), and at
 /// least 256 MiB, never more than `most`.
 ///
@@ -6424,6 +6461,58 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+    }
+
+    /// What textures are left on the player's card (11 GB, a budget of 10,019
+    /// MB, a line of 8,995 with the faces' headroom) by the default, at every
+    /// size of a world: never less than half of the card once the targets
+    /// rest, and before the world never so much that its targets (2,900 MB)
+    /// and the title's buffer copies (762 MB of the 1,024 kept) would not fit.
+    #[test]
+    fn the_targets_default_starves_no_texture_and_leaves_the_world_its_room() {
+        const MIB: u64 = 1 << 20;
+        let (most, budget) = (3072 * MIB, 10_019 * MIB);
+        let line = line_for(budget) - 256 * MIB;
+        let rule = TargetsRule::asked(|_| None);
+        let settle = 20_000;
+        // A model of the queue: it fills the card up to its line.
+        let textures = |rule: TargetsRule, targets: u64, peak: u64, still| {
+            line - 1024 * MIB - rule.kept(most, targets, peak, still, settle) - targets
+        };
+        // 1080p to 1440p, the sizes measured (and 877: 390 MB of 720p times 2.25).
+        for world in [877, 1185, 1402, 1450, 1536, 2083, 2571, 2888, 3100] {
+            let world = world * MIB;
+            assert_eq!(rule.kept(most, world, world, settle, settle), 0, "{} MB at rest", world / MIB);
+            assert!(textures(rule, world, world, settle) >= budget * 45 / 100, "{}", world / MIB);
+        }
+        // Half of it: 1,670 MB for nothing, for the run.
+        assert_eq!(TargetsRule::Half.kept(most, 1402 * MIB, 1402 * MIB, 600_000, settle), 1670 * MIB);
+        // Before the world, however long the menu and the load take.
+        for (world, buffers) in [(2352, 762), (2900, 762), (3072, 762)] {
+            let before = textures(rule, 652 * MIB, 652 * MIB, 300_000);
+            assert!(before + (world + buffers) * MIB <= budget, "{world}");
+        }
+        let peak = textures(TargetsRule::Peak, 652 * MIB, 652 * MIB, 300_000);
+        assert!(peak + (2900 + 762) * MIB > budget, "the peak's form leaves the world's room to the textures");
+        // Growing by 64 MiB brings the reserve back for a new scene.
+        let (last, since) = targets_seen(1402 * MIB, 0, 1466 * MIB, 90_000);
+        assert_eq!((last, since), (1466 * MIB, 90_000));
+        assert_eq!(rule.kept(most, last, last, 0, settle), 1606 * MIB);
+    }
+
+    #[test]
+    fn the_targets_rule_is_the_quarter_unless_asked() {
+        let asked = |set: &[(&str, &str)]| {
+            TargetsRule::asked(|name| {
+                set.iter().find(|(n, _)| name == format!("VICTORY_CARD_ROOM_FOR_TARGETS_{n}")).map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(asked(&[]), TargetsRule::Quarter);
+        assert_eq!(asked(&[("MB", "2048")]), TargetsRule::Quarter);
+        assert_eq!(asked(&[("HALF", "0"), ("PEAK", "0")]), TargetsRule::Quarter);
+        assert_eq!(asked(&[("HALF", "1")]), TargetsRule::Half);
+        assert_eq!(asked(&[("PEAK", "1")]), TargetsRule::Peak);
+        assert_eq!(asked(&[("PEAK", "1"), ("MB", "2048")]), TargetsRule::Quarter);
     }
 
     /// The room kept for render targets follows the most they have held,
