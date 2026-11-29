@@ -1646,6 +1646,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 #[cfg(test)]
 mod tests {
     mod review_base;
+    mod review_base2;
     mod review_geom;
     mod review_mem;
     use super::bitcode::Attr;

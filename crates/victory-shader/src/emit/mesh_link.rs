@@ -74,6 +74,9 @@ thread_local! {
     static INPUTS: std::cell::RefCell<Option<Vec<SigElement>>> = const { std::cell::RefCell::new(None) };
 }
 fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader, ShaderError> {
+    scoped(inputs, || super::translate(source))
+}
+pub(super) fn scoped<T>(inputs: Vec<SigElement>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Vec<SigElement>>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -81,7 +84,7 @@ fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader
         }
     }
     let _restore = Restore(INPUTS.replace(Some(inputs)));
-    super::translate(source)
+    f()
 }
 
 /// Remove unread generic inputs and narrow the remaining declarations to their
