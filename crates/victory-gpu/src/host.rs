@@ -14005,32 +14005,40 @@ mod present_lock_tests {
     #[test]
     fn a_refused_composer_shows_the_base_plane_and_lets_the_lock_go() {
         const CHILD: &str = "VICTORY_TEST_PRESENT_LOCK_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // As it is, and with presents sent ahead; with the debug layer
-            // in diagnostics builds, where there is one.
-            for late in ["0", "3"] {
+        let Ok(place) = std::env::var(CHILD) else {
+            // Each place by itself, then all of them, with presents waited
+            // for and sent ahead; with the debug layer where there is one.
+            let mut bad = Vec::new();
+            for (place, late) in [("1", "0"), ("2", "0"), ("3", "0"), ("all", "0"), ("1", "3"), ("2", "3"), ("3", "3"), ("all", "3")] {
+                eprintln!("present-lock: == place {place}, VICTORY_LATE_WAIT={late}");
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["a_refused_composer_shows_the_base_plane_and_lets_the_lock_go", "--nocapture", "--test-threads=1"])
-                    .env(CHILD, "1")
+                    .env(CHILD, place)
                     .env("VICTORY_LATE_WAIT", late)
                     .env("VICTORY_D3D12_DEBUG", "1")
                     .spawn()
                     .unwrap();
-                let until = Instant::now() + Duration::from_secs(90);
-                let status = loop {
+                let until = Instant::now() + Duration::from_secs(40);
+                loop {
                     if let Some(status) = child.try_wait().unwrap() {
-                        break status;
+                        if !status.success() {
+                            bad.push((place, late, "failed"));
+                        }
+                        break;
                     }
                     if Instant::now() > until {
                         let _ = child.kill();
-                        panic!("the present never came back: it waits for its own lock");
+                        let _ = child.wait();
+                        bad.push((place, late, "never came back: it waits for its own lock"));
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
-                };
-                assert!(status.success(), "{status:?}");
+                }
             }
+            assert!(bad.is_empty(), "{bad:#?}");
             return;
-        }
+        };
+        let on = |n: &str| place == n || place == "all";
         let Some(host) = host() else {
             panic!("present-lock: no device");
         };
@@ -14096,9 +14104,14 @@ mod present_lock_tests {
         for (name, base, format) in
             [("8", &eight, DXGI_FORMAT_R8G8B8A8_UNORM), ("10", &ten, DXGI_FORMAT_R10G10B10A2_UNORM)]
         {
+            if !on("1") && !on("3") {
+                continue;
+            }
+            // The base alone first: a chain of another format lets the composer go.
+            assert!(host.present(base, 0, 0).is_some());
             // Not made (the first place).
-            refuse::MAKE.set(u32::MAX);
-            for _ in 0..4 {
+            refuse::MAKE.set(if on("1") { u32::MAX } else { 0 });
+            for _ in 0..if on("1") { 4 } else { 0 } {
                 assert!(present(base).is_some());
                 assert_eq!(shown(host), base_red(format), "the base plane");
                 assert_eq!(look(&format!("{name}: not made")), (format, false, look("again").2));
@@ -14107,7 +14120,7 @@ mod present_lock_tests {
             // no list is lost each time.
             refuse::MAKE.set(0);
             refuse::RECORD.set(u32::MAX);
-            for _ in 0..8 {
+            for _ in 0..if on("3") { 8 } else { 0 } {
                 assert!(present(base).is_some());
                 let (now, composer, lists) = look(&format!("{name}: not recorded"));
                 assert_eq!((now, composer), (format, format == DXGI_FORMAT_R8G8B8A8_UNORM));
@@ -14123,6 +14136,7 @@ mod present_lock_tests {
             }
             settle_now(WHY_SYNC);
         }
+        if on("2") {
         // Made again after the chain is (the second place): made while the
         // chain still has the base's ten bits, let go at the resize, refused.
         assert!(host.present(&ten, 0, 100).is_some());
@@ -14133,6 +14147,16 @@ mod present_lock_tests {
         assert_eq!(refuse::MAKE.get(), 0, "the second place was reached");
         look("not made after the resize");
         assert_eq!(shown(host), base_red(DXGI_FORMAT_R10G10B10A2_UNORM));
+        }
+        if on("3") {
+            // With flights in the air (nothing is settled between).
+            for i in 0..40 {
+                refuse::RECORD.set(i % 2);
+                assert!(present(&eight).is_some());
+                assert_eq!(refuse::RECORD.get(), 0);
+            }
+            assert_eq!(shown(host), base_red(DXGI_FORMAT_R8G8B8A8_UNORM));
+            assert!(look("refused every other time").2 <= 16);
         // Another size with the composer there, not recorded.
         refuse::RECORD.set(1);
         assert!(present(&larger).is_some());
@@ -14140,6 +14164,7 @@ mod present_lock_tests {
         assert_eq!(shown(host), base_red(DXGI_FORMAT_R8G8B8A8_UNORM));
         assert!(present(&larger).is_some());
         assert!(look("larger, composed").1);
+        }
         settle_now(WHY_SYNC);
         host.drop_presenter();
         eprintln!("present-lock: presents {}, resizes refused {}", SHOWN.load(Ordering::Relaxed), HELD.load(Ordering::Relaxed));
