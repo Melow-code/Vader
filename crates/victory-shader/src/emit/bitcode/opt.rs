@@ -46,7 +46,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
 
@@ -461,6 +461,9 @@ impl Module {
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             for _ in 0..4 {
                 let mut changed = false;
+                if passes & FOLD != 0 {
+                    changed |= self.bool_selects();
+                }
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
                     changed |= self.merge(passes);
                 }
@@ -478,6 +481,53 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Writes every `select` of booleans with a constant arm as the `and` or `or` it is, with a
+    /// `not` where the condition stands for the other arm. Not an optimisation: NVIDIA's compiler
+    /// (driver 621.40 on an RTX 2080 Ti) gives wrong values for `select c, x, true` and
+    /// `select c, false, x` among other boolean operations, also as integers compared with 0.
+    /// dxc's optimised code has none of them (`-O3` writes the `and` and `or`, `-O0` the select), so
+    /// games hardly show the driver the form. Returns whether there was one.
+    pub(crate) fn bool_selects(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let mut nots: HashMap<V, V> = HashMap::new();
+            for i in std::mem::take(&mut self.blocks[b].body) {
+                if let Op::Select(c, t, f) = self.insts[i as usize].op
+                    && self.int_bits(self.insts[i as usize].ty) == Some(1)
+                {
+                    let arm = |v| self.int_k(v).map(|(_, k)| k != 0);
+                    let (op, not, x) = match (arm(t), arm(f)) {
+                        (Some(true), _) => (Bin::Or, false, f),
+                        (_, Some(false)) => (Bin::And, false, t),
+                        (Some(false), _) => (Bin::And, true, f),
+                        (_, Some(true)) => (Bin::Or, true, t),
+                        (None, None) => {
+                            self.blocks[b].body.push(i);
+                            continue;
+                        }
+                    };
+                    let c = if !not {
+                        c
+                    } else if let Some(&n) = nots.get(&c) {
+                        n
+                    } else {
+                        // (not `push`: a block that meets closed leads on to another)
+                        let n = self.insts.len() as u32;
+                        let (ty, yes) = (self.type_of(c), self.bool(true));
+                        self.insts.push(Inst { ty, op: Op::Bin(Bin::Xor, c, yes) });
+                        self.blocks[b].body.push(n);
+                        nots.insert(c, V::Inst(n));
+                        V::Inst(n)
+                    };
+                    self.insts[i as usize].op = Op::Bin(op, c, x);
+                    changed = true;
+                }
+                self.blocks[b].body.push(i);
+            }
+        }
+        changed
     }
 
     /// Per function: what a call of it does.
@@ -3856,6 +3906,74 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    /// Boolean selects with a constant arm, which [`Module::bool_selects`] leaves none of.
+    fn constant_arms(m: &Module) -> usize {
+        let one = |&&i: &&u32| match m.insts[i as usize].op {
+            Op::Select(_, t, f) if m.int_bits(m.insts[i as usize].ty) == Some(1) => {
+                m.int_k(t).is_some() || m.int_k(f).is_some()
+            }
+            _ => false,
+        };
+        m.blocks.iter().flat_map(|b| &b.body).filter(one).count()
+    }
+
+    /// Each form, and the same one twice: `and` and `or`, of the same value for every condition
+    /// and arm, whichever passes run; one `not` for a condition, and none without such a select.
+    #[test]
+    fn a_boolean_select_with_a_constant_arm_is_an_and_or_an_or() {
+        let program = |consts: bool| {
+            let Kit { mut m, b, reads, writes, .. } = kit();
+            let i32t = m.int(32);
+            let k0 = m.i32(0);
+            let reg = |m: &mut Module, n: u32| {
+                let k = m.i32(n);
+                let x = m.call(b, reads, vec![k, k]);
+                m.cmp(b, pred::IUGT, x, k0)
+            };
+            let (c, x, y) = (reg(&mut m, 1), reg(&mut m, 2), reg(&mut m, 3));
+            let mut seen = vec![m.select(b, c, x, y)];
+            if consts {
+                let (yes, no) = (m.bool(true), m.bool(false));
+                // (as the 2080 Ti gets wrong: an arm of another select)
+                for (t, f) in [(x, yes), (no, x), (yes, x), (x, no), (no, y), (y, yes)] {
+                    let inner = m.select(b, c, t, f);
+                    seen.push(inner);
+                    seen.push(m.select(b, y, inner, x));
+                }
+            }
+            for (n, v) in seen.into_iter().enumerate() {
+                let at = m.i32(n as u32);
+                let v = m.cast(b, Cast::ZExt, v, i32t);
+                m.call(b, writes, vec![at, v]);
+            }
+            m.terminate(b, Term::Ret);
+            m
+        };
+        let inputs: Vec<Vec<u32>> = (0..8u32).map(|n| vec![0, n & 1, n >> 1 & 1, n >> 2, 0, 0, 0]).collect();
+        let want: Vec<_> = inputs.iter().map(|i| run(&program(true), i)).collect();
+        assert_eq!(constant_arms(&program(true)), 6);
+        let mut m = program(true);
+        assert!(m.bool_selects());
+        assert!(!m.bool_selects());
+        let nots = m.insts.iter().filter(|i| matches!(i.op, Op::Bin(Bin::Xor, ..))).count();
+        assert_eq!(nots, 1);
+        m.write();
+        assert_eq!(inputs.iter().map(|i| run(&m, i)).collect::<Vec<_>>(), want);
+        for passes in [DEAD, FOLD, FOLD | REUSE | DEAD, DEFAULT, ALL] {
+            let mut m = program(true);
+            m.optimise(passes);
+            assert!(passes & FOLD == 0 || constant_arms(&m) == 0, "passes {passes}");
+            m.bool_selects();
+            assert_eq!(constant_arms(&m), 0, "passes {passes}");
+            m.write();
+            assert_eq!(inputs.iter().map(|i| run(&m, i)).collect::<Vec<_>>(), want, "passes {passes}");
+        }
+        // without one, not a byte more
+        let mut m = program(false);
+        assert!(!m.bool_selects());
+        assert!(m.write() == program(false).write());
     }
 
     #[test]

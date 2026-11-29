@@ -708,6 +708,8 @@ impl Shader {
                 }
             }
         }
+        // (whichever passes ran)
+        self.m.bool_selects();
         // The marks ([`feedback_slot`]) make a pixel program a writer of an
         // unordered view, which the host then tests for depth and stencil
         // only after it has run, for every pixel. The early test is asked

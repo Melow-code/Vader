@@ -243,3 +243,43 @@ fn the_title_path_is_the_same_twice() {
         assert!(a != Err("PANIC".to_string()), "seed {seed}");
     }
 }
+
+/// Programs an RTX 2080 Ti (driver 621.40) gave other values for than the console, seed 120 at its
+/// least first, while an RTX 3070 (610.88) gave the console's: a boolean select with a constant
+/// arm, behind `s_cbranch_scc` on "some lane" of a mask operation on a join of masks.
+#[test]
+fn masks_chosen_by_a_test_are_the_consoles_on_every_card() {
+    let list = [
+        I::Br("s_cbranch_scc1", 4),
+        I::CSel64 { d: 20, a: M::R(106), b: M::R(22) },
+        I::Label(4),
+        I::M2 { op: 2, d: 22, a: M::R(20), b: M::K(48) },
+        I::Br("s_cbranch_scc1", 10),
+        I::Cmp { gt: true, dst: 106, s: 0, v: 2 },
+        I::Label(10),
+    ];
+    let mut ks: Vec<[u32; 4]> = KS.to_vec();
+    ks.extend([[0, 33, 42, 40], [33, 0, 42, 40], [0, 0, 1, 64]]);
+    run(&list, 64, &ks);
+    run(&list, 128, &ks);
+    let seeds = [
+        120, 261, 345, 467, 478, 661, 794, 832, 952, 1057, 1120, 1155, 1205, 1310, 1349, 1382, 1470, 1553, 1588,
+        1625, 1647, 1676, 1761, 1792, 1967,
+    ];
+    for seed in seeds {
+        let (list, threads, ks) = program(seed);
+        run(&list, threads, &ks);
+    }
+    // of `random_carries_masks_and_partial_writes_are_the_consoles`
+    for seed in [223, 287, 376, 593] {
+        let (list, threads, ks) = super::program(seed);
+        run(&list, threads, &ks);
+    }
+    // the same without the clean-up, where these were wrong too
+    super::super::with_shader_opt(0, || {
+        for seed in [261, 467, 478, 832, 1310, 1349, 1382, 1588, 1676, 1792] {
+            let (list, threads, ks) = program(seed);
+            run(&list, threads, &ks);
+        }
+    });
+}
