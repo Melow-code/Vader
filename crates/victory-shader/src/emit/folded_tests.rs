@@ -1188,3 +1188,37 @@ fn a_join_of_masks_only_a_late_ballot_reads_has_its_values() {
         [t + 1, t + 2, t.min(32), t + 4 + v4, s12, 2]
     });
 }
+
+/// A test of EXEC behind a label: a jump comes there with EXEC as a run left it (one half's
+/// lanes), the code above the label leaves it whole. The two must not be taken for one another.
+#[test]
+fn a_skip_on_exec_behind_a_label_tests_both_halves() {
+    let mut c = first_four();
+    c.vopc("v_cmpx_gt_u32", sgpr(1), 0); // lanes t < s1: the upper half may be empty
+    c.a.sopc("s_cmp_eq_u32", sgpr(0), int(7));
+    c.vop2("v_add_nc_u32", 1, int(5), 1); // a run before the branch, SCC live across it
+    c.branch("s_cbranch_scc1", "over");
+    c.a.sop1("s_mov_b32", 12, int(9));
+    c.a.sop1("s_not_b32", 13, sgpr(13));
+    c.label("over");
+    c.branch("s_cbranch_execz", "end");
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.a.sop1("s_mov_b32", 13, int(33));
+    c.label("end");
+    c.a.sop1("s_mov_b64", EXEC, int(-1));
+    check_translated(c, &[[7, 20], [7, 64], [7, 0], [1, 20], [1, 0]], |&[s0, s1], t| {
+        let on = t < s1;
+        [
+            t + 1 + if on { 5 } else { 0 },
+            t + 2 + if on { 40 } else { 0 },
+            t + 3,
+            t + 4,
+            if s0 == 7 { 1 } else { 9 },
+            match (s1 > 0, s0 == 7) {
+                (true, _) => 33,
+                (_, true) => 2,
+                _ => !2,
+            },
+        ]
+    });
+}
