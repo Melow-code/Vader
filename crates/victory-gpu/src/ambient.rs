@@ -1076,6 +1076,45 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+/// In how many frames the diffuse stand-in ran ([`Role::Resolve`]), for the
+/// line every ten seconds.
+#[derive(Default)]
+struct Ran {
+    /// The interval's first frame and when it began (ms).
+    began: Option<(u64, u64)>,
+    last: Option<u64>,
+    frames: u64,
+}
+
+impl Ran {
+    /// It ran in `frame`, at `now` (ms). Every ten seconds: the frames it ran
+    /// in, of how many, since the last line.
+    fn note(&mut self, frame: u64, now: u64) -> Option<(u64, u64)> {
+        let (first, since) = *self.began.get_or_insert((frame, now));
+        let mut said = None;
+        if frame != first && now.saturating_sub(since) >= 10_000 {
+            // (This frame opens the next interval.)
+            said = Some((self.frames, frame.saturating_sub(first)));
+            self.began = Some((frame, now));
+            self.frames = 0;
+            self.last = None;
+        }
+        if self.last != Some(frame) {
+            self.last = Some(frame);
+            self.frames += 1;
+        }
+        said
+    }
+}
+
+fn note_resolve() {
+    static RAN: Mutex<Ran> = Mutex::new(Ran { began: None, last: None, frames: 0 });
+    let said = RAN.lock().unwrap_or_else(|e| e.into_inner()).note(crate::frame::current(), crate::host::now_ms());
+    if let Some((ran, of)) = said {
+        tracing::info!("the stand-in for the indirect light ran in {ran} of the last {of} frames (VICTORY_AMBIENT)");
+    }
+}
+
 /// After a dispatch of the miss program whose tables hold the rays' image
 /// (`views.image`) and no depth of the picture, in `list` with the program's
 /// view heap set ([`bound_asked`]). No point and no normal can be had, so no
@@ -1226,6 +1265,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                note_resolve();
             }
             Role::Reflect => {
                 if let Some(hold) = &pass.hold {
@@ -1423,6 +1463,23 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    /// Frames it was left out of show in the count; a second dispatch in a
+    /// frame does not.
+    #[test]
+    fn frames_it_ran_in_are_counted() {
+        let mut ran = Ran::default();
+        assert_eq!(ran.note(100, 0), None);
+        assert_eq!(ran.note(100, 1), None);
+        assert_eq!(ran.note(101, 70), None);
+        // Not in 102 to 109.
+        assert_eq!(ran.note(110, 10_000), Some((2, 10)));
+        // The next interval begins with that frame, and in every frame.
+        for i in 1..10 {
+            assert_eq!(ran.note(110 + i, 10_000 + i * 1_000), None);
+        }
+        assert_eq!(ran.note(120, 20_000), Some((10, 10)));
     }
 
     #[test]
