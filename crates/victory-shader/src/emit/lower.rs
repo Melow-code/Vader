@@ -10032,6 +10032,11 @@ impl<'a> Lower<'a> {
             return r;
         }
         let mut guard = self.guard(b, i)?;
+        // `v_writelane_b32` ignores EXEC, and a folded program's is whichever half's copies ran
+        // last (the lane it names may be one of the other half's alone).
+        if name == "v_writelane_b32" && FOLDED.get() {
+            guard = None;
+        }
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {

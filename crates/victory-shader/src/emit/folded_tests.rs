@@ -1329,3 +1329,26 @@ fn code_ending_in_the_folds_magic_is_no_folded_program() {
         n.code = code;
     }
 }
+
+/// A lane write where EXEC is partial: the lane named is written, EXEC is not asked.
+#[test]
+fn a_lane_write_does_not_ask_exec() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0); // lanes t < s0: not the upper half's, for some
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.a.vop3("v_writelane_b32", 1, 0, &[sgpr(1), int(5)]);
+    c.a.vop3("v_writelane_b32", 3, 0, &[sgpr(1), sgpr(2)]);
+    c.a.vop3("v_writelane_b32", 1, 0, &[sgpr(1), int(60)]);
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[20, 999, 7], [40, 999, 35], [0, 999, 63]], |&[s0, s1, s2], t| {
+        [
+            if t == 5 || t == 60 { s1 } else { t + 1 },
+            t + 2 + if t < s0 { 40 } else { 0 },
+            if t == s2 { s1 } else { t + 3 },
+            t + 4,
+            1,
+            2,
+        ]
+    });
+}
