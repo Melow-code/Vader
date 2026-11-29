@@ -17,6 +17,12 @@
 //! set. An ask is not a byte: what a draw reads of a window is the shader's
 //! business and not known here.
 //!
+//! Against it, on another card: NotRexed (Project Mandy, docs/findings.md) had
+//! half the windows in card memory the CPU maps and saw no difference (RTX 4060
+//! Ti, 94.1 against 93.4 ms), and lost 9 ms with 345 windows given a side on
+//! the card, whose bytes were then sent up. Both went there as they were made,
+//! not by use; here the windows on the card are no more than before.
+//!
 //! With the switch, once a second, a few windows change places: a window that
 //! is asked for at least twice as often by its size takes the place of the
 //! coldest ones on the card. The copy is not moved: the table of windows lets
