@@ -414,7 +414,12 @@ fn note_before(index: u32, was: u64, by: &'static str) {
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
-    TEXTURE
+    solid(&TEXTURE, [0x80; 4])
+}
+
+/// A 1x1 texture of one colour, made once in `kept`.
+fn solid(kept: &'static std::sync::OnceLock<Option<ID3D12Resource>>, rgba: [u8; 4]) -> Option<&'static ID3D12Resource> {
+    kept
         .get_or_init(|| {
             let host = host()?;
             let device = &host.device;
@@ -422,7 +427,7 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                std::ptr::copy_nonoverlapping(rgba.as_ptr(), data.cast::<u8>(), rgba.len());
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -486,6 +491,15 @@ fn neutral() -> Option<&'static ID3D12Resource> {
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    solid_for(view, at, neutral)
+}
+
+/// [`neutral_for`], of the texture `texture` gives.
+fn solid_for(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    texture: impl Fn() -> Option<&'static ID3D12Resource>,
+) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
     let dimension = match view {
@@ -515,13 +529,87 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
             return None;
         }
     };
-    let (Some(texture), Some(host)) = (neutral(), host()) else {
+    let (Some(texture), Some(host)) = (texture(), host()) else {
         null_for(view, at);
         return None;
     };
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
+}
+
+/// What a texture whose slot the host cannot make shows (`VICTORY_MISSING_TEXTURE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Missing {
+    /// Unset: the neutral texture for every 2D view, whatever its format.
+    Neutral,
+    /// `zeros`: a null view, a black surface.
+    Zeros,
+    /// `grey`: the neutral texture for colours alone, zeros for the rest.
+    Grey,
+    /// `magenta`: to see which surfaces are such; zeros for the rest.
+    Magenta,
+}
+
+fn parse_missing(set: &str) -> Missing {
+    match set.trim() {
+        "zeros" => Missing::Zeros,
+        "grey" => Missing::Grey,
+        "magenta" => Missing::Magenta,
+        _ => Missing::Neutral,
+    }
+}
+
+fn missing() -> Missing {
+    static SET: std::sync::OnceLock<Missing> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = parse_missing(&std::env::var("VICTORY_MISSING_TEXTURE").unwrap_or_default());
+        if set != Missing::Neutral {
+            tracing::info!(?set, "what textures that are not there show (VICTORY_MISSING_TEXTURE)");
+        }
+        set
+    })
+}
+
+/// Whether a colour may stand in for a texture of the DXGI format `format`:
+/// the 8-bit colours (R8G8B8A8, B8G8R8A8) and BC1, 2, 3, 5 and 7. Not
+/// whole numbers (a table of indices), depth, single channels (a mask: grey
+/// would be half a lamp) or light (BC6H, floats).
+fn colour_format(format: u32) -> bool {
+    matches!(format, 27..=29 | 70..=78 | 82..=84 | 87 | 90 | 91 | 97..=99)
+}
+
+/// Whether [`missing_for`] gives the texture `view` names a colour: one the
+/// title fills, described in the view.
+fn missing_colour(view: &View) -> bool {
+    match view {
+        View::Placed(false, resource, desc) => resource[0] != 1 && colour_format(crate::resource::pc_format(desc[0])),
+        View::Shader(r, Some(desc)) => {
+            colour_format(crate::resource::pc_format(desc[0])) && crate::resource::title_fills(*r as crate::object::This)
+        }
+        _ => false,
+    }
+}
+
+/// Makes the descriptor for a slot of `view` at `at` that the host cannot
+/// make now, as `VICTORY_MISSING_TEXTURE` says.
+///
+/// The neutral stand-in for null slots is Eduardo Oliveira's
+/// (trustno1-coder/VIctory-NVIDIA c9c53541, on for every 2D view).
+fn missing_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    static MAGENTA: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    let set = missing();
+    if set == Missing::Neutral {
+        return neutral_for(view, at);
+    }
+    if set == Missing::Zeros || !missing_colour(view) {
+        null_for(view, at);
+        return None;
+    }
+    match set {
+        Missing::Magenta => solid_for(view, at, || solid(&MAGENTA, [0xff, 0, 0xff, 0xff])),
+        _ => neutral_for(view, at),
+    }
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -3648,8 +3736,8 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => missing_for(&view, self.at(index)),
             None => {
                 null_view(self.at(index));
                 None
@@ -3658,7 +3746,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 0);
-        self.keep(index, kept);
+        self.keep(index, stand_in);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -4034,11 +4122,7 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
-        let stand_in = if kept.is_none() {
-            neutral_for(view, self.at(index))
-        } else {
-            None
-        };
+        let stand_in = if kept.is_none() { missing_for(view, self.at(index)) } else { None };
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
@@ -4654,11 +4738,8 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
-            let stand_in = if kept.is_none() && !self.sampler {
-                neutral_for(&view, self.at(index))
-            } else {
-                None
-            };
+            let stand_in =
+                if kept.is_none() && !self.sampler { missing_for(&view, self.at(index)) } else { None };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
@@ -6474,6 +6555,25 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// Null slots show the neutral texture unless asked, and with the switch
+    /// a colour only for what is one.
+    #[test]
+    fn a_missing_texture_is_neutral_unless_asked() {
+        assert_eq!(parse_missing(""), Missing::Neutral);
+        assert_eq!(parse_missing("0"), Missing::Neutral);
+        assert_eq!(parse_missing("zeros"), Missing::Zeros);
+        assert_eq!(parse_missing("grey"), Missing::Grey);
+        assert_eq!(parse_missing(" magenta "), Missing::Magenta);
+        // BC1, BC3, BC5, BC7 with their sRGB forms; R8G8B8A8.
+        for format in [27, 28, 29, 71, 72, 77, 78, 83, 84, 87, 91, 98, 99] {
+            assert!(colour_format(format), "{format}");
+        }
+        // R32G32B32A32_FLOAT, R8G8B8A8_UINT, R16_UINT, D32, R8, BC4, BC6H.
+        for format in [2, 30, 57, 40, 61, 80, 95] {
+            assert!(!colour_format(format), "{format}");
+        }
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.
