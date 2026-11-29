@@ -515,28 +515,38 @@ fn alone(n: &NativeProgram) -> Result<HostShader, String> {
 fn card(s: &HostShader, threads: u32, ks: &[[u32; 4]]) -> Option<Vec<Vec<u32>>> {
     use super::host::{Dispatch, Host, Root, View};
     use super::validator::Validator;
-    if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
-        v.validate(&mut s.dxil.clone()).unwrap_or_else(|e| panic!("INVALID DXIL: {e}"));
+    thread_local! {
+        // (one device for the thread: making one takes longer than a program)
+        static HOST: (Option<Host>, std::cell::RefCell<Option<Validator>>) = (
+            Host::new(false).ok(),
+            std::cell::RefCell::new(Validator::load(Validator::default_path().as_deref()).ok()),
+        );
     }
-    let host = Host::new(false).ok()?;
-    let (root, pso) = host.compute_pipeline(s).expect("a pipeline");
-    Some(
-        ks.iter()
-            .map(|k| {
-                let mut ud = vec![0u32; s.user_data_dwords().max(1) as usize];
-                for u in s.user_data.iter().filter(|u| u.root == RootType::Constants) {
-                    ud[u.index as usize] = k[u.dword as usize];
-                }
-                let views = [View::RawUav(threads * OUT as u32)];
-                let d = Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &[], groups: [1, 1, 1] };
-                let t = std::time::Instant::now();
-                let out = host.dispatch(&root, &pso, &d).expect("the card runs it");
-                let took = t.elapsed();
-                assert!(took.as_millis() < 1000, "{took:?}: nearly a hang");
-                out[0].clone()
-            })
-            .collect(),
-    )
+    HOST.with(|(host, validator)| {
+        if let Some(v) = validator.borrow_mut().as_mut() {
+            v.validate(&mut s.dxil.clone()).unwrap_or_else(|e| panic!("INVALID DXIL: {e}"));
+        }
+        let host = host.as_ref()?;
+        let t = std::time::Instant::now();
+        let (root, pso) = host.compute_pipeline(s).expect("a pipeline");
+        if t.elapsed().as_millis() > 500 {
+            println!("REVIEW pipeline of {} bytes: {:?}", s.dxil.len(), t.elapsed());
+        }
+        let run = |k: &[u32; 4]| {
+            let mut ud = vec![0u32; s.user_data_dwords().max(1) as usize];
+            for u in s.user_data.iter().filter(|u| u.root == RootType::Constants) {
+                ud[u.index as usize] = k[u.dword as usize];
+            }
+            let views = [View::RawUav(threads * OUT as u32)];
+            let d = Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &[], groups: [1, 1, 1] };
+            let t = std::time::Instant::now();
+            let out = host.dispatch(&root, &pso, &d).expect("the card runs it");
+            let took = t.elapsed();
+            assert!(took.as_millis() < 1000, "{took:?}: nearly a hang");
+            out[0].clone()
+        };
+        Some(ks.iter().map(run).collect())
+    })
 }
 #[cfg(not(windows))]
 fn card(_: &HostShader, _: u32, _: &[[u32; 4]]) -> Option<Vec<Vec<u32>>> {
@@ -816,6 +826,9 @@ fn a_program_nothing_takes_is_given_up_soon() {
             let r = f(&nat).map(|s| s.dxil.len());
             (t.elapsed(), r)
         };
+        if let Ok(s) = alone(&nat) {
+            card(&s, 64, &KS[..1]);
+        }
         println!("REVIEW time {what}: before {:?} whole {:?} fold {:?}", time(before), time(whole), time(alone));
     }
 }
