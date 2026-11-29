@@ -2740,11 +2740,12 @@ impl Module {
         writes
     }
 
-    /// A constant table no remaining load reads leaves the module (the
-    /// validator refuses an internal declaration nothing uses). Shared
-    /// memory stays declared whether it is read or not.
+    /// A constant table no remaining load reads, or shared memory nothing
+    /// names any more (loads whose values nothing reads), leaves the module:
+    /// the validator refuses an internal declaration nothing uses.
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        const SHARED: u32 = 3;
+        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none() && g.space != SHARED).collect();
         if used.iter().all(|&u| u) {
             return;
         }
