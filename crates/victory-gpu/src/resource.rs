@@ -3451,7 +3451,13 @@ fn sparsest_covering(
 ///
 /// shortcut: as the sweep's, a thread that took a view of the copy and has
 /// not yet recorded its use is protected by the idle time alone.
-/// Called by the sweep with the table of textures let go; holds it itself.
+///
+/// Called by the sweep with the table of textures let go; holds it itself,
+/// but not while it takes the locks of slots: a thread making a slot
+/// ([`crate::descriptor::host`]'s `mirror`) holds that slot's and takes the
+/// table's when the view names a placed texture not seen before. (The two in
+/// turn: after Eduardo Oliveira's fix in VIctory-NVIDIA, 739f8339.) So a
+/// texture is looked for in the table again before it is touched.
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3512,9 +3518,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    // Held to the end: a texture leaves the table before it is freed, under
-    // this lock (`Drop for Resource`).
+    // A texture leaves the table before it is freed, under this lock (`Drop
+    // for Resource`).
     let all = textures();
+    let tight = crate::pool::tight() && need != u64::MAX;
+    let mut blocks = std::collections::HashMap::new();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
     // Last asked for the marks' whole idle time ago: one made since may not
@@ -3539,12 +3547,16 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             && std::sync::Arc::strong_count(host) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
+            if tight && let Some(block) = crate::pool::block_of(&host.texture) {
+                blocks.insert(at, block);
+            }
             if marked.is_some() && crate::host::long_ago(stamp, crate::feedback::idle_ms(), frames) {
                 old.insert(at);
             }
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
+    drop(all);
     if copies.is_empty() {
         return (0, 0);
     }
@@ -3567,29 +3579,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
-    let chosen = if crate::pool::tight() && need != u64::MAX {
-        let blocks = copies
-            .iter()
-            .filter_map(|&(at, ..)| {
-                // SAFETY: as above (the table is held).
-                let r = unsafe { &*(at as *const Resource) };
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                Some((at, crate::pool::block_of(&made.as_ref()?.0.texture)?))
-            })
-            .collect();
-        sparsest_covering(copies, &blocks, &crate::pool::blocks_held(), need)
-    } else {
-        oldest_covering(copies, need)
-    };
+    let chosen =
+        if tight { sparsest_covering(copies, &blocks, &crate::pool::blocks_held(), need) } else { oldest_covering(copies, need) };
     for at in chosen {
-        // SAFETY: as above (the table is held).
-        let r = unsafe { &*(at as *const Resource) };
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         // (Its slots the queue comes to are parked too, while its memory
         // holds what it does now.)
         let unread = slots[&at].iter().any(|s| s.2);
-        let gone = {
+        let all = textures();
+        let there = all.contains(&at);
+        let gone = there.then(|| {
+            // SAFETY: in the table, which is held.
+            let r = unsafe { &*(at as *const Resource) };
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
@@ -3609,14 +3611,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                     *r.host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner()) =
                         uploaded.map(|(first, print)| crate::feedback_marks::LetGo { frame, first, print });
                 }
+                r.host.gone.store(true, Relaxed);
                 gone
             } else {
                 None
             }
-        };
-        match gone {
+        });
+        drop(all);
+        match gone.flatten() {
             Some((host, _)) => {
-                r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
@@ -3626,14 +3629,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 crate::host::retire(host);
             }
             None => {
-                // Used meanwhile: its slots are made again before the next
+                // Used meanwhile (or freed: what its slots' records name now
+                // is made): its slots are made again before the next
                 // submission.
                 SLOT_EVICT[6].fetch_add(1, Relaxed);
                 crate::descriptor::texture_made(at);
             }
         }
     }
-    drop(all);
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }

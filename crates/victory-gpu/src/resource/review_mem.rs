@@ -414,3 +414,49 @@ fn what_is_streamed_in_before_the_old_copy_goes_is_shown_unread() {
     let (ok, text) = child("resource::review_mem::between_child", &SWITCHES);
     assert!(ok, "{text}");
 }
+
+/// A thread that makes a slot holds that slot's lock and takes the textures'
+/// table's (a view of a placed texture not seen before): eviction of what the
+/// slot shows takes the two apart, or both wait for good.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn order_child() {
+    if !here() {
+        return;
+    }
+    let mut rig = Rig { heaps: Vec::new(), read: vec![1], bake: false };
+    let h = rig.heap();
+    let (a, b) = (Texture::new(1), Texture::new(2));
+    rig.write(h, 1, &a, 0);
+    rig.write(h, 2, &b, 0);
+    rig.until("the first uploads", 400, || rig.shows(h, 1) && rig.shows(h, 2));
+    rig.idle();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if finished.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+            eprintln!("REVIEW: eviction and the making of a slot wait for each other");
+            std::process::exit(3);
+        }
+    });
+    let fresh = Texture::new(3);
+    let at = fresh.at as u64;
+    let held = descriptor::heap(h).host().unwrap().test_hold_slot(2);
+    std::thread::scope(|s| {
+        let evicting = s.spawn(|| slot_evict(Some([100 << 30, 99 << 30, 0, 0]), 1000, 2, 0));
+        // It is at the slot's lock by then.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!evicting.is_finished(), "the slot's lock is held");
+        assert!(texture_at(at, &TEXTURE).is_some());
+        drop(held);
+        assert_eq!(evicting.join().unwrap().0, 1);
+    });
+    assert!(a.has_copy() && !b.has_copy());
+    done.send(()).unwrap();
+    alive();
+}
+
+#[test]
+fn eviction_holds_no_table_at_a_slots_lock() {
+    let (ok, text) = child("resource::review_mem::order_child", &SWITCHES);
+    assert!(ok, "{text}");
+}
