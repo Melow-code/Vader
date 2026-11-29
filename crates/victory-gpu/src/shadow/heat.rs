@@ -54,8 +54,22 @@ pub(super) fn on() -> bool {
     if tests::ON.load(Relaxed) {
         return true;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOW_HEAT"))
+    static FROM: OnceLock<Option<std::time::Instant>> = OnceLock::new();
+    FROM.get_or_init(|| {
+        let after = after(&std::env::var("VICTORY_WINDOW_HEAT").ok()?)?;
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(after))
+    })
+    .is_some_and(|from| std::time::Instant::now() >= from)
+}
+
+/// The switch's value: `0` off, `1` from the start, a larger number from that
+/// many seconds on: the frame lines before and behind that moment, in one
+/// place of the title, are the two sides of one run.
+fn after(value: &str) -> Option<u64> {
+    match value.trim() {
+        "0" => None,
+        value => Some(value.parse().ok().filter(|&n| n > 1).unwrap_or(0)),
+    }
 }
 
 /// What is known of a window.
@@ -405,6 +419,11 @@ mod tests {
 
     fn seen(n: u64, mib: u64, card: bool, heat: u64) -> Seen {
         Seen { key: (n << 32, mib * MIB), card, asks: heat, heat, free: true }
+    }
+
+    #[test]
+    fn the_switch_says_from_when() {
+        assert_eq!(["0", "1", "600", " 30 ", "on"].map(after), [None, Some(0), Some(600), Some(30), Some(0)]);
     }
 
     #[test]
