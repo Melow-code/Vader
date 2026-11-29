@@ -16029,6 +16029,59 @@ mod tests {
         assert!(key(700_000) == key(700_000));
     }
 
+    /// Exactly: the last of the title's slots is read, the limit itself and all
+    /// past it (what memory that is not there reads as among them) are the
+    /// null slot; with no limit nothing is.
+    #[test]
+    fn the_first_index_past_the_titles_slots_is_the_null_one() {
+        use super::super::shader::TEST_TITLE_LIMIT;
+        const LIMIT: u32 = 737_854; // NVIDIA's: 999,999 less 2^18 and one
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0x0200_0000, // s_load_dwordx4 s[8:11], s[4:5], s1
+            0xE030_1000,
+            0x8002_0100, // buffer_load_dword v1, v0, s[8:11], 0 offen
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let lower = |limit, heap, look: fn(&super::super::bitcode::Module)| {
+            let used = vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: heap,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }];
+            INSPECT_OFFSETS.set(Some(look));
+            TEST_TITLE_LIMIT.set(Some(limit));
+            let out = lower_with(&words, vec![root(heap, 0, 0), root(RootType::Constants, 1, 1)], used);
+            TEST_TITLE_LIMIT.set(None);
+            out.unwrap();
+            assert!(INSPECT_OFFSETS.get().is_none());
+        };
+        fn picked(m: &super::super::bitcode::Module, index: u32) -> u32 {
+            let args = m.call_args("dx.op.createHandleFromHeap").next().expect("a pick from the heap").to_vec();
+            m.address_value(args[1], &[0, index << 5]).unwrap_or_else(|| panic!("{:?}", args[1]))
+        }
+        const INDICES: [u32; 7] = [0, 1, LIMIT - 1, LIMIT, LIMIT + 1, 999_998, (1 << 27) - 1];
+        lower(LIMIT, RootType::ResourceHeap, |m| {
+            for index in INDICES {
+                assert_eq!(picked(m, index), index.min(LIMIT), "{index}");
+            }
+        });
+        lower(0, RootType::ResourceHeap, |m| {
+            for index in INDICES {
+                assert_eq!(picked(m, index), index, "{index}, no limit");
+            }
+        });
+    }
+
     /// Tables of 2D textures at s0 and samplers at s1.
     fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
         let range = |kind, user_data, slot| UsedResource {
