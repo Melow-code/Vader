@@ -25,6 +25,9 @@ pub(crate) const SIZE: u64 = 1 << 16;
 /// Kept in store once the first lot is made.
 const KEPT: usize = 1024;
 
+/// Those the CPU maps, with the mirrors in pageable memory.
+const SHARED_FEW: usize = 64;
+
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
 
@@ -47,7 +50,10 @@ static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        // A fraction on a small host: these are L0 buffers, and with under
+        // 24 GiB of RAM the L0 caches of ours add up past the 8 GiB Windows
+        // gives the card (issue #1520). A switch decides as before.
+        crate::memprofile::number_or("VICTORY_BUFFERS_AHEAD", crate::memprofile::keeps().buffers_ahead).min(16384) as usize
     })
 }
 
@@ -131,9 +137,12 @@ fn fill() {
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        // With the mirrors in pageable memory nothing of the title's buffers
+        // takes the ones the CPU maps but a copy with one side.
+        let want_shared = if crate::shadow::CardCpu::private_enabled() { want.min(SHARED_FEW) } else { want };
+        let (more_shared, more_card) = (shared < want_shared, card < want && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want_shared && (card >= want || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
@@ -149,6 +158,15 @@ fn fill() {
                 want = first().min(KEPT);
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
+            continue;
+        }
+        // Under host memory pressure the store fills no further: what is made
+        // sits in L0 whole, and filling it under pressure helped a 16 GB PC's
+        // commit reach its cap in ~95 s of world load (issue #1520). What is
+        // there keeps being served; the loop comes back once the pressure is
+        // gone.
+        if crate::residency::pressured() || crate::residency::critical_commit() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
         }
         if more_shared

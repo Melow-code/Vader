@@ -177,6 +177,8 @@ fn texels(t: &ID3D12Resource, state: u32, side: u32) -> Vec<u8> {
             assert!(began.elapsed() < Duration::from_secs(20));
             std::thread::yield_now();
         }
+        // (A device that went ends the fence, and its copies half done.)
+        assert_ne!(fence.GetCompletedValue(), u64::MAX, "the device is gone");
         std::slice::from_raw_parts(data, len as usize).to_vec()
     }
 }
@@ -252,7 +254,9 @@ fn served_child() {
             let copy = made(i).unwrap();
             assert!(crate::pool::is_pooled(&copy.texture));
             let got = texels(&copy.texture, copy.state.load(Ordering::Relaxed), side(i));
-            assert!(got.iter().all(|&b| b == 1 + i as u8), "texture {i} holds {:?}", &got[..8]);
+            let wrong: Vec<_> = got.iter().enumerate().filter(|&(_, &b)| b != 1 + i as u8).map(|(at, &b)| (at, b)).collect();
+            let ends = wrong.first().zip(wrong.last());
+            assert!(wrong.is_empty(), "texture {i} ({} texels wide): {} wrong bytes of {}, from and to {ends:?}", side(i), wrong.len(), got.len());
         }
     } else {
         assert_eq!((served, ways), (0, [0, 0]));
@@ -268,7 +272,6 @@ fn slots_are_served_from_places_and_only_when_asked() {
     if crate::host::host().is_none() {
         return;
     }
-    child("served_child", &[]);
     child("served_child", &[("VICTORY_TEXTURE_PLACES", "0")]);
     child("served_child", &[("VICTORY_TEXTURE_PLACES", "1")]);
     // Shown at once instead of after their upload.

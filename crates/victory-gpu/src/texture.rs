@@ -73,6 +73,8 @@ pub(crate) struct Staging {
     once: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
+    /// Counted in [`PICKED`]: of a texture no draw waits for.
+    picked: std::sync::atomic::AtomicBool,
     memory: *const u8,
     last: Mutex<Last>,
     /// Whether the staging buffer was detiled since a submitted list last
@@ -591,11 +593,32 @@ pub(crate) fn live_staging_bytes() -> u64 {
     STAGED[1].load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Of those, the bytes of textures picked by index and not (yet) read through
+/// a table: they go with their upload. The others stay for as long as draws
+/// read them, and would count against the pass for ever
+/// (`crate::residency::staging_left`).
+static PICKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn picked_staging_bytes() -> u64 {
+    PICKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl Staging {
+    /// No longer one the pass alone has.
+    fn not_picked(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.picked.swap(false, Relaxed) {
+            PICKED.fetch_sub(self.bytes, Relaxed);
+        }
+    }
+}
+
 impl Drop for Staging {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        self.not_picked();
         if let Some(gpu) = &self.gpu
             && gpu.pooled != 0
         {
@@ -1168,6 +1191,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if picking.is_none() {
         // A draw samples it through a table: kept and checked from here on.
         staging.once.store(false, Relaxed);
+        staging.not_picked();
     }
     staging.used.store(crate::host::moment(), Relaxed);
     // Levels on demand: a view of the texture now starts at another
@@ -3035,6 +3059,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
+    let picked = PICKING.get().is_some() && !BAKING.get();
+    if picked {
+        PICKED.fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -3057,6 +3085,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         held: copy.uploaded.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: upload_bytes,
+        picked: std::sync::atomic::AtomicBool::new(picked),
         memory,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),

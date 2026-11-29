@@ -1,5 +1,6 @@
 //! Textures placed in what is free inside the blocks there are.
 use super::places::{KEEP, Scope, WIDE, census, take_there};
+use super::places::{from_asked, opens};
 use super::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -569,6 +570,188 @@ fn model_of_places() {
                     o.queue_blocks,
                     o.other_blocks,
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn places_are_looked_for_by_the_switch_else_once_the_holes_hold_enough() {
+    const MIB: u64 = 1 << 20;
+    assert_eq!(from_asked(Some("0"), 192), None);
+    assert_eq!(from_asked(Some("1"), 192), Some(0));
+    assert_eq!(from_asked(Some("600"), 192), Some(600 * MIB));
+    assert_eq!(from_asked(Some("auto"), 192), Some(192 * MIB));
+    assert_eq!(from_asked(None, 384), Some(384 * MIB));
+    assert_eq!(from_asked(None, 0), None);
+    // The logs' holes, MB, on a card of 11 GB (384): open from 384, shut under
+    // 192, so that it does not come and go around one line.
+    let mut open = false;
+    let seen: Vec<bool> = [15, 350, 384, 545, 200, 191, 300, 1465]
+        .into_iter()
+        .map(|mb| {
+            open = opens(open, mb * MIB, 384 * MIB);
+            open
+        })
+        .collect();
+    assert_eq!(seen, [false, false, true, true, true, false, false, true]);
+}
+
+/// `n` BC7 textures of 256x256 with seven levels, the shape the RX 7900 XTX
+/// faulted in at multiples of 4 KiB, with smaller ones between them.
+fn small_bc7(host: &crate::host::Host, n: usize) -> Vec<(ID3D12Resource, u64, u16)> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM;
+    (0..n)
+        .map(|i| {
+            let (side, levels) = [(256, 7), (64, 5), (128, 6), (256, 1), (32, 1)][i % 5];
+            let mut d = square(side);
+            (d.Format, d.MipLevels) = (DXGI_FORMAT_BC7_UNORM, levels);
+            // SAFETY: a valid description.
+            (unsafe { texture(&host.device, &d, D3D12_RESOURCE_STATE_COPY_DEST) }.expect("a texture"), side, levels)
+        })
+        .collect()
+}
+
+/// On the card: small textures at multiples of 4 KiB hold their own texels in
+/// every level, beside their neighbours, before and after pieces come back and
+/// are used again; and they take less than at multiples of 64 KiB.
+#[test]
+fn on_the_card_small_textures_lie_close_and_hold_their_own_texels() {
+    let Some(host) = crate::host::host() else { return };
+    if !small_placement() {
+        return;
+    }
+    const N: usize = 1500;
+    let mut all = small_bc7(host, N);
+    let held: u64 = all.iter().map(|(t, ..)| piece_of(t).expect("a piece").len).sum();
+    let close = all.iter().filter(|(t, ..)| !piece_of(t).unwrap().start.is_multiple_of(64 * KIB)).count();
+    eprintln!("{N} small textures hold {} KiB ({} at multiples of 64 KiB), {close} not at such a multiple", held >> 10, N * 64);
+    assert!(held < N as u64 * 64 * KIB * 3 / 4 && close > N / 3, "{held} {close}");
+    let value = |i: usize, round: u8| (1 + i % 120) as u8 | round << 7;
+    for round in 0..2u8 {
+        let t: Vec<_> = all.iter().enumerate().map(|(i, (t, side, levels))| (t, *side, *levels, value(i, round))).collect();
+        levels_copied(host, &t, true);
+        levels_copied(host, &t, false);
+        if round == 0 {
+            // Half of them go, and others come where they lay.
+            let mut i = 0;
+            all.retain(|_| {
+                i += 1;
+                i % 2 == 0
+            });
+            std::thread::sleep(std::time::Duration::from_millis(REST + 300));
+            all.extend(small_bc7(host, N / 2));
+        }
+    }
+    // SAFETY: a plain query.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    assert_eq!(host.log_messages(), None, "the debug layer found an error");
+}
+
+fn piece_of(texture: &ID3D12Resource) -> Option<Piece> {
+    let mut object: Option<IUnknown> = None;
+    let mut size = size_of::<Option<IUnknown>>() as u32;
+    // SAFETY: as in [`block_of`].
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast())).ok()?;
+        Some((*object?.as_raw().cast::<Reclaim>()).piece)
+    }
+}
+
+/// Fills every level of each BC7 texture (side, levels) with its byte, or
+/// looks that every level holds nothing else.
+fn levels_copied(host: &crate::host::Host, textures: &[(&ID3D12Resource, u64, u16, u8)], fill: bool) {
+    let device = &host.device;
+    // SAFETY: plain creation and copies between live resources, waited for
+    // before they go; the mapping is written and read inside the buffer.
+    unsafe {
+        let mut prints = Vec::new();
+        let mut total = 0u64;
+        for &(t, _, levels, _) in textures {
+            let desc = t.GetDesc();
+            let mut f = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); usize::from(levels)];
+            let (mut rows, mut row) = (vec![0u32; f.len()], vec![0u64; f.len()]);
+            let mut bytes = 0u64;
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                u32::from(levels),
+                total,
+                Some(f.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                Some(row.as_mut_ptr()),
+                Some(&raw mut bytes),
+            );
+            total = (total + bytes).next_multiple_of(512);
+            prints.push((f, rows, row));
+        }
+        let (buffer, data) = if fill { host.upload_buffer_own(total) } else { host.shared_buffer_own(total) }.expect("a buffer");
+        if fill {
+            for (&(.., value), (f, rows, row)) in textures.iter().zip(&prints) {
+                for ((f, &rows), &row) in f.iter().zip(rows).zip(row) {
+                    for r in 0..u64::from(rows) {
+                        std::ptr::write_bytes(data.add((f.Offset + r * u64::from(f.Footprint.RowPitch)) as usize), value, row as usize);
+                    }
+                }
+            }
+        }
+        let queue: ID3D12CommandQueue =
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let move_to = |t: &ID3D12Resource, before, after| {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(t),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            }])
+        };
+        for (&(t, ..), (f, ..)) in textures.iter().zip(&prints) {
+            if !fill {
+                move_to(t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+            for (level, f) in f.iter().enumerate() {
+                let texture = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(t),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level as u32 },
+                };
+                let linear = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f },
+                };
+                let (to, from) = if fill { (&texture, &linear) } else { (&linear, &texture) };
+                list.CopyTextureRegion(to, 0, 0, 0, from, None);
+            }
+            if !fill {
+                move_to(t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+        }
+        list.Close().expect("the list closed");
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        let started = std::time::Instant::now();
+        while fence.GetCompletedValue() < 1 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "the copies never ran");
+            std::thread::yield_now();
+        }
+        if !fill {
+            for (i, (&(t, .., value), (f, rows, row))) in textures.iter().zip(&prints).enumerate() {
+                for (level, ((f, &rows), &row)) in f.iter().zip(rows).zip(row).enumerate() {
+                    for r in 0..u64::from(rows) {
+                        let held = std::slice::from_raw_parts(data.add((f.Offset + r * u64::from(f.Footprint.RowPitch)) as usize), row as usize);
+                        assert!(held.iter().all(|&b| b == value), "texture {i} ({:?}) level {level} holds another's bytes", piece_of(t));
+                    }
+                }
             }
         }
     }
