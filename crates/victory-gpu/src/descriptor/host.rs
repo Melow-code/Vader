@@ -7190,7 +7190,12 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let mut start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Not on the pages of its 4 MiB window (one of 57) where the 8th byte
+        // is at a multiple of 456: the second view would be on its elements.
+        if ((start & 0x3f_ffff) + 8).is_multiple_of(456) {
+            start += 4096;
+        }
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
