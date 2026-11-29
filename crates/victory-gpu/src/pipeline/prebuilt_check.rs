@@ -33,12 +33,14 @@ pub(crate) fn stages(words: &[u64]) -> Vec<(u64, usize)> {
     stages.filter(|s| s[0] != 0 && s[1] != 0 && s[1] <= MOST).map(|s| (s[0], s[1] as usize)).collect()
 }
 
-/// The programs asked for (`[0]` compute, `[1]` a graphics stage), and the
-/// code of every container.
+/// The programs asked for (`[0]` compute, `[1]` a graphics stage), the code
+/// of every container, and the pipelines asked for, each by its stages' code
+/// and bytes.
 #[derive(Default)]
 struct Programs {
     asked: [HashSet<[u8; 16]>; 2],
     came: HashSet<[u8; 16]>,
+    pipelines: HashSet<Vec<([u8; 16], u32)>>,
 }
 
 impl Programs {
@@ -46,6 +48,21 @@ impl Programs {
     /// them came in a container.
     fn counts(&self) -> [(usize, usize); 2] {
         self.asked.each_ref().map(|a| (a.len(), a.iter().filter(|h| self.came.contains(*h)).count()))
+    }
+
+    /// The pipelines with a stage no container brought: how many, and the
+    /// first `most` of them by their stages (the ones that did not come marked).
+    fn missing(&self, most: usize) -> (usize, Vec<String>) {
+        let mut all: Vec<_> = self.pipelines.iter().filter(|p| p.iter().any(|s| !self.came.contains(&s.0))).collect();
+        all.sort_unstable();
+        let one = |p: &&Vec<([u8; 16], u32)>| {
+            let stage = |&(hash, bytes): &([u8; 16], u32)| {
+                let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+                format!("{hex} {bytes:#x}{}", if self.came.contains(&hash) { "" } else { " !" })
+            };
+            p.iter().map(stage).collect::<Vec<_>>().join(" + ")
+        };
+        (all.len(), all.iter().take(most).map(one).collect())
     }
 }
 
@@ -59,12 +76,13 @@ fn code_hash(code: &[u8]) -> Option<[u8; 16]> {
     blake3::hash(&code[..4 * (end + 1)]).as_bytes()[..16].try_into().ok()
 }
 
-/// The title asked for a pipeline of a stage with this code.
-pub(crate) fn asked(compute: bool, code: &[u8]) {
-    if let Some(hash) = code_hash(code) {
-        let mut all = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
-        all.get_or_insert_default().asked[usize::from(!compute)].insert(hash);
-    }
+/// The title asked for a pipeline of stages with this code.
+pub(crate) fn asked(compute: bool, codes: &[Vec<u8>]) {
+    let stages: Vec<_> = codes.iter().filter_map(|code| Some((code_hash(code)?, code.len() as u32))).collect();
+    let mut all = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_default();
+    all.asked[usize::from(!compute)].extend(stages.iter().map(|s| s.0));
+    all.pipelines.insert(stages);
 }
 
 /// The title handed a container over.
@@ -92,6 +110,18 @@ pub(crate) fn line() {
             graphics.0,
             graphics.1
         );
+    }
+    // Once, three minutes on: the pipelines it goes without (the title makes
+    // its own in its first seconds).
+    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 180 {
+        SAID.call_once(|| {
+            let missing = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| (p.missing(200), p.pipelines.len()));
+            if let Some(((n, named), of)) = missing {
+                tracing::info!("of {of} pipelines asked of those methods, {n} have a program no container brought (marked !): {}", named.join("; "));
+            }
+        });
     }
 }
 
@@ -128,5 +158,12 @@ mod tests {
         assert_eq!(all.counts(), [(2, 0), (0, 0)]);
         all.came.extend(code_hash(&padded));
         assert_eq!(all.counts(), [(2, 1), (0, 0)]);
+        // A pipeline is named when one of its stages came in no container.
+        let there = (code_hash(&code).unwrap(), 8);
+        all.pipelines.extend([vec![there], vec![there, ([7; 16], 0x40)]]);
+        let (n, named) = all.missing(8);
+        assert_eq!((n, named.len()), (1, 1));
+        assert!(named[0].ends_with(" + 0707070707070707 0x40 !"), "{}", named[0]);
+        assert!(!named[0].contains("0x8 !"));
     }
 }

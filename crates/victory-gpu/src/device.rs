@@ -385,12 +385,11 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let mut bytes = vec![0u8; 8 * if compute { COMPUTE_WORDS } else { GRAPHICS_WORDS }];
         if crate::host::read_into(desc, &mut bytes) {
             let words: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
-            for (at, len) in stages(&words) {
+            let code = |(at, len)| {
                 let mut code = vec![0u8; len];
-                if crate::host::read_into(at as *const u8, &mut code) {
-                    asked(compute, &code);
-                }
-            }
+                crate::host::read_into(at as *const u8, &mut code).then_some(code)
+            };
+            asked(compute, &stages(&words).into_iter().filter_map(code).collect::<Vec<_>>());
         }
     }
     if calls <= 4 || calls.is_power_of_two() {
