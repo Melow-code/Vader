@@ -405,7 +405,7 @@ fn on_the_card_a_texture_short_of_a_place_is_made_later() {
 
 /// Threads placing at once get pieces of their own, and no block is made.
 #[test]
-fn on_the_card_threads_place_at_once() {
+fn threads_place_at_once() {
     static POOL: Mutex<Pool<u32>> = Mutex::new(Pool::new(SPARE_KEPT));
     {
         let mut pool = lock(&POOL);
