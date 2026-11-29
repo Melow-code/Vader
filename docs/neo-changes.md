@@ -198,6 +198,26 @@ others have not been sent yet:
     opening and the cell its frames match the build before's as closely as
     two runs of that build match each other.
 
+14. **For cards of 8 GB: carried, and what was measured** (29 November).
+    RomanFama592's open
+    [pull request 1944](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1944)
+    to that tree is in: past its budget the card takes no first upload of a
+    texture whose size is not known (each was weighed as one byte and always
+    fitted) nor one that only fills again what eviction just freed, and
+    render targets, depth and what shaders write are given a high residency
+    priority, so that Windows pages textures before them. Its author
+    measured 3 to 5 frames a second before and 14.9 after on an RTX 4060 Ti
+    8 GB. Here, on a 24 GB card held to a 7,062 MB budget
+    (`VICTORY_VRAM_BUDGET_MB`; nothing is paged, so only what the layer
+    puts on the card shows), it refused 9,045 such uploads in four minutes
+    where none had been, and changed no frame rate at the play settings
+    (33.1 against 33.2). It does not bring the card under that budget by
+    itself: 7,192 MB in use, 1,589 MB of it free inside texture blocks.
+    `VICTORY_TEXTURE_POOL=0` does (5,578 MB; 38.4 frames a second against
+    37.8 with the blocks, on the Series S profile at 1280x720). That switch
+    is not a default yet: it waits for a report from a card of 8 GB
+    ([issue 10](https://github.com/KyleS98/VIctory-Neo/issues/10)).
+
 **What else was measured** for speed on 28 November, method by method, with
 frame times: [docs/speed-methods.md](speed-methods.md). In short: on
 this PC the frame is no longer the card's (half the pixels to draw changes
