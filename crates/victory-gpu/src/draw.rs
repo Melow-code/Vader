@@ -4731,6 +4731,29 @@ impl State {
             }
             _ => entry(ResourceType::Uav, at),
         };
+        // Once per miss program: every image it writes. The stand-in writes
+        // one of them (the rays' light); a program left out leaves them all
+        // as they were, so a log says whether there are others.
+        if role == Role::Miss {
+            static WRITES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut named = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+            if named.len() < 16 && !named.contains(&p.name) {
+                named.push(p.name.clone());
+                let writes: Vec<String> = t
+                    .used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                    .map(|u| {
+                        let at = (u.slot, u.table_offset_dwords);
+                        match entry(u.kind, at) {
+                            Some((d, _)) => format!("{at:?} {}x{} f{}", d.Width, d.Height, d.Format.0),
+                            None => format!("{at:?} no texture"),
+                        }
+                    })
+                    .collect();
+                tracing::info!(program = %p.name, layer, writes = %writes.join("; "), "what a reflections' miss program writes");
+            }
+        }
         // The optional neutral probe pass has no depth dependency. It has
         // its own root signature and must also work when real depth exists.
         let neutral_view = || {
