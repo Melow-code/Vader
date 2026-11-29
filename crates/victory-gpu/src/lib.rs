@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// A `drop` of a reference drops nothing: a lock meant to be let go there stays held.
+#![deny(dropping_references)]
+
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
