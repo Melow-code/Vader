@@ -238,9 +238,9 @@ const PLACED_UNMET: &str = "a copy at its place in a list waits for flights, or 
 /// it writes what it takes or puts, which title memory, where the CPU's
 /// part of the copy looks ([`place::Placed::prepare`]), does not hold yet.
 ///
-/// Asked only where the rules that let fills pass a copy are on
-/// ([`placed_order`], [`placed_reads`], [`placed_fills`]): without them
-/// nearly every such submission was refused for the fills themselves.
+/// Asked whatever the switches say: a fill beside the copy's bytes is enough
+/// for a list of ours, and without one of the rules that let fills pass a
+/// copy nothing else asks for the copy's wait either.
 fn placed_unmet(does: &[Does], done: &[bool], waits: impl Fn(usize) -> place::Waits) -> bool {
     does.iter().enumerate().any(|(p, d)| {
         let Does::Placed { dst, src, len } = *d else {
@@ -268,6 +268,44 @@ fn placed_unmet(does: &[Does], done: &[bool], waits: impl Fn(usize) -> place::Wa
             place::Waits::ForReaders => read_on_cpu() || written_before(),
             place::Waits::No => written_before(),
         }
+    })
+}
+
+/// Why a submission is refused although no step of it reads a copy's bytes in title memory
+/// ([`placed_elsewhere`]).
+const PLACED_ELSEWHERE: &str = "what a copy at its place writes is read through another host copy, or written on the CPU";
+
+/// Whether what a copy at its place writes is looked at behind the back of
+/// [`placed_unmet`]:
+///
+/// - a refresh of another host copy over its bytes, where title memory does
+///   not take them at submission, as flights may write its source or
+///   destination (`held` gives the host copy it writes, by address, and that
+///   only then): they are in title memory only once the flights have landed,
+///   and what a draw reads through the other copy would be from before it
+///   ([`elsewhere`], the rule copies done on the card have);
+/// - a buffer copy behind it that is left on the CPU (not `done`) writes what
+///   it takes or puts: that one's bytes are on the card ahead of all lists, so the
+///   copy at its place there takes or covers bytes that it should not, its
+///   landing puts them into title memory, and a fill shown its bytes reads
+///   them.
+///
+/// After the wait title memory takes the copies in the steps' order, and the
+/// fills read there.
+///
+/// Asked only where the rules that let fills pass a copy are on
+/// ([`placed_order`], [`placed_reads`], [`placed_fills`]): those made the
+/// submissions that this is about go without their wait.
+fn placed_elsewhere(does: &[Does], done: &[bool], held: impl Fn(usize) -> Option<usize>) -> bool {
+    does.iter().enumerate().any(|(p, d)| {
+        let Does::Placed { dst, src, len } = *d else {
+            return false;
+        };
+        let (to, from) = ((dst, dst + len), (src, src + len));
+        held(p).is_some_and(|shadow| elsewhere(does, shadow, to.0, to.1))
+            || does[p..].iter().zip(&done[p..]).any(|(d, done)| {
+                !*done && matches!(*d, Does::Copy { dst, len, .. } if meet((dst, dst + len), to) || meet((dst, dst + len), from))
+            })
     })
 }
 
@@ -784,8 +822,12 @@ static SERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// every one can be: the fill has a slot of its own (not a buffer, which
 /// our list would have to fill at the copy's place); flights in the air do
 /// not hold the copy up (it would take a source on the CPU they may write:
-/// [`place::Placed::waits`]); the card address is one a constant buffer view
-/// may start at, and the view's bytes lie in the host copy's buffer.
+/// [`place::Placed::waits`]); its list declares the copy's bytes written, so
+/// that they come to title memory when it lands and later submissions wait
+/// for that (write-combined memory declares nothing, `VICTORY_WC_NO_BACK`:
+/// the copy's bytes would never be in title memory); the card address is one
+/// a constant buffer view may start at, and the view's bytes lie in the host
+/// copy's buffer.
 fn show_placed(
     written: &[(usize, usize)],
     runs: &[&HostList],
@@ -806,8 +848,17 @@ fn show_placed(
             _ => None,
         };
         let placed = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0).and_then(|list| {
-            match list.deferred().copies.get(steps[p].1) {
-                Some(Step::Placed(placed)) => Some((placed.shadow.clone(), matches!(placed.waits(written), place::Waits::Yes))),
+            let deferred = list.deferred();
+            match deferred.copies.get(steps[p].1) {
+                Some(Step::Placed(placed)) => {
+                    let declared = deferred.copies.iter().any(|step| match step {
+                        Step::GpuWrite(shadow, at, len) => {
+                            Arc::ptr_eq(shadow, &placed.shadow) && *at <= placed.dst && placed.dst + placed.len <= at + len
+                        }
+                        _ => false,
+                    });
+                    Some((placed.shadow.clone(), !declared || matches!(placed.waits(written), place::Waits::Yes)))
+                }
                 _ => None,
             }
         });
@@ -1010,21 +1061,38 @@ impl Host {
         if chosen.is_empty() && served.is_empty() {
             return Ok(None);
         }
-        if placed_order() || by_source || serve {
+        // Copies at their place whose bytes title memory does not take now:
+        // their host copy, from, to.
+        let mut unlanded: Vec<(Arc<Shadow>, usize, usize)> = Vec::new();
+        if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
             let mut done = vec![false; does.len()];
             for i in chosen.iter().map(|c| c.0).chain(served.iter().map(|s| s.0)) {
                 done[i] = true;
             }
-            let waits = |p: usize| {
+            let of = |p: usize| {
                 let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0)?;
                 match list.deferred().copies.get(steps[p].1) {
-                    Some(Step::Placed(placed)) => Some(placed.waits(written)),
+                    Some(Step::Placed(placed)) => Some((placed.waits(written), placed.shadow.clone())),
                     _ => None,
                 }
             };
             // (A step that cannot be found is refused.)
-            if placed_unmet(&does, &done, |p| waits(p).unwrap_or(place::Waits::Yes)) {
+            if placed_unmet(&does, &done, |p| of(p).map_or(place::Waits::Yes, |o| o.0)) {
                 return Err(PLACED_UNMET);
+            }
+            if placed_order() || by_source || serve {
+                let mut by_step = vec![None; does.len()];
+                for (p, d) in does.iter().enumerate() {
+                    if let Does::Placed { dst, len, .. } = *d
+                        && let Some((place::Waits::ForReaders, shadow)) = of(p)
+                    {
+                        by_step[p] = Some(Arc::as_ptr(&shadow) as usize);
+                        unlanded.push((shadow, dst, dst + len));
+                    }
+                }
+                if placed_elsewhere(&does, &done, |p| by_step[p]) {
+                    return Err(PLACED_ELSEWHERE);
+                }
             }
         }
         // The fills given a copy at its place's bytes: the slot, and where in
@@ -1140,7 +1208,10 @@ impl Host {
         for (shadow, from, to) in spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
-        let mut copied = Vec::new();
+        // A submission behind this one that looks at a copy's bytes through
+        // another host copy waits for them ([`copied_read`]): after the wait
+        // this one did without, title memory had them at once.
+        let mut copied = if served.is_empty() { Vec::new() } else { unlanded };
         for op in &ops {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
