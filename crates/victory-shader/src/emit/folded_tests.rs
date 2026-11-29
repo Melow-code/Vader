@@ -1267,3 +1267,25 @@ fn an_sdwa_compare_into_exec_by_name_is_the_consoles() {
         [t + 1, t + 2, t + 3, t + 4 + if t < s0 { 40 } else { 0 }, s0, 2]
     });
 }
+
+/// DPP16's row mask names the console wave's four rows; each half has two of them.
+#[test]
+fn a_dpp16_row_mask_is_each_halfs_own() {
+    let mut c = first_four();
+    // v_mov_b32 v1, v0 row_ror:1 row_mask:0xc bank_mask:0xf: rows 2 and 3
+    c.a.words.extend([0x7E02_02FA, 0xC << 28 | 0xF << 24 | 0x121 << 8]);
+    // ... row_mask:0x6: rows 1 and 2
+    c.a.words.extend([0x7E04_02FA, 0x6 << 28 | 0xF << 24 | 0x121 << 8]);
+    check_translated(c, &[[0]], |_, t| {
+        let turned = t & !15 | (t + 15) & 15;
+        let row = t >> 4;
+        [
+            if row >= 2 { turned } else { t + 1 },
+            if row == 1 || row == 2 { turned } else { t + 2 },
+            t + 3,
+            t + 4,
+            1,
+            2,
+        ]
+    });
+}

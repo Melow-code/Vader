@@ -400,6 +400,13 @@ fn mask9(code: u32, half: Half, x: &Spare, side: &mut Side) -> Result<u32, Why> 
     }
 }
 
+/// A DPP16 row mask for `half`: rows 0 and 1 of the host wave are the console's rows 2 and 3
+/// in the upper half's copy (all rows: all of them, which asks for no mask).
+fn dpp_rows(rows: u32, half: Half) -> u32 {
+    let here = if upper(half) { rows >> 2 } else { rows } & 3;
+    if here == 3 { 0xF } else { here }
+}
+
 /// A copy that writes EXEC (`v_cmpx`): its half's dword of it, which no other copy of the run
 /// may read after it (`v_mbcnt_lo_u32_b32 v5, exec_lo, 0` of the upper half reads E.lo).
 fn writes_exec(t: &mut Twin, side: &mut Side, half: Half) {
@@ -464,6 +471,9 @@ fn valu_copy(inst: &Instruction, name: &str, half: Half, x: &Spare, t: &mut Twin
                 0xFA | 0xE9 | 0xEA => {
                     let ext = w[1];
                     w[1] = ext & !0xFF | twin(ext & 0xFF, half, x)?;
+                    if src0 == 0xFA {
+                        w[1] = w[1] & !(0xF << 28) | dpp_rows(ext >> 28, half) << 28;
+                    }
                 }
                 _ => {
                     w[0] = w[0] & !0x1FF | source9(src0, dwords(0), half, x, &mut side)?;
