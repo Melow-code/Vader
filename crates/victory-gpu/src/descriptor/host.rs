@@ -3790,6 +3790,13 @@ impl HostHeap {
             .collect()
     }
 
+    /// Title slot `index`, parked (`crate::feedback`), was found read by a
+    /// shader: queued as a title write now is.
+    pub(crate) fn texture_slot_read_again(&self, index: u32) {
+        let frame = crate::frame::current();
+        self.queue(super::queue_site::WRITE).written(index, frame, 0, false);
+    }
+
     /// Title slot `index` goes back to null at once, its host copy about to
     /// be let go by `crate::resource::slot_evict` (memory stack by skornuta,
     /// skornuta/victory-memory-stack 57fb136, GPL-3.0): as

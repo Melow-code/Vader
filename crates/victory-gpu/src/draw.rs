@@ -3898,6 +3898,31 @@ impl State {
                 tells.tell(index, write, Told::Done(None));
                 continue;
             }
+            // A slot of a texture slot eviction let go while no shader read
+            // it: parked too, unless a shader read this very slot since. (The
+            // title writes its records again all the time, and upstream
+            // nearly every texture let go came back by such a write, no
+            // shader asking.)
+            if crate::feedback::evict_on()
+                && !baking
+                && !required
+                && sync.is_none()
+                && let Some(went) = held.as_ref().and_then(|view| match view {
+                    View::Placed(false, resource, desc) => {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        crate::resource::placed_known(address, resource)
+                    }
+                    View::Shader(object, _) => Some(*object as This),
+                    _ => None,
+                })
+                .and_then(crate::resource::unread_evicted)
+                && !crate::feedback::read_since(index, went)
+            {
+                crate::feedback::park(std::ptr::from_ref(heap) as usize, index, true);
+                outcome(slot_outcome::NOTHING);
+                tells.tell(index, write, Told::Done(None));
+                continue;
+            }
             // From here on a host texture is made: not without room. The
             // slot stays due.
             // Not so a slot already made from this very view: its host

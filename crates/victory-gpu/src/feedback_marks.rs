@@ -87,9 +87,64 @@ impl Seen {
     }
 }
 
+/// Slots (by index, with the heaps they are of) whose texture was let go while
+/// no shader read it: null until a shader is found reading one.
+#[derive(Default)]
+pub(crate) struct Parked(std::collections::BTreeMap<u32, Vec<usize>>);
+
+impl Parked {
+    pub(crate) const fn new() -> Self {
+        Parked(std::collections::BTreeMap::new())
+    }
+
+    /// Slot `index` of `heap` is parked; whether it was not before.
+    pub(crate) fn park(&mut self, heap: usize, index: u32) -> bool {
+        let heaps = self.0.entry(index).or_default();
+        let new = !heaps.contains(&heap);
+        if new {
+            heaps.push(heap);
+        }
+        new
+    }
+
+    /// Takes the slots out that are among `marked`: (heap, index) each. The
+    /// marks name no heap, so a slot of every heap that has one parked there.
+    pub(crate) fn read(&mut self, marked: &[u32]) -> Vec<(usize, u32)> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &index in marked {
+            let heaps = self.0.remove(&index).unwrap_or_default();
+            out.extend(heaps.into_iter().map(|heap| (heap, index)));
+        }
+        out
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_parked_slot_waits_until_a_shader_reads_it() {
+        let mut p = Parked::new();
+        assert!(p.read(&[9]).is_empty());
+        assert!(p.park(0x100, 9));
+        assert!(!p.park(0x100, 9), "parked already");
+        assert!(p.park(0x200, 9), "another heap's slot");
+        assert!(p.park(0x100, 4));
+        assert_eq!(p.len(), 3);
+        assert!(p.read(&[5, 8]).is_empty(), "not parked");
+        assert_eq!(p.read(&[8, 9]), [(0x100, 9), (0x200, 9)]);
+        assert!(p.read(&[9]).is_empty(), "once");
+        assert_eq!(p.len(), 1);
+        assert!(p.park(0x100, 9), "let go again");
+    }
 
     #[test]
     fn the_words_in_use_reach_the_null_slot_and_no_further() {
