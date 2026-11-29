@@ -343,6 +343,8 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// Instructions made for the condition being lowered ([`MOST_IN_CONDITION`]).
+    bools_made: usize,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -567,6 +569,14 @@ struct Look {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// The most instructions one lane condition may become. The host's compiler
+/// takes such a chain of selects the worse the longer it is (RTX 3070, 610.88:
+/// 1,071 of them 1.2 s, 4,191 of them 13.6 s, 16,575 of them 319 s, 65,919 more than
+/// 80 minutes and 14 GB of memory, on the thread that makes the pipeline).
+/// Such a program is refused instead, as one whose conditions cannot be
+/// followed.
+const MOST_IN_CONDITION: usize = 8192;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -2568,6 +2578,7 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            bools_made: 0,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -5434,6 +5445,11 @@ impl<'a> Lower<'a> {
     // ---- lane booleans ----
 
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
+        self.bools_made = 0;
+        self.boolean_part(b, at)
+    }
+
+    fn boolean_part(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         if b == Bool::TRUE || b == Bool::FALSE {
             return Ok(self.s.m.bool(b == Bool::TRUE));
         }
@@ -5441,6 +5457,10 @@ impl<'a> Lower<'a> {
             return Ok(v);
         }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
+        self.bools_made += 1;
+        if self.bools_made > MOST_IN_CONDITION {
+            return Err("a lane condition too large for the host's compiler");
+        }
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
         let v = match (lo, hi) {
@@ -5450,16 +5470,16 @@ impl<'a> Lower<'a> {
                 m.bin(at, Bin::Xor, a, t)
             }
             (Bool::FALSE, h) => {
-                let h = self.boolean(h, at)?;
+                let h = self.boolean_part(h, at)?;
                 self.s.m.bin(at, Bin::And, a, h)
             }
             (l, Bool::TRUE) => {
-                let l = self.boolean(l, at)?;
+                let l = self.boolean_part(l, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
             (l, h) => {
-                let l = self.boolean(l, at)?;
-                let h = self.boolean(h, at)?;
+                let l = self.boolean_part(l, at)?;
+                let h = self.boolean_part(h, at)?;
                 self.s.m.select(at, a, h, l)
             }
         };
