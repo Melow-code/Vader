@@ -799,6 +799,65 @@ mod tests {
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
     }
 
+    /// The CPU's side in pageable memory: what the title writes reaches the
+    /// card, what a shader writes comes back, and no buffer of the PC's memory
+    /// the card shares stands behind the copy.
+    #[test]
+    #[ignore = "run by its parent, in a process of its own"]
+    fn pageable_child() {
+        let Some(host) = host() else {
+            return;
+        };
+        let pageable = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
+        let mirrored = || crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) as usize;
+        let before = mirrored();
+        let (title, start, shadow) = title(0x5555, false);
+        assert_eq!(mirrored() - before, if pageable { LEN } else { 0 });
+        assert_eq!(shadow.card_sides().unwrap().0.is_none(), pageable);
+        let mut x = 88_172_645_463_325_252u64;
+        let mut lists = Vec::new();
+        for round in 0..24usize {
+            // Some runs, some single bytes.
+            for _ in 0..40 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let at = (x as usize >> 8) % (LEN - 5000);
+                let n = if x & 1 == 0 { 1 } else { (x as usize >> 32) % 5000 };
+                title[at..at + n].fill(x as u8);
+            }
+            let list = host.new_list().unwrap();
+            shadow.refresh(&list, start as u64, LEN as u64);
+            shadow.gpu_writes(&list, start as u64, 4096);
+            write(host, &list, &shadow, 1024, &[round as u8 + 1; 256]);
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            assert_eq!(title[1024..1280], [round as u8 + 1; 256], "round {round}: what the shader wrote");
+            let held = card(host, &shadow);
+            let wrong = held.iter().zip(title.iter()).position(|(a, b)| a != b);
+            assert_eq!(wrong, None, "round {round}: the card holds what the title does");
+            lists.push(list);
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("REVIEW pageable={pageable}: {} MiB of mirrors in pageable memory", (mirrored() - before) >> 20);
+    }
+
+    #[test]
+    fn a_pageable_mirror_keeps_the_card_and_the_title_alike() {
+        if host().is_none() {
+            return;
+        }
+        for heap in ["1", "0"] {
+            let mut all = vec![("VICTORY_RELAY", "2"), ("VICTORY_RELAY_COPY", "1"), ("VICTORY_CARD_BUFFERS_MIN_KB", "64")];
+            all.push(("VICTORY_CARD_CPU_HEAP", heap));
+            let (ok, text) = crate::feedback::review_mem::child("host::upcheck::tests::pageable_child", &all);
+            assert!(ok, "{heap}: {text}");
+            assert!(text.contains(&format!("REVIEW pageable={}", heap == "1")), "{text}");
+        }
+    }
+
     /// (e) of the list in `Host::relay_card_back`'s fetch: a flight's result
     /// is fetched while the next flight is at the same bytes, which ends with
     /// what it found. Without `VICTORY_FETCH_CHECK` title memory keeps what
