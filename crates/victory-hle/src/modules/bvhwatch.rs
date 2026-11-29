@@ -132,7 +132,8 @@ unsafe extern "system" {
 
 /// A `T` read from the process's own memory at `at`, if it is all readable
 /// (the descriptions are the title's: nothing here may fault on them).
-fn read<T: Copy>(at: usize) -> Option<T> {
+/// Also the native mouse hook's reads of the title's objects (`mousehook`).
+pub(crate) fn read<T: Copy>(at: usize) -> Option<T> {
     if at == 0 {
         return None;
     }

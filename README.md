@@ -42,7 +42,7 @@ change in the game, and keeps what holds.
 | **Picture** | Characters, hair, clothes, textures, sky, sun and shadows are drawn. Mirrors reflect. On an NVIDIA card no shader of the title is left untranslated. |
 | **Light** | The title's own ray tracing does not run fast enough yet. An estimate stands in for bounce light and reflections: rooms are lit, reflections are blurry. |
 | **Upscaling and frames** | DLSS upscaling and frame generation on every RTX card (20, 30, 40, 50). The frames in between are made by AMD FSR 3, built in: it is what the pictures and numbers above use, on an RTX 3090 Ti. NVIDIA's own DLSS frame generation runs on RTX 40 and 50, and on RTX 20 and 30 through an optional mod. Not on Radeon or Arc yet: here FSR 3 frame generation runs only together with DLSS. [Quick start](#quick-start) has the commands. |
-| **Input** | A controller, or keyboard and mouse. |
+| **Input** | A controller, or keyboard and mouse: the mouse aims the camera directly (no stick in between), a PC key layout, and the game's prompts show the keys you press. |
 | **Needs** | Windows 10 or 11, a Direct3D 12 card with mesh shaders (measured on NVIDIA RTX; AMD runs, with less attention), 32 GB of RAM, a card with 16 GB to be comfortable, an SSD. |
 | **Not right yet** | [The list](#what-is-not-right-yet): no ray tracing, title cards under frame generation, dark screens, 8 GB cards, memory. |
 
@@ -165,12 +165,37 @@ NVIDIA's and AMD's, under their licences, fetched from their own GitHub by
 
 ### Keyboard and mouse
 
-The title takes its camera from a controller's right stick alone. With
-`--set VICTORY_MOUSE_CAPTURE=1` (or F1, MOUSE CAPTURE) the mouse is that
-stick: it turns the camera, the left button is the right trigger, the right
-button the left one, the middle button a press of the stick. With
-`--set VICTORY_PAD_KEYS=pc` the keyboard has this layout (the names are the
-Xbox buttons; what each does is the game's choice):
+For play with keyboard and mouse, add two switches to the line you start
+with:
+
+```powershell
+targeteleaseictory.exe play "D:\MyDump\game_scarlett_master.exe" --res 1440 --dlss performance --framegen 2 --fg-type fsr --set VICTORY_NATIVE_MOUSE=1 --set VICTORY_PAD_KEYS=pc
+```
+
+**`VICTORY_NATIVE_MOUSE=1`: the mouse aims the camera directly.** The
+title takes its camera from a controller's right stick alone; this puts the
+mouse's raw counts into the camera instead, so there is no cap on how fast
+you turn, no dead zone and none of Windows' pointer acceleration, and the
+sensitivity drops by itself while aiming down sights. `[` and `]` change the
+sensitivity while you play (`VICTORY_MOUSE_SENS`, 0.0015, keeps one), F5
+lets go of the mouse and takes it again (it is let go by itself in pause,
+on the map, in shops and in F1), the weapon wheel is picked with the mouse
+and stepped with the scroll wheel, and in the driver's seat W and S are
+throttle and brake, Left Shift and Left Ctrl tip the vehicle and F6 turns
+the camera's own re-centring on and off. Also `VICTORY_MOUSE_INVERT_Y=1`.
+It hooks the title's build 1.0.2.1 and is off unless asked for. Played by
+hand on an RTX 3090 Ti on 29 November.
+
+**The game's prompts show your keys.** With a key layout or native mouse
+aiming on, the button pictures in the game's prompts are drawn as the keys
+and mouse buttons that press them in your layout (Shift, Space, F, LMB,
+RMB, Tab, the mouse for the camera). A start with a controller alone shows
+the Xbox buttons as before, with nothing of the title changed;
+`VICTORY_PROMPTS=gamepad` keeps them in any case, `VICTORY_PROMPTS=keys`
+forces the keys. Prompts that animate (hold to do) keep their own pictures.
+
+**`VICTORY_PAD_KEYS=pc`** gives the keyboard this layout (the names are
+the Xbox buttons; what each does is the game's choice):
 
 | Key | Button | Key | Button |
 |---|---|---|---|
@@ -182,13 +207,17 @@ Xbox buttons; what each does is the game's choice):
 | Enter | A | Backspace | B |
 | Esc | Menu | arrows | D-pad |
 
-`VICTORY_PAD_KEYS=pc,G=Y,Space=A` changes single keys. The mouse's feel:
-`VICTORY_MOUSE_LOOK_SPEED` (pixels a second that are the whole stick, 2400:
-lower turns more for the same hand), `VICTORY_MOUSE_LOOK_DEADZONE` (percent,
-20: raise it if slow motion does nothing), `VICTORY_MOUSE_LOOK_VERTICAL`
+`VICTORY_PAD_KEYS=pc,G=Y,Space=A` changes single keys.
+
+Without native aiming the mouse can still be the right stick
+(`--set VICTORY_MOUSE_CAPTURE=1`, or F1, MOUSE CAPTURE): it turns the camera
+as a stick does, the left button is the right trigger, the right button the
+left one. Its feel: `VICTORY_MOUSE_LOOK_SPEED` (pixels a second that are the
+whole stick, 2400: lower turns more for the same hand),
+`VICTORY_MOUSE_LOOK_DEADZONE` (percent, 20), `VICTORY_MOUSE_LOOK_VERTICAL`
 (percent; negative turns up and down round), `VICTORY_MOUSE_LOOK_BANK`
 (milliseconds of full turning kept after a fast flick, 350),
-`VICTORY_MOUSE_LOOK=0` (off). Checked by a script, not yet tuned by hand.
+`VICTORY_MOUSE_LOOK=0` (off).
 
 ## Frame rates
 
@@ -310,6 +339,11 @@ game. The full list, with the numbers of each, is in
   came out white here and the sun did not reach characters. Neo takes both
   rules back out and carries a pull request of that tree (merged there since)
   that gives 17 of those programs an exact form. A full preload leaves no shader untranslated.
+- **Rooms lit as they should be.** A table the title's lighting reads was
+  never filled (a loop cut short), and everything lit indirectly came out
+  at half to two thirds of its light. Filled, the cell's walls are 40 %
+  brighter and the first house is close to the console's. Found by
+  gtport646.
 - **Mirrors reflect.** The title draws what a mirror shows as a second view;
   two faults kept it empty and then black. The fix of the second went to
   that tree as a
@@ -365,12 +399,19 @@ people's:
   [pull request 1504](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1504)
   to that tree (wave64 programs folded exactly onto 32-lane cards; merged
   there on 29 November) is what lets Neo run every compute program of the
-  title on an NVIDIA card. **RomanFama592**, whose open
+  title on an NVIDIA card. **MaroonCoffee** and **lyufeng000**, whose native
+  mouse aiming (that tree's pull requests 1570 and 1356) is what makes the
+  game playable with a mouse here, and **MMaddoux** and **Xiaobonor** for
+  the key prompts (1610, after Marvisak/VIctory 3433, and 2134).
+  **RomanFama592**, whose open
   [pull request 1944](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/1944)
   for cards of 8 GB is carried here.
-- **Melow-code**, for two pull requests here: the fix of the scalar minimum
-  and maximum's flag ([8](https://github.com/KyleS98/VIctory-Neo/pull/8),
-  after TaynanGT's in Vice-Tay), and the list of the five fixes of that
+- **Melow-code**, for five pull requests here: two flags of the scalar
+  instructions ([8](https://github.com/KyleS98/VIctory-Neo/pull/8), after
+  TaynanGT's in Vice-Tay, and [12](https://github.com/KyleS98/VIctory-Neo/pull/12)),
+  BC7 indices in BCPack ([13](https://github.com/KyleS98/VIctory-Neo/pull/13)),
+  ten faults of the wave64 fold ([14](https://github.com/KyleS98/VIctory-Neo/pull/14)),
+  and the list of the five fixes of that
   tree Neo was missing most ([9](https://github.com/KyleS98/VIctory-Neo/pull/9):
   the trees' culling, the transmission tiles, the faces, the ambient depth,
   the depth planes' views; their authors are EspressU, xss3009,

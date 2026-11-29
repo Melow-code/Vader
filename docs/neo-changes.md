@@ -218,6 +218,40 @@ others have not been sent yet:
     is not a default yet: it waits for a report from a card of 8 GB
     ([issue 10](https://github.com/KyleS98/VIctory-Neo/issues/10)).
 
+15. **Keyboard and mouse for real** (29 November). The mouse aims the
+    camera directly (`VICTORY_NATIVE_MOUSE=1`: MaroonCoffee's native aiming,
+    after lyufeng000, taken from that tree and made opt-in here, with Neo's
+    key layout kept and its keys moved off Neo's own), and the game's
+    prompts show the keys that layout really uses (MMaddoux's key prompts
+    and Xiaobonor's choice of prompt art, adapted to `VICTORY_PAD_KEYS`, the
+    native mouse and the driver's seat). Played by hand; the README's
+    keyboard and mouse section has the switches.
+16. **Indirect light at its full strength, and three pull requests of
+    Melow-code's** (29 November).
+    - The title fills its environment BRDF table once, with three loops of
+      1,024 samples a pixel; a pixel program's loops are cut at 128
+      iterations here (larger caps once lost the card), so the table was
+      never written and everything lit indirectly came out at half to two
+      thirds. For those three programs the cap is 4,096
+      (`VICTORY_LONG_LOOPS`). Found and measured by gtport646
+      ([issue 3](https://github.com/KyleS98/VIctory-Neo/issues/3)). Here:
+      the cell's right wall 25.5 to 35.4 of 255 and its sheets of paper
+      26.0 to 37.0 (two runs each way, agreeing within 0.5), the bathroom
+      of the first house from 79 to 97 over the picture; no frame rate
+      changed (36.0 and 35.4 against 35.8 and 36.2 without frame
+      generation; Series S 38.5 against 38.9).
+    - [12](https://github.com/KyleS98/VIctory-Neo/pull/12): the carry of
+      `s_lshl<n>_add_u32`. [13](https://github.com/KyleS98/VIctory-Neo/pull/13):
+      BC7 dictionary indices in BCPack, as upstream has them.
+      [14](https://github.com/KyleS98/VIctory-Neo/pull/14): the wave64 fold
+      takes its branches by the wave, with nine smaller faults mended: 223
+      of the title's wave64 programs now fold exactly on a 32-lane card
+      where 213 did, none is newly refused (2,677 of 2,682 compute programs
+      translate, as before), and every one passes the DXIL validator.
+    - Tested together under one preload: the cell twice, the Series S
+      profile, the first house with its mirror, the deck. No error, nothing
+      untranslated, no green, the wall's photo in every grab.
+
 **What else was measured** for speed on 28 November, method by method, with
 frame times: [docs/speed-methods.md](speed-methods.md). In short: on
 this PC the frame is no longer the card's (half the pixels to draw changes
