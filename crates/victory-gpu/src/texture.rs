@@ -18,7 +18,7 @@
 pub(crate) mod ahead;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -699,22 +699,29 @@ impl HostWrite {
 /// or uploads, not its address: a texture the title releases is forgotten
 /// here ([`forget`]), and what its lists say of it later is not said of
 /// another texture made at the same address.
-static HOST_WRITTEN: Mutex<Option<HashMap<usize, Arc<HostWrite>>>> = Mutex::new(None);
+static HOST_WRITTEN: RwLock<Option<HostWrites>> = RwLock::new(None);
+
+/// Every texture a list uploads has its state here, and every thread that
+/// translates asks for each texture a draw samples: the asking holds no other
+/// thread up, and hashes no more than it must.
+type HostWrites = HashMap<usize, Arc<HostWrite>, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+fn host_writes() -> std::sync::RwLockReadGuard<'static, Option<HostWrites>> {
+    HOST_WRITTEN.read().unwrap_or_else(|e| e.into_inner())
+}
 
 /// What the host wrote to `resource`, from here on held by a list.
 fn host_write(resource: usize) -> Arc<HostWrite> {
-    let mut map = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(write) = host_writes().as_ref().and_then(|map| map.get(&resource)) {
+        return write.clone();
+    }
+    let mut map = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
     map.get_or_insert_with(Default::default).entry(resource).or_default().clone()
 }
 
 /// Whether a submitted list has written `resource`.
 fn host_write_ran(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|map| map.get(&resource))
-        .is_some_and(|w| w.ran())
+    host_writes().as_ref().and_then(|map| map.get(&resource)).is_some_and(|w| w.ran())
 }
 
 /// `list` records a host copy or resolve into `resource`.
@@ -780,9 +787,7 @@ fn note_copy_asked(resource: usize) {
 /// ([`host_written`]), not only asked for: the first one zeros what it does
 /// not write (`crate::list`'s `copy_texture_region`).
 pub(crate) fn host_copied(resource: usize) -> bool {
-    HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    host_writes()
         .as_ref()
         .and_then(|map| map.get(&resource))
         .is_some_and(|w| w.recorded.load(std::sync::atomic::Ordering::Acquire))
@@ -851,7 +856,7 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    if let Some(map) = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(map) = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&resource);
     }
     if let Some(set) = COPY_ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -3501,6 +3506,35 @@ mod review_base {
         write.submitted();
         assert!(!left_out(None));
         forget(texture);
+    }
+
+    /// Threads that ask for one texture's state at once get one state, and one
+    /// asking does not wait for another's ([`HostWrites`]).
+    #[test]
+    fn threads_share_a_textures_state() {
+        let texture = 0x7e57_0000_3000usize;
+        let start = std::sync::Barrier::new(8);
+        let got: Vec<_> = std::thread::scope(|s| {
+            let asking: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        host_write(texture)
+                    })
+                })
+                .collect();
+            asking.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(got.iter().all(|w| Arc::ptr_eq(w, &got[0])));
+        assert!(!host_write_ran(texture) && !host_copied(texture));
+        got[3].submitted();
+        assert!(host_write_ran(texture));
+        // (A reader holds the table: another reads beside it.)
+        let held = host_writes();
+        assert!(std::thread::scope(|s| s.spawn(|| host_write_ran(texture)).join().unwrap()));
+        drop(held);
+        forget(texture);
+        assert!(!host_write_ran(texture));
     }
 
     /// A title texture of 256x256 BC3 in memory of its own.
