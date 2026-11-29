@@ -621,6 +621,41 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let r = emit_forms(c, native, p, st, io, res);
+    match r {
+        // Whatever the other forms stopped at (a carry-in joined behind a branch, a constant
+        // mask): last, two console lanes per host lane.
+        Err(ShaderError::Unsupported { .. }) => folded_last(c, native).unwrap_or(r),
+        r => r,
+    }
+}
+
+/// `native` folded, if it is a program the fold is for: for one nothing else translates.
+fn folded_last(c: &Container, native: &NativeProgram) -> Option<Result<HostShader, ShaderError>> {
+    let fits = native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && crate::fold::enabled()
+        && fold_named(c);
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let r = fits.then(|| folded(c, native, why))?;
+    if why {
+        match &r {
+            Ok(_) => eprintln!("WAVE64-RETRY folded, last: wave Some(32)"),
+            Err(e) => eprintln!("WAVE64-RETRY folded, last: {e}"),
+        }
+    }
+    r.is_ok().then_some(r)
+}
+
+fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
     let first = emit_once(c, native, p, st, io, res);
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
@@ -1035,6 +1070,14 @@ fn fold_named(c: &Container) -> bool {
     only.as_ref().is_none_or(holds) && !skip.as_ref().is_some_and(holds)
 }
 
+static FOLDED_WITH_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Folded programs translated since the start in which a value without a form is taken as zero
+/// ([`lower::with_zeros`]). (Translations served from the shader cache are not counted.)
+pub fn folded_with_zeros() -> u64 {
+    FOLDED_WITH_ZEROS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `native` (a console wave64 compute program) folded for a host of 32-lane waves
 /// ([`crate::fold`]): the wave32 program the rewrite makes, lowered once, as its host waves
 /// take it together.
@@ -1070,14 +1113,6 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     }
     let p = crate::spill::build(&f)?;
     // (the branches whose wave-wide meaning the structure names, until it names no more)
-static FOLDED_WITH_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Folded programs translated since the start in which a value without a form is taken as zero
-/// ([`lower::with_zeros`]). (Translations served from the shader cache are not counted.)
-pub fn folded_with_zeros() -> u64 {
-    FOLDED_WITH_ZEROS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
     // (EXEC's own branches from the start: decided lane by lane, on conditions over both halves'
     // compares, they can be too large to follow)
     let mut wide: std::collections::HashSet<usize> = p
