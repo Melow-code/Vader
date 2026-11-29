@@ -881,3 +881,6 @@ fn a_constant_mask_is_left_to_the_fold() {
         run(&body, 96, &KS);
     }
 }
+
+#[path = "review_foldjoins_tests.rs"]
+mod joins;
