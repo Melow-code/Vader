@@ -1035,6 +1035,20 @@ fn holds_its_bytes(view: &View) -> bool {
     )
 }
 
+/// Whether slot `index` of `heap` is parked (`crate::feedback`) with the
+/// texture its record at `handle` views.
+fn parked(heap: &crate::descriptor::Heap, index: u32, handle: u64) -> bool {
+    crate::feedback::evict_on()
+        && match crate::descriptor::view(handle) {
+            Some(View::Placed(false, resource, desc)) => {
+                crate::resource::placed_known(u64::from(desc[10]) | u64::from(desc[11]) << 32, &resource).map(|t| t as usize)
+            }
+            Some(View::Shader(object, _)) => Some(object),
+            _ => None,
+        }
+        .is_some_and(|texture| crate::feedback::is_parked(std::ptr::from_ref(heap) as usize, index, texture))
+}
+
 /// [`crate::resource::place_copy`] of the texture view a slot holds.
 fn place_slot(held: Option<&View>, scope: &crate::pool::places::Scope) -> crate::resource::PlaceCopy {
     match held {
@@ -3884,19 +3898,39 @@ impl State {
                 // was lost (its list never sent, the view not made then). It
                 // was passed over at every look, then out of the queue, and
                 // showed the neutral texture, or a stranger's, for good.
+                // (Not a parked one, which shows nothing on purpose; and one
+                // whose view the host refuses, a few times with longer waits.)
+                let mut wait = None;
                 let shown_not = looked == print
                     && rest(1, || {
                         heap.handle(index).is_some_and(|handle| {
-                            !host.texture_slot_made_from(index, handle) && !host.texture_slot_flips(index, handle)
+                            if host.texture_slot_made_from(index, handle) {
+                                host.texture_slot_shown(index);
+                                return false;
+                            }
+                            if host.texture_slot_flips(index, handle) || parked(heap, index, handle) {
+                                return false;
+                            }
+                            let again = host.texture_slot_again(index, handle, frame);
+                            wait = again.err().flatten();
+                            again.is_ok()
                         })
                     });
-                // Its copy holds those bytes: it is shown now. (Else it goes
-                // the whole way again.)
+                // Its copy holds those bytes: it is shown now, or when the
+                // upload that a list just sent has run. (Else it goes the
+                // whole way again.)
                 let filled = shown_not
                     && rest(1, || {
                         heap.handle(index).is_some_and(|handle| {
-                            let held = crate::descriptor::view(handle).is_some_and(|view| holds_its_bytes(&view));
-                            held && host.mirror(index, handle, true).is_some()
+                            if !crate::descriptor::view(handle).is_some_and(|view| holds_its_bytes(&view)) {
+                                return false;
+                            }
+                            host.mirror_after(list, index, handle);
+                            let made = host.texture_slot_made_from(index, handle);
+                            if made {
+                                host.texture_slot_shown(index);
+                            }
+                            made || host.texture_slot_flips(index, handle)
                         })
                     });
                 if shown_not {
@@ -3908,9 +3942,12 @@ impl State {
                 if looked == print && (filled || !shown_not) {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match looks.next(look, &pace) {
-                        Some((wait, next)) => Told::Recheck(frame + wait, (at, len), print, next, uploaded),
-                        None => Told::Done(None),
+                    // (One that waits to be tried again keeps its look: the
+                    // last of them are far apart.)
+                    tells.tell(index, write, match (wait, looks.next(look, &pace)) {
+                        (Some(due), _) => Told::Recheck(due, (at, len), print, look, uploaded),
+                        (None, Some((wait, next))) => Told::Recheck(frame + wait, (at, len), print, next, uploaded),
+                        (None, None) => Told::Done(None),
                     });
                     continue;
                 }

@@ -54,9 +54,14 @@ fn bytes(side: u32) -> usize {
 
 /// Slot `slot` of the title's shows the texture at `at`.
 fn show(heap: &Heap, slot: u32, at: u64, side: u32) {
+    show_at(heap.handle(slot).unwrap(), at, side);
+}
+
+/// The slot whose record is at `handle` shows the texture at `at`.
+fn show_at(handle: u64, at: u64, side: u32) {
     let mut d = [0u32; 16];
     (d[0], d[1], d[2], d[5], d[10], d[11]) = (28, 4, 5768, 1, at as u32, (at >> 32) as u32);
-    create_placed_srv(std::ptr::null(), &words(side), &d, heap.handle(slot).unwrap());
+    create_placed_srv(std::ptr::null(), &words(side), &d, handle);
 }
 
 /// A card whose texture blocks have `n` places of a square RGBA8 texture free, as many taken,
@@ -387,6 +392,232 @@ fn a_slot_that_lost_its_texture_is_shown_again() {
     }
     child("lost_child", &[]);
     child("lost_child", &[("VICTORY_SHOW_AFTER", "1")]);
+}
+
+/// Frames of passes (40 ms each) until `done`, for `seconds` at most.
+fn passes_until(passes: &Passes, heap: &Heap, seconds: u64, done: impl Fn() -> bool) -> bool {
+    paced_until(passes, heap, (seconds, 40), done)
+}
+
+/// Frames of passes, `pause` ms apart, until `done`, for `seconds` at most.
+fn paced_until(passes: &Passes, heap: &Heap, (seconds, pause): (u64, u64), done: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(seconds) && !done() {
+        passes.run(heap);
+        wait(pause);
+    }
+    done()
+}
+
+/// A slot noted as made from its record that holds nothing (its view could
+/// not be made at that moment: `HostHeap::mirror` notes it so) is shown by a
+/// later look too.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn empty_child() {
+    if std::env::var_os(CHILD).is_none() || crate::host::host().is_none() {
+        return;
+    }
+    let heap = test_heap(64);
+    let slots = heap.host().unwrap();
+    let passes = Passes::new();
+    let at = memory(bytes(256));
+    // SAFETY: memory of our own.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 7, bytes(256)) };
+    show(heap, 3, at, 256);
+    let shown = || slots.texture_slot_made_from(3, heap.handle(3).unwrap());
+    assert!(passes_until(&passes, heap, 10, shown), "never served");
+    wait(1200);
+    slots.test_refused(3, heap.handle(3).unwrap());
+    assert!(!shown());
+    assert!(passes_until(&passes, heap, 12, shown), "never shown again");
+    assert_eq!(crate::host::host().unwrap().log_messages(), None, "the debug layer found an error");
+}
+
+#[test]
+fn a_slot_made_of_nothing_is_shown_again() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    child("empty_child", &[]);
+    child("empty_child", &[("VICTORY_SHOW_AFTER", "1")]);
+}
+
+/// A view the host refuses for good is not uploaded for over and over.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn refused_child() {
+    if std::env::var_os(CHILD).is_none() || crate::host::host().is_none() {
+        return;
+    }
+    let heap = test_heap(64);
+    let slots = heap.host().unwrap();
+    let passes = Passes::new();
+    let at = memory(bytes(256));
+    // A view of another format family than the texture's.
+    let mut d = [0u32; 16];
+    (d[0], d[1], d[2], d[5], d[10], d[11]) = (98, 4, 5768, 1, at as u32, (at >> 32) as u32);
+    create_placed_srv(std::ptr::null(), &words(256), &d, heap.handle(3).unwrap());
+    // The first second, in which the texture counts as made just now.
+    passes_until(&passes, heap, 2, || false);
+    let before = HEAP_TEXTURES.load(Ordering::Relaxed);
+    let taken = HEAP_TEXTURE_SLOTS[0].load(Ordering::Relaxed);
+    passes_until(&passes, heap, 8, || false);
+    let uploads = HEAP_TEXTURES.load(Ordering::Relaxed) - before;
+    let taken = HEAP_TEXTURE_SLOTS[0].load(Ordering::Relaxed) - taken;
+    eprintln!("REVIEW a refused view: {uploads} uploads, taken {taken} times in eight seconds");
+    assert!(!slots.texture_slot_made_from(3, heap.handle(3).unwrap()));
+    assert!(uploads <= 5 && taken <= 10, "{uploads} uploads, taken {taken} times");
+}
+
+#[test]
+fn a_view_the_host_refuses_is_not_uploaded_for_ever() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    let mut failed = Vec::new();
+    for env in [
+        &[][..],
+        &[("VICTORY_SHOW_AFTER", "1")],
+        &[("VICTORY_TEXTURE_SAME", "0")],
+        &[("VICTORY_SHOW_AFTER", "1"), ("VICTORY_TEXTURE_SAME", "0")],
+        &[("VICTORY_SHOW_AFTER", "1"), ("VICTORY_SHOW_NEW_LATER", "1"), ("VICTORY_UPLOAD_AHEAD", "1")],
+    ] {
+        if let Err(e) = std::panic::catch_unwind(|| child("refused_child", env)) {
+            failed.push(format!("{env:?}: {:?}", e.downcast_ref::<String>().map(|s| s.lines().find(|l| l.contains("uploads,")).unwrap_or("").to_owned())));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Slots rewritten at random (by a thread beside the passes), and lists that
+/// are never sent (`VICTORY_REVIEW_UNSENT`): once that stops, every slot shows
+/// its own texture, with its bytes, within ten seconds, and the passes upload
+/// nothing any more. Slots that lose what they show at any moment
+/// (`VICTORY_REVIEW_LOSE`): within the longest wait between two looks. (As
+/// many frames a second as in the storm: the looks are counted in frames.)
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn live_child() {
+    if std::env::var_os(CHILD).is_none() || crate::host::host().is_none() {
+        return;
+    }
+    const SLOTS: u32 = 96;
+    const TEXTURES: usize = 160;
+    let heap = test_heap(SLOTS + 8);
+    let slots = heap.host().unwrap();
+    let passes = Passes::new();
+    let side = |t: usize| if t.is_multiple_of(7) { 128 } else { 64 };
+    let at: Vec<u64> = (0..TEXTURES)
+        .map(|t| {
+            let at = memory(bytes(side(t)));
+            // SAFETY: memory of our own.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 1 + t as u8, bytes(side(t))) };
+            at
+        })
+        .collect();
+    let [unsent, lose] = ["VICTORY_REVIEW_UNSENT", "VICTORY_REVIEW_LOSE"].map(|v| std::env::var_os(v).is_some());
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let shows: Vec<AtomicU32> = (0..SLOTS).map(|_| AtomicU32::new(0)).collect();
+    let handles: Vec<u64> = (0..SLOTS).map(|s| heap.handle(s).unwrap()).collect();
+    let write = |slot: u32, t: usize| {
+        show_at(handles[slot as usize], at[t], side(t));
+        shows[slot as usize].store(t as u32, Ordering::Relaxed);
+    };
+    (0..SLOTS).for_each(|s| write(s, random(TEXTURES)));
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        // Two slots rewritten all the time, the others now and then.
+        scope.spawn(|| {
+            let mut n = 0x9e37_79b9u64;
+            while !stop.load(Ordering::Relaxed) {
+                n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let t = (n >> 33) as usize % TEXTURES;
+                write((n >> 50) as u32 % 2, t);
+                if n >> 40 & 7 == 0 {
+                    write((n >> 20) as u32 % SLOTS, t);
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+        });
+        while began.elapsed() < Duration::from_secs(12) {
+            crate::frame::test_advance();
+            State::default().heap_textures(&passes.0, heap, slots, None);
+            passes.0.close();
+            // One list in four is never sent.
+            if !unsent || random(4) > 0 {
+                crate::host::host().unwrap().execute_sync_internal(&passes.0);
+            }
+            passes.0.reset();
+            if lose {
+                slots.test_lose(random(SLOTS as usize) as u32);
+            }
+            wait(10);
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let left = || (0..SLOTS).filter(|&i| !slots.texture_slot_made_from(i, heap.handle(i).unwrap())).collect::<Vec<_>>();
+    eprintln!("REVIEW at the end of the storm {} slots do not show their texture, {} uploads", left().len(), HEAP_TEXTURES.load(Ordering::Relaxed));
+    let ended = Instant::now();
+    let most = if lose { 60 } else { 10 };
+    let all = paced_until(&passes, heap, (most, 10), || left().is_empty());
+    eprintln!("REVIEW all shown after {:?}, left {:?}", ended.elapsed(), left());
+    for &s in &left() {
+        eprintln!(
+            "REVIEW slot {s}: queued {}, look {:?} at frame {}, tried {:?}",
+            slots.texture_slot_queued(s),
+            slots.texture_slot_checked(s),
+            crate::frame::current(),
+            slots.test_tried(s)
+        );
+    }
+    assert!(all, "slots left for good");
+    for s in 0..SLOTS {
+        let t = shows[s as usize].load(Ordering::Relaxed) as usize;
+        let copy = made_copy(texture_at(at[t], &words(side(t))).unwrap()).expect("a copy");
+        let got = texels(&copy.texture, copy.state.load(Ordering::Relaxed), side(t));
+        assert!(got.iter().all(|&b| b == 1 + t as u8), "slot {s}, texture {t}: {:?}", &got[..8]);
+    }
+    // Nothing goes on being uploaded.
+    paced_until(&passes, heap, (2, 10), || false);
+    let before = HEAP_TEXTURES.load(Ordering::Relaxed);
+    paced_until(&passes, heap, (4, 10), || false);
+    assert_eq!(HEAP_TEXTURES.load(Ordering::Relaxed), before, "uploads that do not end");
+    assert!(left().is_empty());
+    assert_eq!(crate::host::host().unwrap().log_messages(), None, "the debug layer found an error");
+}
+
+#[test]
+fn every_slot_shows_its_texture_once_the_storm_is_over() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    let play = [("VICTORY_SHOW_AFTER", "1"), ("VICTORY_SHOW_NEW_LATER", "1"), ("VICTORY_UPLOAD_AHEAD", "1")];
+    let unsent = ("VICTORY_REVIEW_UNSENT", "1");
+    // (Shown at once, a slot shows a texture whose list is never sent.)
+    child("live_child", &[]);
+    child("live_child", &[play[0], unsent]);
+    for keep in ["0", "1", "2", "checked"] {
+        let mut env = play.to_vec();
+        env.extend([unsent, ("VICTORY_KEEP_SHOWN", keep)]);
+        child("live_child", &env);
+    }
+}
+
+#[test]
+fn slots_that_lose_what_they_show_are_shown_again() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    child("live_child", &[("VICTORY_REVIEW_LOSE", "1")]);
+    child("live_child", &[("VICTORY_REVIEW_LOSE", "1"), ("VICTORY_SHOW_AFTER", "1")]);
 }
 
 /// Slots that fit nowhere do not keep those that fit from being looked at,

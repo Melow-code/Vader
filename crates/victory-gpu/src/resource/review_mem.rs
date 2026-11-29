@@ -414,3 +414,40 @@ fn what_is_streamed_in_before_the_old_copy_goes_is_shown_unread() {
     let (ok, text) = child("resource::review_mem::between_child", &SWITCHES);
     assert!(ok, "{text}");
 }
+
+/// A parked slot written again is looked at as one uploaded is: the looks
+/// grow apart and end, they do not start over at each one.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn looks_child() {
+    if !here() {
+        return;
+    }
+    let mut rig = Rig { heaps: Vec::new(), read: vec![1], bake: false };
+    let h = rig.heap();
+    let (a, b) = (Texture::new(1), Texture::new(2));
+    rig.write(h, 1, &a, 0);
+    rig.write(h, 2, &b, 0);
+    rig.until("the first uploads", 400, || rig.shows(h, 1) && rig.shows(h, 2));
+    rig.idle();
+    rig.evict(true);
+    assert!(!b.has_copy());
+    rig.write(h, 2, &b, 0);
+    rig.frames(20);
+    assert!(!rig.shows(h, 2) && parked_now() == 1);
+    let began = std::time::Instant::now();
+    while began.elapsed().as_millis() < 3000 {
+        rig.frame();
+    }
+    let looks = descriptor::heap(h).host().unwrap().texture_slot_checked(2).map(|c| c.3);
+    eprintln!("REVIEW: looks at a parked slot after three seconds: {looks:?}");
+    assert!(!rig.shows(h, 2) && !b.has_copy());
+    assert!(looks.is_none_or(|n| n >= 2), "{looks:?}");
+    alive();
+}
+
+#[test]
+fn looks_at_a_parked_slot_end() {
+    let (ok, text) = child("resource::review_mem::looks_child", &SWITCHES);
+    assert!(ok, "{text}");
+}

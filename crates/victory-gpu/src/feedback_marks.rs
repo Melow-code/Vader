@@ -127,6 +127,11 @@ impl Parked {
         was.is_none()
     }
 
+    /// Whether slot `index` of `heap` is parked with `texture`.
+    pub(crate) fn holds(&self, heap: usize, index: u32, texture: usize) -> bool {
+        self.by_slot.get(&(index, heap)) == Some(&texture)
+    }
+
     /// `slot` is none of `texture`'s any more.
     fn leaves(&mut self, texture: usize, slot: (u32, usize)) {
         if let Some(slots) = self.by_texture.get_mut(&texture) {

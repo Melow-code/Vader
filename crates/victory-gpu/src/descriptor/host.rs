@@ -396,6 +396,46 @@ fn begun_before(view: &View) -> Option<u64> {
     crate::pool::begun_before(texture)
 }
 
+/// How often each slot (heap, index) was tried again for its record
+/// ([`HostHeap::texture_slot_again`]): record, times, the next not before.
+#[derive(Default)]
+struct Again(std::collections::HashMap<(usize, u32), (u64, u32, u64)>);
+
+static AGAIN: Mutex<Option<Again>> = Mutex::new(None);
+
+impl Again {
+    /// Times for one record.
+    const MOST: u32 = 10;
+    /// Slots kept at most: past them all begin anew.
+    const SLOTS: usize = 1 << 16;
+
+    /// Whether `slot` is tried for `key` at `frame`; else the frame it is
+    /// tried in, if at all.
+    fn ask(&mut self, slot: (usize, u32), key: u64, frame: u64) -> Result<(), Option<u64>> {
+        if self.0.len() >= Self::SLOTS && !self.0.contains_key(&slot) {
+            self.0.clear();
+        }
+        let e = self.0.entry(slot).or_insert((key, 0, 0));
+        if e.0 != key {
+            *e = (key, 0, 0);
+        }
+        if e.1 >= Self::MOST {
+            return Err(None);
+        }
+        if frame < e.2 {
+            return Err(Some(e.2));
+        }
+        e.1 += 1;
+        e.2 = frame + (4 << e.1);
+        Ok(())
+    }
+
+    /// `slot` shows its texture.
+    fn shown(&mut self, slot: (usize, u32)) {
+        self.0.remove(&slot);
+    }
+}
+
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
 /// those that were given the neutral texture meanwhile; those not shown any
 /// more when their time came.
@@ -683,7 +723,11 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
-    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    take_pending_from(&mut PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner()), id)
+}
+
+/// [`take_pending_list_flip`], the lock held.
+fn take_pending_from(pending: &mut Vec<PendingListFlip>, id: u64) -> Option<Flip> {
     let pos = pending.iter().position(|p| p.id == id)?;
     let entry = pending.swap_remove(pos);
     PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
@@ -3556,6 +3600,55 @@ impl HostHeap {
             || FLIPS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(is)
     }
 
+    /// Slot `index` does not show the record at `handle`, though all was done
+    /// for that: whether to try once more. The first time at once, then after
+    /// waits that double (a view the host refuses for good was uploaded for
+    /// every few frames), [`Again::MOST`] times in all for one record. A slot
+    /// noted as made from the record that holds nothing (its view could not be
+    /// made then) is to be made again. If not now: the frame to ask again in.
+    pub(crate) fn texture_slot_again(&self, index: u32, handle: u64, frame: u64) -> Result<(), Option<u64>> {
+        let key = record_key(handle);
+        let slot = (std::ptr::from_ref(self) as usize, index);
+        if key == 0 {
+            return Err(None);
+        }
+        AGAIN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().ask(slot, key, frame)?;
+        let _made = self.made.lock(index);
+        if self.made.get(index) == Some(key) && self.kept_in(index).is_none_or(|kept| is_stand_in(&kept)) {
+            self.quick_is(index, 0);
+            self.made.set(index, 0);
+        }
+        Ok(())
+    }
+
+    /// Slot `index` shows its texture: what [`HostHeap::texture_slot_again`]
+    /// knew of it is over.
+    pub(crate) fn texture_slot_shown(&self, index: u32) {
+        if let Some(again) = AGAIN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            again.shown((std::ptr::from_ref(self) as usize, index));
+        }
+    }
+
+    /// What is known of slot `index`'s tries (tests).
+    #[cfg(test)]
+    pub(crate) fn test_tried(&self, index: u32) -> Option<(u64, u32, u64)> {
+        AGAIN.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.0.get(&(std::ptr::from_ref(self) as usize, index)).copied()
+    }
+
+    /// Slot `index` is noted as made from the record at `handle` and holds
+    /// nothing, as [`HostHeap::mirror`] leaves one whose view could not be
+    /// made (tests).
+    #[cfg(test)]
+    pub(crate) fn test_refused(&self, index: u32, handle: u64) {
+        let _made = self.made.lock(index);
+        let key = record_key(handle);
+        self.made.set(index, key);
+        null_view(self.at(index));
+        self.put(index);
+        self.keep(index, None);
+        self.quick_is(index, key);
+    }
+
     /// A slot loses what it shows, with nothing to tell of it (tests).
     #[cfg(test)]
     pub(crate) fn test_lose(&self, index: u32) {
@@ -3609,23 +3702,32 @@ impl HostHeap {
             MOVED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(slot, (shown, key));
             return false;
         }
-        {
-            let _made = self.made.lock(index);
-            if self.made.get(index) != Some(shown) {
-                return false;
-            }
-            self.quick_is(index, 0);
-            self.made.set(index, 0);
-            let kept = neutral_for(&new, self.at(index));
-            self.put(index);
-            self.clear_twin(index);
-            self.keep(index, kept);
+        if !self.let_go_for(index, handle, (shown, key), &new) {
+            return false;
         }
         static LET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = LET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(n, slot = index, "a slot that showed another texture while its own waits for room shows the neutral one");
         }
+        true
+    }
+
+    /// Slot `index`, which shows record `pair.0`, shows the neutral texture
+    /// until the texture of record `pair.1` (viewed by `new`) is shown.
+    /// Not if the title wrote another record meanwhile (the one the slot
+    /// shows, say: that was not queued, nothing had changed for it).
+    fn let_go_for(&self, index: u32, handle: u64, pair: (u64, u64), new: &View) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(pair.0) || record_key(handle) != pair.1 {
+            return false;
+        }
+        self.quick_is(index, 0);
+        self.made.set(index, 0);
+        let kept = neutral_for(new, self.at(index));
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
         true
     }
 
@@ -3692,10 +3794,14 @@ impl HostHeap {
             // Call a `&self` method so Rust 2021+ moves the whole `guard`
             // into this closure rather than copying `guard.0` and dropping
             // `guard` immediately at the end of `flip()`.
-            let Some(mut flip) = take_pending_list_flip(guard.id()) else {
+            // (In one of the two at any moment: one that is in neither counts
+            // as lost, [`HostHeap::texture_slot_flips`].)
+            let after = crate::host::submissions().0;
+            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut flip) = take_pending_from(&mut pending, guard.id()) else {
                 return;
             };
-            flip.after = crate::host::submissions().0;
+            flip.after = after;
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -3831,7 +3937,7 @@ impl HostHeap {
         // made from it now: queued again below. Nothing else asked for them
         // (the pass was done with them when it recorded the upload), and
         // they showed the neutral texture for good.
-        let mut lost: Vec<u32> = Vec::new();
+        let mut lost: Vec<(u32, u64, bool)> = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -3848,7 +3954,7 @@ impl HostHeap {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 if f.key != 0 && record_key(f.handle) == f.key {
-                    lost.push(f.index);
+                    lost.push((f.index, f.handle, true));
                 }
                 continue;
             };
@@ -3860,7 +3966,7 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
-                    lost.push(f.index);
+                    lost.push((f.index, f.handle, false));
                     continue;
                 }
             }
@@ -3896,12 +4002,16 @@ impl HostHeap {
                     flipped += 1;
                 }
             } else {
-                lost.push(f.index);
+                lost.push((f.index, f.handle, true));
             }
         }
-        for index in lost {
+        for (index, handle, made) in lost {
             LATE[5].fetch_add(1, Relaxed);
-            self.texture_slot_read_again(index);
+            // (One whose view could not be made: a few times. One whose memory
+            // is away waits for that in the queue.)
+            if !made || self.texture_slot_again(index, handle, crate::frame::current()).is_ok() {
+                self.texture_slot_read_again(index);
+            }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);
         flipped + late_flipped
@@ -8117,6 +8227,11 @@ mod tests {
         assert!(!heap.texture_slot_held_back(1, handle(&wide)), "of another size");
         assert!(!heap.texture_slot_held_back(1, handle(&moved)), "the same bytes elsewhere");
         assert!(heap.made(1) && heap.kept_in(1).is_some());
+        // The title wrote the old record back while the memory was read.
+        let (own, wanted) = (record_key(handle(&a)), record_key(handle(&other)));
+        let seen = view_at(wanted as u32, (wanted >> 32) as u32).unwrap();
+        assert!(!heap.let_go_for(1, handle(&a), (own, wanted), &seen), "it shows its own again");
+        assert!(heap.made(1));
         assert!(heap.texture_slot_held_back(1, handle(&other)), "another texture");
         assert!(!heap.made(1));
         assert!(!heap.texture_slot_held_back(1, handle(&other)), "nothing left to let go");

@@ -111,6 +111,11 @@ pub(crate) fn park(heap: usize, index: u32, texture: usize, by_queue: bool) {
     }
 }
 
+/// Whether slot `index` of the view heap at `heap` is parked with `texture`.
+pub(crate) fn is_parked(heap: usize, index: u32, texture: usize) -> bool {
+    evict_on() && parked().holds(heap, index, texture)
+}
+
 /// `texture` was given its host copy again: its parked slots are queued.
 pub(crate) fn texture_back(texture: usize) {
     if evict_on() {
