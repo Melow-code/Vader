@@ -134,6 +134,36 @@ fn a_window_a_slot_shows_does_not_leave_the_card() {
     drop(slot);
 }
 
+/// Windows the CPU fills through the bus (`VICTORY_WINDOWS_BAR_MB`) have a
+/// room of their own: they take none of the other's, so nothing is sent off
+/// the card for a place that is being given already.
+#[test]
+fn mapped_windows_take_no_room_of_the_others() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    if !ready() {
+        return;
+    }
+    let _on = On::new();
+    let at = title(32 << 20);
+    let [cold, mapped, hot] = [0, 1, 2].map(|n| (at + n * WINDOW, WINDOW));
+    let mut map = BTreeMap::new();
+    map.insert(cold, window(cold.0, cold.1, true));
+    map.insert(hot, window(hot.0, hot.1, false));
+    let bar = Arc::into_inner(window(mapped.0, mapped.1, false)).map(|mut s| {
+        s.mapped = true;
+        crate::shadow::WINDOW_MAPPED_BYTES.fetch_add(WINDOW, Ordering::Relaxed);
+        Arc::new(s)
+    });
+    map.insert(mapped, bar.unwrap());
+    map[&cold].heat.asked();
+    for _ in 0..1000 {
+        map[&hot].heat.asked();
+    }
+    // Room for two: one has it, one's memory is on its way out.
+    look(&mut map, 2 * WINDOW, 2 * WINDOW);
+    assert!(map.contains_key(&cold), "sent off the card for a place that is coming");
+}
+
 /// A window that is asked for no more does not move at all, on whichever side.
 #[test]
 fn a_window_once_asked_for_stays_where_it_is() {
