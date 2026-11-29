@@ -1882,6 +1882,8 @@ mod tests {
 pub(crate) mod places;
 
 #[cfg(all(test, windows))]
+pub(crate) mod places_review;
+#[cfg(all(test, windows))]
 mod places_tests;
 #[cfg(all(test, windows))]
 mod review_geom;

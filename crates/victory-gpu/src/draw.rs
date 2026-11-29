@@ -7320,3 +7320,5 @@ mod zero_alloc_tests {
 
 #[cfg(all(test, windows))]
 mod review_geom;
+#[cfg(all(test, windows))]
+mod review_room;
