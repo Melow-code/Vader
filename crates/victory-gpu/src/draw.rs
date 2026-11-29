@@ -1739,6 +1739,23 @@ impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
+        if self.sample_mask.is_some() && crate::pipeline::is_graphics(pipeline) {
+            self.graphics_pipeline_set();
+        }
+    }
+
+    /// A graphics pipeline set brings its own sample mask: the one of
+    /// `OMSetSampleMaskX` lasts until then, and the title sets it again
+    /// behind the pipeline where it wants one. Kept across it, the draws of
+    /// the pipelines after it lost a quarter to three quarters of their
+    /// pixels, in a pattern of 2x2. (A compute pipeline leaves it.)
+    /// `VICTORY_SAMPLE_MASK_KEPT=1`: kept, as before.
+    fn graphics_pipeline_set(&mut self) {
+        static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK_KEPT").is_some_and(|v| v == "1")) {
+            self.rebound(OTHERS, self.sample_mask.is_some());
+            self.sample_mask = None;
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
