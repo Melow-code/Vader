@@ -4992,14 +4992,16 @@ mod tests {
         BESIDE.set(block(two));
         PUBLISHED.clear(block(one));
         PUBLISHED.clear(block(two));
+        // (Before it is queued: from then on any test's thread that takes the
+        // guards settles it.)
+        assert!(unsettled(block(one), block(one) + 1));
+        assert!(unsettled(block(two), block(two) + 1));
+        assert!(!writable(two));
         {
             let mut opened = OPENED.lock().unwrap();
             opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
             TO_SETTLE.store(opened.len(), std::sync::atomic::Ordering::SeqCst);
         }
-        assert!(unsettled(block(one), block(one) + 1));
-        assert!(unsettled(block(two), block(two) + 1));
-        assert!(!writable(two));
         {
             // Whoever takes the lock next settles it: only this entry's bits
             // go; the guard taken since keeps its notes at both views.

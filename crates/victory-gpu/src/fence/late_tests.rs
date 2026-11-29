@@ -51,8 +51,10 @@ fn a_wait_ends_when_the_card_is_lost() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // (It ends by an abort, which Windows reports on first: the half minute
+    // there was did not do on a busy VM, with the failure said long before.)
     let started = Instant::now();
-    while run.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(30) {
+    while run.try_wait().unwrap().is_none() && started.elapsed() < Duration::from_secs(180) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let ended = run.try_wait().unwrap().is_some();
