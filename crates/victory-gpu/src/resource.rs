@@ -5926,6 +5926,37 @@ mod tests {
         assert!(!has_twin(std::ptr::null()));
     }
 
+    /// A draw into a depth texture finds it ready to be drawn into after its
+    /// twin was copied into it, also when nothing else changed for the draw
+    /// (it was left a copy's destination, and the draws into it undefined).
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_texture_is_drawable_again_after_its_twin_is_copied_into_it() {
+        const DEPTH_WRITE: u32 = 0x10;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let (null, mut depth) = (std::ptr::null(), std::ptr::null());
+        let desc = ResourceDesc { flags: 6, ..texture(4, 4, 55, 1) };
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, DEPTH_WRITE, null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
+        let _owner = Held(depth);
+        let list = host.new_list().unwrap();
+        let mut state = crate::draw::State::drawing_into(depth);
+        let draw = |state: &mut crate::draw::State| {
+            let has_twin = list.twin_use(depth, false, true);
+            state.depth_ready(&list, DEPTH_WRITE, has_twin);
+        };
+        draw(&mut state);
+        assert!(list.transition(depth, DEPTH_WRITE).is_none());
+        // A dispatch that writes the twin.
+        assert!(list.twin_use(depth, true, true), "a twin");
+        list.twins_written();
+        draw(&mut state);
+        assert!(list.transition(depth, DEPTH_WRITE).is_none(), "left as the copy had it");
+        list.close();
+        host.execute(&[&list]);
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
