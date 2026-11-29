@@ -189,6 +189,19 @@ fork's constant.
 | `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
 | `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
+| `VICTORY_AMBIENT_WORLD=0` | the estimate from the picture alone, as it was; a number over 1: how many times the surroundings' light a spot may be before it counts by its square root (8) |
+
+The estimate from the picture alone goes with the view: the camera turned down
+on a dark ground has no sky in it, the ground goes black and the title's own
+light, held to four times the estimate, with it. And every cell lights every
+point, through walls. `ambient/world.rs` (on unless `VICTORY_AMBIENT_WORLD=0`)
+keeps the surfaces seen around the eye in a map of directions, in the world, and
+gathers from that those that face a point and that nothing in the map stands
+before. It looks for the camera in the constants of the programs the stand-in
+follows (a view-projection matrix is known by what it must be); the log has
+"the camera is in the title's constants", "the camera's place in the title's
+constants", or "no camera in this program's constants". Without one the map is
+what the picture shows.
 
 It is off while the builder runs.
 
