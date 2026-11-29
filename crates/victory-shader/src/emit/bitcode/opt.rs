@@ -2740,11 +2740,12 @@ impl Module {
         writes
     }
 
-    /// A constant table no remaining load reads leaves the module (the
-    /// validator refuses an internal declaration nothing uses). Shared
-    /// memory stays declared whether it is read or not.
+    /// A constant table no remaining load reads, or shared memory nothing
+    /// names any more (loads whose values nothing reads), leaves the module:
+    /// the validator refuses an internal declaration nothing uses.
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        const SHARED: u32 = 3;
+        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none() && g.space != SHARED).collect();
         if used.iter().all(|&u| u) {
             return;
         }
@@ -4299,6 +4300,28 @@ mod tests {
         assert!(!k.m.blocks[outer].body.contains(&inst_id(dbl_inv)));
         assert!(!k.m.blocks[inner].body.contains(&inst_id(dbl_inv)));
         k.m.write();
+    }
+
+    /// Shared memory whose only load nothing reads is no declaration left unused; one that is
+    /// stored to stays.
+    #[test]
+    fn shared_memory_nothing_names_leaves_the_module() {
+        for stored in [false, true] {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let p = k.m.element(k.b, lds, k0);
+            k.m.load(k.b, p);
+            if stored {
+                k.m.store(k.b, p, k1);
+            }
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(ALL);
+            assert_eq!(k.m.globals.len(), usize::from(stored));
+            k.m.write();
+        }
     }
 
     #[test]

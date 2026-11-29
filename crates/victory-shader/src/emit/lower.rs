@@ -349,6 +349,8 @@ struct Lower<'a> {
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
+    /// Why what the current instruction keeps of its old result has no form.
+    formless: Option<Why>,
     /// See [`ordered_section`] (pixel programs).
     ordered: HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
@@ -1647,6 +1649,8 @@ thread_local! {
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_zeros`].
+    static ZEROS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
@@ -1741,14 +1745,43 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
+#[cfg(all(test, windows))]
+pub(super) fn in_folded() -> bool {
+    FOLDED.get()
+}
+
 /// Lowers a folded program (`crate::fold`): one host wave is one console wave, so a mask
 /// written in a block every lane runs is a ballot of every console lane's bit, whatever
 /// lanes it holds outside EXEC ([`Lower::mask_dword`]).
 pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
-    let was = FOLDED.replace(true);
-    let r = f();
-    FOLDED.set(was);
-    r
+    // (put back when `f` panics too: pipeline workers catch that and go on to other programs on
+    // this thread)
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOLDED.set(self.0);
+        }
+    }
+    let _was = Reset(FOLDED.replace(true));
+    f()
+}
+
+/// Runs `f` with a folded program's values without a form (through a join of joins, or kept by a
+/// write under EXEC) taken as zero, as in every other program, where it would be refused.
+pub(super) fn with_zeros<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ZEROS.set(self.0);
+        }
+    }
+    let _was = Reset(ZEROS.replace(true));
+    f()
+}
+
+/// Whether a value without a form stops the program rather than being a silent zero.
+fn strict_values() -> bool {
+    FOLDED.get() && !ZEROS.get()
 }
 
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
@@ -1983,9 +2016,15 @@ pub(super) fn selects_on_mask_data(st: &Structured, i: &Inst) -> bool {
     let Fields::Valu(v) = &i.fields else {
         return false;
     };
-    i.name() == "v_cndmask_b32"
-        && matches!(v.src.get(2), Some(&Operand::Scalar { code, .. })
-            if i.read(Reg::S(code)).is_some_and(|m| !st.masks.contains_key(&m)))
+    (i.name() == "v_cndmask_b32" || i.name().contains("_co_ci_"))
+        && match v.src.get(2) {
+            Some(&Operand::Scalar { code, .. }) => {
+                i.read(Reg::S(code)).is_some_and(|m| !st.masks.contains_key(&m))
+            }
+            // (no lane and every lane need no lane numbers)
+            Some(&Operand::Const(k)) => (129..=208).contains(&k) && k != 193,
+            _ => false,
+        }
 }
 
 /// The parameters packing 16-bit rows two per dword and where each lays
@@ -2243,7 +2282,9 @@ impl<'a> Lower<'a> {
                     || selects_on_mask_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // (a folded program's masks are dwords of lane numbers)
+                || FOLDED.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -2505,6 +2546,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
+            formless: None,
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
@@ -5404,6 +5446,17 @@ impl<'a> Lower<'a> {
                     .copied()
                     .unwrap_or("a lane mask from a carry")
             }),
+            // SCC of a mask operation: whether some lane of the wave has the bit. Its own block
+            // asks, where that is every lane.
+            Atom::Uniform(v)
+                if self.x.st.scc_some.contains_key(&v)
+                    && matches!(self.vals.get(&v), None | Some(Val::Missing(_)))
+                    && self.every_lane.as_ref().is_some_and(|all| self.def_block.get(&v).is_some_and(|&b| all[b])) =>
+            {
+                let x = self.scc_some(v)?;
+                self.vals.insert(v, Val::Bit(x));
+                Ok(x)
+            }
             Atom::Uniform(v) => match self.get(v)? {
                 Val::Bit(x) => Ok(x),
                 Val::I32(x) => {
@@ -6184,6 +6237,62 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(at, pred::NE, t, z)
     }
 
+    /// This lane's bit of the mask that is `inst`'s third source (a select's, a carry-in);
+    /// `untracked` for one without a form.
+    fn mask_operand(&mut self, inst: &Inst, untracked: Why) -> Result<V, Why> {
+        let c = self.cur;
+        let Fields::Valu(v) = &inst.fields else { unreachable!() };
+        let wave64 = self.x.native.wave64;
+        let (lo, hi) = match v.src.get(2) {
+            Some(&Operand::Scalar { code, .. }) => {
+                let m = inst.read(Reg::S(code)).ok_or(untracked)?;
+                if let Some(m) = self.x.st.masks.get(&m).copied() {
+                    return self.boolean(m, c);
+                }
+                // A carry-in joined by paths is the structure's to follow.
+                // Nor is one held as a number taken where lanes part: there the fold is exact.
+                if self.mask_data != MaskData::Console
+                    || inst.name() != "v_cndmask_b32" && (!FOLDED.get() || self.phi_at.contains_key(&m))
+                {
+                    return Err(untracked);
+                }
+                // A mask the code holds as a number (a constant bit pattern: every other lane,
+                // every other pair...): this lane's bit of it. Exact where host lanes are the
+                // console's. Each host wave taken as a wave of its own has no console lane
+                // numbers to pick the bits by.
+                if self.local {
+                    return Err("a constant lane mask in a half-wave");
+                }
+                let lo = self.i32_of(m).map_err(|_| untracked)?;
+                // wave64: the register after it holds lanes 32-63.
+                let hi = match wave64 {
+                    true => {
+                        let h = inst.read(Reg::S(code + 1)).ok_or(untracked)?;
+                        Some(self.i32_of(h).map_err(|_| untracked)?)
+                    }
+                    false => None,
+                };
+                (lo, hi)
+            }
+            // An inline constant, sign-extended: all lanes, none, or some by number.
+            Some(&Operand::Const(k @ 128..=208)) => {
+                let k = crate::resource::inline(k).ok_or(untracked)?;
+                if k == 0 || k == u32::MAX {
+                    return Ok(self.s.m.bool(k != 0));
+                }
+                // (as above: until the fold, no program with one translated)
+                if !FOLDED.get() || self.mask_data != MaskData::Console || !self.console_lanes || self.local {
+                    return Err(untracked);
+                }
+                let lo = self.s.m.i32(k);
+                (lo, wave64.then(|| self.s.m.i32(if (k as i32) < 0 { u32::MAX } else { 0 })))
+            }
+            _ => return Err(untracked),
+        };
+        self.cross_lane(false)?;
+        Ok(self.lane_bit(c, lo, hi))
+    }
+
     /// The value of the high dword of the wave64 register pair whose low
     /// dword holds `lo` (none in wave32).
     fn pair_high(&self, lo: Value) -> Option<Value> {
@@ -6257,18 +6366,39 @@ impl<'a> Lower<'a> {
         let Some(new) = inst.write(reg) else { return };
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) => {
-                let old = match inst.read(reg).map(|o| self.i32_of(o)) {
-                    Some(Ok(o)) => o,
-                    // The validator refuses reads of undef.
-                    _ => self.s.m.i32(0),
-                };
+                let old = self.old_value(inst, reg);
                 let v = self.s.m.select(self.cur, g, x, old);
                 self.s.m.tag(v, Tag::Guard);
                 v
             }
             _ => x,
         };
-        self.vals.insert(new, Val::I32(x));
+        let val = match self.formless.take() {
+            Some(why) => Val::Missing(why),
+            None => Val::I32(x),
+        };
+        self.vals.insert(new, val);
+    }
+
+    /// What `reg` holds before `inst`, some of which it keeps; 0 for nothing (the validator
+    /// refuses reads of undef). For a value that has no form too, but a folded program's result
+    /// then has none either ([`Self::formless`], [`strict_values`]).
+    fn old_value(&mut self, inst: &Inst, reg: Reg) -> V {
+        let Some(old) = inst.read(reg) else {
+            return self.s.m.i32(0);
+        };
+        match self.i32_of(old) {
+            Ok(x) => x,
+            Err(_) => {
+                if strict_values()
+                    && let Some(&Val::Missing(why)) = self.vals.get(&old)
+                    && !self.dead(old, &mut Vec::new())
+                {
+                    self.formless = Some(why);
+                }
+                self.s.m.i32(0)
+            }
+        }
     }
 
     /// The SDWA destination selection: a byte or word, and what the other
@@ -6300,10 +6430,7 @@ impl<'a> Lower<'a> {
         if unused != 2 {
             return field;
         }
-        let old = match inst.read(reg).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) => o,
-            _ => self.s.m.i32(0),
-        };
+        let old = self.old_value(inst, reg);
         let keep = self.s.m.i32(!((((1u64 << width) - 1) as u32) << at));
         let old = self.s.m.bin(c, Bin::And, old, keep);
         self.s.m.bin(c, Bin::Or, old, field)
@@ -7423,6 +7550,7 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
+        self.formless = None;
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -10100,6 +10228,12 @@ impl<'a> Lower<'a> {
             return r;
         }
         let mut guard = self.guard(b, i)?;
+        // `v_writelane_b32` ignores EXEC: the lane it names may be off, and a folded program's
+        // EXEC is whichever half's copies ran last. (Where a skip was left out the console does
+        // not come here with no lane left: there EXEC stays asked, `ir::Program::idle`.)
+        if name == "v_writelane_b32" && !self.x.p.idle.contains(&inst.machine.offset) {
+            guard = None;
+        }
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
@@ -10263,6 +10397,22 @@ impl<'a> Lower<'a> {
             });
         }
         Ok((r, enable))
+    }
+
+    /// The lane a `v_readlane_b32` or `v_writelane_b32` names: in a compute program the console's,
+    /// its number modulo the wave's lanes.
+    fn lane_operand(&mut self, inst: &Inst) -> Result<V, Why> {
+        let lane = self.src(inst, 1)?;
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let wave = self.wave();
+        let given = matches!(v.src.get(1), Some(&Operand::Const(c @ 128..=191)) if u32::from(c) - 128 < wave);
+        if given || self.mask_data != MaskData::Console {
+            return Ok(lane);
+        }
+        let last = self.s.m.i32(wave - 1);
+        Ok(self.s.m.bin(self.cur, Bin::And, lane, last))
     }
 
     fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
@@ -10971,41 +11121,7 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cndmask_b32" => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                    _ => None,
-                };
-                const UNTRACKED: Why = "a select on an untracked mask";
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
-                    Some(m) => self.boolean(m, c)?,
-                    // A mask the code holds as a number (a constant bit
-                    // pattern: every other lane, every other pair...):
-                    // this lane's bit of it. Exact where host lanes are
-                    // the console's.
-                    None if self.mask_data == MaskData::Console => {
-                        // Each host wave taken as a wave of its own has no
-                        // console lane numbers to pick the bits by.
-                        if self.local {
-                            return Err("a constant lane mask in a half-wave");
-                        }
-                        let m = mask.ok_or(UNTRACKED)?;
-                        let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
-                        // wave64: the register after it holds lanes 32-63.
-                        let high = match v.src.get(2) {
-                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
-                                Some(inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?)
-                            }
-                            _ => None,
-                        };
-                        let hi = match high {
-                            Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
-                            None => None,
-                        };
-                        self.cross_lane(false)?;
-                        self.lane_bit(c, lo, hi)
-                    }
-                    None => return Err(UNTRACKED),
-                };
+                let cond = self.mask_operand(inst, "a select on an untracked mask")?;
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
@@ -11023,14 +11139,7 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
-                    };
-                    let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
-                        .ok_or("a carry-in from an untracked mask")?;
-                    Some(self.boolean(m, c)?)
+                    Some(self.mask_operand(inst, "a carry-in from an untracked mask")?)
                 } else {
                     None
                 };
@@ -11126,7 +11235,7 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, lane) = (s(self, 0)?, self.lane_operand(inst)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -11185,7 +11294,7 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                let (a, lane) = (s(self, 0)?, self.lane_operand(inst)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };
@@ -11651,10 +11760,7 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) if keep => o,
-            _ => self.s.m.i32(0),
-        };
+        let old = if keep { self.old_value(inst, Reg::V(reg)) } else { self.s.m.i32(0) };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
         let x = self.s.m.bin(c, Bin::And, x, low);
         let r = if sext {
@@ -13128,10 +13234,7 @@ impl<'a> Lower<'a> {
     /// results keep the register's high half (GFX10).
     fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
-        let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
-            Some(Ok(o)) => o,
-            _ => self.s.m.i32(0),
-        };
+        let old = self.old_value(inst, Reg::V(reg));
         let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
         let old = self.s.m.bin(c, Bin::And, old, high);
         let x = self.s.m.bin(c, Bin::And, x, low);
@@ -15114,9 +15217,9 @@ impl<'a> Lower<'a> {
         e
     }
 
-    fn fill_phis(&mut self) -> Result<(), Stop> {
+    fn fill_mask_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
-        // Lane-mask joins first (what an edge brings may ask for more joins,
+        // Lane-mask joins (what an edge brings may ask for more joins,
         // of masks and of numbers): each edge's mask as the structure
         // tracked it, a constant or a scalar-built one included.
         let st = self.x.st;
@@ -15136,6 +15239,12 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        Ok(())
+    }
+
+    fn fill_phis(&mut self) -> Result<(), Stop> {
+        let p = self.x.p;
+        self.fill_mask_phis()?;
         // A join that only another join reads is read wherever that one is. Left
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
@@ -15146,7 +15255,9 @@ impl<'a> Lower<'a> {
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some())
+            // (a folded program asks first: `emit` then takes it with the zeros, and says so)
+            || strict_values();
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
@@ -15254,6 +15365,9 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        // (a join of numbers one of which is a lane mask takes that mask's ballot, which may ask
+        // for lane-mask joins nothing else read)
+        self.fill_mask_phis()?;
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }

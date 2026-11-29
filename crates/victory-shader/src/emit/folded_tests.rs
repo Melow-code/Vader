@@ -1072,3 +1072,379 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
 }
+
+/// `v1..v4` = t + 1..4, `s12` = 1, `s13` = 2.
+fn first_four() -> Code {
+    let mut c = Code::default();
+    for v in 1..5u8 {
+        c.vop2("v_add_nc_u32", v, int(i32::from(v)), 0);
+    }
+    c.a.sop1("s_mov_b32", 12, int(1));
+    c.a.sop1("s_mov_b32", 13, int(2));
+    c
+}
+
+/// Runs `c` with v1..v4, s12 and s13 of each of 64 lanes stored behind it, translated as a
+/// title's program, and compares them with `want(constants, lane)`.
+fn check_translated<const N: usize>(mut c: Code, sets: &[[u32; N]], want: impl Fn(&[u32; N], u32) -> [u32; 6]) {
+    c.vop2("v_lshlrev_b32", 10, int(5), 0);
+    for v in 1..5u8 {
+        c.store(v, 10, 4 * u32::from(v - 1));
+    }
+    for (k, s) in [12u8, 13].into_iter().enumerate() {
+        c.a.vop1("v_mov_b32", 11, sgpr(s));
+        c.store(11, 10, 16 + 4 * k as u32);
+    }
+    let shader = folded_as_translated(&native(&c.words(), 64, 0));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    for k in sets {
+        let Some(out) = run(&shader, k, 64 * 8) else { return };
+        for t in 0..64u32 {
+            let got = &out[8 * t as usize..8 * t as usize + 6];
+            assert_eq!(got, want(k, t), "constants {k:x?}, lane {t}: v1..v4, s12, s13");
+        }
+    }
+}
+
+/// Scalar code behind a skip on EXEC is the wave's: it runs when some lane is left, and what it
+/// sets is every lane's, of those that were skipped too.
+#[test]
+fn a_scalar_set_behind_a_skip_is_every_lanes() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.branch("s_cbranch_execz", "over");
+    c.a.sop1("s_mov_b32", 12, int(9));
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("over");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[20], [40], [0], [64], [1]], |&[s0], t| {
+        [t + 1, t + 2 + if t < s0 { 40 } else { 0 }, t + 3, t + 4, if s0 > 0 { 9 } else { 1 }, 2]
+    });
+}
+
+/// A skip whose condition over both halves' compares is too large to follow lane by lane: the
+/// fold takes it wave-wide from the start.
+#[test]
+fn a_condition_too_large_lane_by_lane_is_folded() {
+    let mut c = first_four();
+    let mask = |i: u8| 44 + 2 * i;
+    for i in 0..8 {
+        c.vop2("v_add_nc_u32", 1 + i % 4, int(3), 1 + i % 4);
+        c.a.vop3("v_cmp_gt_u32", mask(i), 0, &[sgpr(0), vgpr(1 + i % 4)]);
+    }
+    c.a.sop1("s_mov_b64", 20, int(0));
+    for i in 0..8 {
+        c.vop2("v_add_nc_u32", 1 + i % 4, int(5), 1 + i % 4);
+        c.a.vop3("v_cmp_ne_u32", 22, 0, &[sgpr(1), vgpr(1 + i % 4)]);
+        c.a.sop2("s_and_b64", 24, sgpr(22), sgpr(mask(i)));
+        c.a.sop2("s_or_b64", 20, sgpr(20), sgpr(24));
+    }
+    c.a.sop1("s_and_saveexec_b64", 30, sgpr(20));
+    c.branch("s_cbranch_execz", "over");
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("over");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[40, 30], [3, 7], [0, 0], [90, 41]], |&[s0, s1], t| {
+        let mut v = [t + 1, t + 2, t + 3, t + 4];
+        let mut first = [false; 8];
+        for i in 0..8 {
+            v[i % 4] += 3;
+            first[i] = s0 > v[i % 4];
+        }
+        let mut on = false;
+        for i in 0..8 {
+            v[i % 4] += 5;
+            on |= first[i] && s1 != v[i % 4];
+        }
+        [v[0], v[1] + if on { 40 } else { 0 }, v[2], v[3], 1, 2]
+    });
+}
+
+/// A join of numbers one of which is a lane mask asks for the mask's ballot when the joins are
+/// filled; what that ballot reads is a join of masks nothing else read.
+#[test]
+fn a_join_of_masks_only_a_late_ballot_reads_has_its_values() {
+    let mut c = first_four();
+    // (a program with the console's lanes: the constant joined with the mask is one of lanes)
+    c.a.vop3("v_mbcnt_lo_u32_b32", 3, 0, &[int(-1), int(0)]);
+    c.vopc("v_cmp_gt_u32", sgpr(0), 0);
+    c.a.sopc("s_cmp_eq_u32", sgpr(1), int(7));
+    c.branch("s_cbranch_scc1", "a");
+    c.vopc("v_cmp_gt_u32", int(25), 0);
+    c.label("a"); // VCC: a join of masks
+    c.a.sopc("s_cmp_eq_u32", sgpr(2), int(9));
+    c.branch("s_cbranch_scc1", "b");
+    c.a.sop2("s_and_b32", 12, Src::Lit(0x5A5A_FFFF), sgpr(VCC));
+    c.vop2("v_add_nc_u32", 4, int(1), 4);
+    c.label("b"); // s12: a number or a mask's dword
+    check_translated(c, &[[40, 0, 0], [40, 7, 0], [3, 7, 0], [0, 7, 9]], |&[s0, s1, s2], t| {
+        let n = if s1 == 7 { s0 } else { 25 };
+        let mask = (0..32).filter(|&l| l < n).fold(0u32, |m, l| m | 1 << l);
+        let (s12, v4) = if s2 == 9 { (1, 0) } else { (mask & 0x5A5A_FFFF, 1) };
+        [t + 1, t + 2, t.min(32), t + 4 + v4, s12, 2]
+    });
+}
+
+/// A test of EXEC behind a label: a jump comes there with EXEC as a run left it (one half's
+/// lanes), the code above the label leaves it whole. The two must not be taken for one another.
+#[test]
+fn a_skip_on_exec_behind_a_label_tests_both_halves() {
+    let mut c = first_four();
+    c.vopc("v_cmpx_gt_u32", sgpr(1), 0); // lanes t < s1: the upper half may be empty
+    c.a.sopc("s_cmp_eq_u32", sgpr(0), int(7));
+    c.vop2("v_add_nc_u32", 1, int(5), 1); // a run before the branch, SCC live across it
+    c.branch("s_cbranch_scc1", "over");
+    c.a.sop1("s_mov_b32", 12, int(9));
+    c.a.sop1("s_not_b32", 13, sgpr(13));
+    c.label("over");
+    c.branch("s_cbranch_execz", "end");
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.a.sop1("s_mov_b32", 13, int(33));
+    c.label("end");
+    c.a.sop1("s_mov_b64", EXEC, int(-1));
+    check_translated(c, &[[7, 20], [7, 64], [7, 0], [1, 20], [1, 0]], |&[s0, s1], t| {
+        let on = t < s1;
+        [
+            t + 1 + if on { 5 } else { 0 },
+            t + 2 + if on { 40 } else { 0 },
+            t + 3,
+            t + 4,
+            if s0 == 7 { 1 } else { 9 },
+            match (s1 > 0, s0 == 7) {
+                (true, _) => 33,
+                (_, true) => 2,
+                _ => !2,
+            },
+        ]
+    });
+}
+
+/// `v_mbcnt` of EXEC, then a `v_cmpx` in the same run: the upper half counts the lower half's
+/// lanes as they were before the compare.
+#[test]
+fn a_count_of_exec_before_a_cmpx_is_of_the_lanes_before_it() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.a.vop3("v_mbcnt_lo_u32_b32", 1, 0, &[sgpr(EXEC), int(0)]);
+    c.a.vop3("v_mbcnt_hi_u32_b32", 1, 0, &[sgpr(EXEC + 1), vgpr(1)]);
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[40], [3], [0], [64]], |&[s0], t| {
+        [t, t + 2 + if t < s0 { 40 } else { 0 }, t + 3, t + 4, 1, 2]
+    });
+}
+
+/// The first lane where EXEC is empty is lane 0.
+#[test]
+fn the_first_lane_of_an_empty_exec_is_lane_0() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_lt_u32", sgpr(0), 0);
+    c.a.vop1("v_readfirstlane_b32", 12, vgpr(1));
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[63], [40], [3]], |&[s0], t| {
+        [t + 1, t + 2, t + 3, t + 4, if s0 >= 63 { 1 } else { s0 + 2 }, 2]
+    });
+}
+
+/// An SDWA compare into EXEC by name.
+#[test]
+fn an_sdwa_compare_into_exec_by_name_is_the_consoles() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    // v_cmp_gt_u32 exec, s0, v0 src0_sel:DWORD src1_sel:DWORD
+    c.a.words.push(0b011_1110 << 25 | op(Encoding::Vopc, "v_cmp_gt_u32") << 17 | 0xF9);
+    c.a.words.push(6 << 24 | 1 << 23 | 6 << 16 | 1 << 15 | u32::from(EXEC) << 8);
+    c.a.sop1("s_bcnt1_i32_b64", 12, sgpr(EXEC));
+    c.vop2("v_add_nc_u32", 4, int(40), 4);
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[40], [3]], |&[s0], t| {
+        [t + 1, t + 2, t + 3, t + 4 + if t < s0 { 40 } else { 0 }, s0, 2]
+    });
+}
+
+/// DPP16's row mask names the console wave's four rows; each half has two of them.
+#[test]
+fn a_dpp16_row_mask_is_each_halfs_own() {
+    let mut c = first_four();
+    // v_mov_b32 v1, v0 row_ror:1 row_mask:0xc bank_mask:0xf: rows 2 and 3
+    c.a.words.extend([0x7E02_02FA, 0xC << 28 | 0xF << 24 | 0x121 << 8]);
+    // ... row_mask:0x6: rows 1 and 2
+    c.a.words.extend([0x7E04_02FA, 0x6 << 28 | 0xF << 24 | 0x121 << 8]);
+    check_translated(c, &[[0]], |_, t| {
+        let turned = t & !15 | (t + 15) & 15;
+        let row = t >> 4;
+        [
+            if row >= 2 { turned } else { t + 1 },
+            if row == 1 || row == 2 { turned } else { t + 2 },
+            t + 3,
+            t + 4,
+            1,
+            2,
+        ]
+    });
+}
+
+/// A read of several VGPRs past the program's count: they are another console lane's.
+#[test]
+fn a_range_past_the_programs_vgprs_is_not_folded() {
+    let mut c = Code::default();
+    c.vop2("v_lshlrev_b32", 10, int(3), 0);
+    // ds_read2_b32 v[15:16], v10 offset1:1: v16 is lane t + 32's v0
+    c.ds("ds_read2_b32", 15, 10, 0);
+    let mut n = native(&c.words(), 64, 1024);
+    let at = n.code.len() - 12;
+    n.code[at + 1] = 1;
+    assert!(crate::fold::fold(&n).is_err(), "v16 of a program of 16 VGPRs");
+}
+
+/// A panic in a folded program's lowering, which a pipeline worker catches, leaves no mark on
+/// the programs translated after it on that thread.
+#[test]
+fn a_panic_in_a_folded_lowering_does_not_fold_the_next_program() {
+    let r = std::panic::catch_unwind(|| lower::with_folded(|| panic!("on purpose")));
+    assert!(r.is_err());
+    assert!(!lower::in_folded());
+}
+
+/// Code that ends as a folded program's does but is none: its last words name VGPR bases past
+/// the registers. No panic.
+#[test]
+fn code_ending_in_the_folds_magic_is_no_folded_program() {
+    let mut c = Code::default();
+    c.a.vop3("v_readlane_b32", 12, 0, &[vgpr(1), int(5)]);
+    let mut n = native(&c.words(), 64, 0);
+    for base in [0x0000_0100u32, 0x0400_0000, 0xFFFF_FFFF] {
+        let code = n.code.clone();
+        for w in [12, base, 1, crate::fold::BASES_MAGIC] {
+            n.code.extend_from_slice(&w.to_le_bytes());
+        }
+        let r = std::panic::catch_unwind(|| crate::spill::build(&n).map(|_| ()));
+        assert!(r.is_ok(), "base {base:#x}: a panic");
+        n.code = code;
+    }
+}
+
+/// A lane write where EXEC is partial: the lane named is written, EXEC is not asked.
+#[test]
+fn a_lane_write_does_not_ask_exec() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0); // lanes t < s0: not the upper half's, for some
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.a.vop3("v_writelane_b32", 1, 0, &[sgpr(1), int(5)]);
+    c.a.vop3("v_writelane_b32", 3, 0, &[sgpr(1), sgpr(2)]);
+    c.a.vop3("v_writelane_b32", 1, 0, &[sgpr(1), int(60)]);
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    check_translated(c, &[[20, 999, 7], [40, 999, 35], [0, 999, 63]], |&[s0, s1, s2], t| {
+        [
+            if t == 5 || t == 60 { s1 } else { t + 1 },
+            t + 2 + if t < s0 { 40 } else { 0 },
+            if t == s2 { s1 } else { t + 3 },
+            t + 4,
+            1,
+            2,
+        ]
+    });
+}
+
+/// A lane write where the lane named is off, in code every lane runs, in the forms without the
+/// fold: the console writes it. A computed lane is its number modulo the wave's lanes.
+#[test]
+fn a_lane_write_does_not_ask_exec_without_the_fold() {
+    for (threads, wave64) in [(64, true), (128, true), (32, false), (64, false)] {
+        let m = if wave64 { "b64" } else { "b32" };
+        let wave = if wave64 { 64 } else { 32 };
+        let mut c = first_four();
+        c.a.sop1(&format!("s_mov_{m}"), 30, sgpr(EXEC));
+        c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+        c.vop2("v_add_nc_u32", 2, int(40), 2);
+        c.a.vop3("v_writelane_b32", 1, 0, &[sgpr(1), int(5)]);
+        c.a.vop3("v_writelane_b32", 3, 0, &[sgpr(1), sgpr(2)]);
+        c.a.vop3("v_writelane_b32", 1, 0, &[int(60), int(30)]);
+        c.a.sop1(&format!("s_mov_{m}"), EXEC, sgpr(30));
+        c.vop2("v_lshlrev_b32", 10, int(5), 0);
+        for v in 1..5u8 {
+            c.store(v, 10, 4 * u32::from(v - 1));
+        }
+        let n = NativeProgram { wave64, ..native(&c.words(), threads, 0) };
+        let p = crate::spill::build(&n).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        let container = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::emit_program(&container, &n, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        let (shader, size) = shader.unwrap_or_else(|e| panic!("{threads} {wave64}: {e}"));
+        assert_eq!(size, Some(32), "{threads} {wave64}");
+        for (s0, s1, s2) in [(20u32, 999u32, 7u32), (40, 999, 35), (0, 999, 63), (64, 999, 1), (3, 999, 64 + 9)] {
+            let Some(out) = run(&shader, &[s0, s1, s2], threads * 8) else { return };
+            for t in 0..threads {
+                let l = t % wave;
+                let want = [
+                    match l {
+                        5 => s1,
+                        30 => 60,
+                        _ => t + 1,
+                    },
+                    t + 2 + if t < s0 { 40 } else { 0 },
+                    if l == s2 % wave { s1 } else { t + 3 },
+                    t + 4,
+                ];
+                assert_eq!(out[8 * t as usize..][..4], want, "{threads} threads, wave64 {wave64}, {s0} {s2}: thread {t}");
+            }
+        }
+    }
+}
+
+/// In code the console skips with no lane left, where the translation leaves the skip out, a lane
+/// write asks EXEC still.
+#[test]
+fn a_lane_write_behind_a_skip_left_out_is_known() {
+    let mut c = first_four();
+    c.a.sop1("s_mov_b64", 30, sgpr(EXEC));
+    c.vopc("v_cmpx_gt_u32", sgpr(0), 0);
+    c.branch("s_cbranch_execz", "over");
+    c.a.vop3("v_writelane_b32", 1, 0, &[int(55), int(0)]);
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("over");
+    c.a.sop1("s_mov_b64", EXEC, sgpr(30));
+    let n = native(&c.words(), 64, 0);
+    let p = crate::spill::build(&n).expect("ir::build");
+    assert!(p.idle.is_empty());
+    assert_eq!(crate::ir::without_skips(&p, false).expect("the skip is left out").idle.len(), 1);
+}
+
+/// A mask's dword that only a join of joins reads is the number it is, not a zero.
+#[test]
+fn a_masks_dword_through_two_joins_is_its_number() {
+    let mut c = first_four();
+    c.a.vop3("v_mbcnt_lo_u32_b32", 3, 0, &[int(-1), int(0)]);
+    c.a.vop3("v_cmp_lt_u32", 20, 0, &[sgpr(0), vgpr(0)]);
+    c.a.sopc("s_cmp_eq_u32", sgpr(1), int(7));
+    c.branch("s_cbranch_scc1", "a");
+    c.a.sopc("s_cmp_eq_u32", sgpr(2), int(9));
+    c.branch("s_cbranch_scc1", "b");
+    c.a.sopc("s_cmp_eq_u32", sgpr(3), int(1));
+    c.a.sop2("s_cselect_b32", 12, sgpr(21), int(-11));
+    c.label("b");
+    c.vop2("v_add_nc_u32", 2, int(40), 2);
+    c.label("a");
+    check_translated(c, &[[45, 0, 0, 1], [3, 0, 0, 0], [45, 7, 0, 1], [45, 0, 9, 1]], |&[s0, s1, s2, s3], t| {
+        let high = (32..64).filter(|&l| s0 < l).fold(0u32, |m, l| m | 1 << (l - 32));
+        let joined = s1 == 7 || s2 == 9;
+        [
+            t + 1,
+            t + 2 + if s1 == 7 { 0 } else { 40 },
+            t.min(32),
+            t + 4,
+            if joined { 1 } else if s3 == 1 { high } else { -11i32 as u32 },
+            2,
+        ]
+    });
+}

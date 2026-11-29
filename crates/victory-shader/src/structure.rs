@@ -143,13 +143,14 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        // (a condition over many compares has 100,000 nodes and more)
+        let mut seen: HashSet<Bool, BuildHasherDefault<Fx>> = HashSet::default();
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
             if !vars.contains(&v) {
                 vars.push(v);
             }
@@ -216,6 +217,10 @@ impl Bools {
 
         let mut pending: Vec<Branch> = Vec::new();
         'descend: loop {
+            // (the caller fails: no use in the rest, which can take minutes)
+            if self.overflow {
+                return Bool::FALSE;
+            }
             let Some(mut result) = self.known_ite(f, g, h) else {
                 let top = |b: Bool| self.nodes[b.0 as usize].0;
                 let variable = top(f).min(top(g)).min(top(h));
@@ -517,7 +522,24 @@ pub fn structure_wide_host(
     wide: &HashSet<usize>,
     host: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
+    structure_with(program, wide, host, false)
+}
+
+/// [`structure_wide`] of a folded program, whose every branch on a lane mask ends up in `wide`:
+/// the lanes come to each join together, so a carry-in joined there is each lane's own bit of
+/// what came over the wave's edge.
+pub fn structure_folded(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_with(program, wide, &HashSet::new(), true)
+}
+
+fn structure_with(
+    program: &Program,
+    wide: &HashSet<usize>,
+    host: &HashSet<usize>,
+    carry_joins: bool,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.carry_joins = carry_joins;
     l.wide = wide.union(host).copied().collect();
     l.host = host.difference(wide).copied().collect();
     loop {
@@ -588,6 +610,8 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// See [`structure_folded`].
+    carry_joins: bool,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -669,6 +693,7 @@ impl<'a> Lanes<'a> {
             host: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            carry_joins: false,
         })
     }
 
@@ -1356,13 +1381,14 @@ impl<'a> Lanes<'a> {
                 // A select reads a mask nothing else may: a join of compare
                 // results is resolved here, as for EXEC. A carry-in is only
                 // recorded for `finish`: resolving its join would turn a
-                // refusal into a per-lane phi, wrong after a divergent branch.
+                // refusal into a per-lane phi, wrong after a divergent branch
+                // (a folded program has none: [`structure_folded`]).
                 if (name == "v_cndmask_b32" || name.contains("_co_ci_"))
                     && let Some(&Operand::Scalar { code, .. }) = v.src.get(2)
                     && code != NULL
                     && let Some(k) = self.key(|r| inst.read(r), code)
                 {
-                    if name == "v_cndmask_b32" {
+                    if name == "v_cndmask_b32" || self.carry_joins {
                         self.mask(k);
                     } else {
                         self.seen.push(k);
@@ -1514,6 +1540,38 @@ mod tests {
     use crate::ir;
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// The OR of `n` ANDs whose first halves all come before the second ones: 2^n nodes.
+    fn large(b: &mut Bools, n: u32) -> Bool {
+        let atoms: Vec<Bool> = (0..2 * n).map(|i| b.atom(Atom::Constant(u64::from(i) + 1), 0)).collect();
+        let mut all = Bool::FALSE;
+        for i in 0..n as usize {
+            let both = b.and(atoms[i], atoms[i + n as usize]);
+            all = b.or(all, both);
+        }
+        all
+    }
+
+    /// The atoms of a condition of 130,000 nodes: minutes with a search per node.
+    #[test]
+    fn a_large_conditions_atoms_are_found_in_linear_time() {
+        let mut b = Bools::new();
+        let all = large(&mut b, 16);
+        assert!(b.nodes.len() > 100_000 && !b.overflow);
+        let start = std::time::Instant::now();
+        assert_eq!(b.support(all).len(), 32);
+        assert!(start.elapsed().as_secs() < 8, "{:?}", start.elapsed());
+    }
+
+    /// A condition too large to keep stops there: the rest is not worked out (minutes).
+    #[test]
+    fn a_condition_too_large_stops_where_it_overflows() {
+        let mut b = Bools::new();
+        b.overflow = true;
+        let before = b.memo.len();
+        assert_eq!(large(&mut b, 12), Bool::FALSE);
+        assert_eq!(b.memo.len(), before);
+    }
 
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
