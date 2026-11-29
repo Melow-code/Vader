@@ -289,8 +289,13 @@ fn turn_child() {
 
 #[test]
 fn the_whole_turn_of_an_unread_texture() {
-    let (ok, text) = child("resource::review_mem::turn_child", &SWITCHES);
-    assert!(ok, "{text}");
+    // Uploads recorded in the lists, and on their preludes as the game has them.
+    for prelude in ["0", "1"] {
+        let mut all = SWITCHES.to_vec();
+        all.push(("VICTORY_PRELUDE_UPLOADS", prelude));
+        let (ok, text) = child("resource::review_mem::turn_child", &all);
+        assert!(ok, "prelude uploads {prelude}: {text}");
+    }
 }
 
 /// The same with D3D12's debug layer (builds with `diagnostics`, and where
@@ -405,7 +410,6 @@ fn between_child() {
 }
 
 #[test]
-#[ignore = "finding: LetGo::print is the memory's at eviction, not the upload's"]
 fn what_is_streamed_in_before_the_old_copy_goes_is_shown_unread() {
     let (ok, text) = child("resource::review_mem::between_child", &SWITCHES);
     assert!(ok, "{text}");

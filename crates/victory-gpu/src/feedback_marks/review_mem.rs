@@ -209,7 +209,7 @@ fn turn(seed: u64, every: u64, lag: u64, between: bool) -> (u64, u64, u64) {
         if frame > idle && random.one_in(3) && seen.covers(cutoff, frame, fresh_frames(every)) {
             for (t, texture) in textures.iter_mut().enumerate() {
                 let of: Vec<usize> = (0..SLOTS).filter(|&i| slots[i].texture == t && slots[i].shows.is_some()).collect();
-                let Some((first, _)) = texture.copy else { continue };
+                let Some((first, held)) = texture.copy else { continue };
                 if texture.used > cutoff
                     || !between && fresh == Some(t)
                     || of.is_empty()
@@ -227,7 +227,7 @@ fn turn(seed: u64, every: u64, lag: u64, between: bool) -> (u64, u64, u64) {
                     parked.park(heap, i as u32, t);
                 }
                 texture.copy = None;
-                texture.went = Some(LetGo { frame, first, print: texture.memory.windows });
+                texture.went = Some(LetGo { frame, first, print: held.windows });
                 parks += 1;
             }
         }
@@ -336,11 +336,10 @@ fn what_is_parked_comes_back_when_it_is_read() {
     assert!(sum.0 > 1000 && sum.1 > 500 && sum.2 > 1000, "{sum:?}");
 }
 
-/// The fingerprint is taken of the memory as the copy goes, not of what the
-/// copy was filled with: what the title streamed in just before is taken for
-/// what was let go, and waits for a shader to read it (black until then).
+/// The fingerprint is of what the copy was filled with, not of the memory as
+/// the copy goes: what the title streamed in just before is told apart from
+/// what was let go, and does not wait for a shader to read it.
 #[test]
-#[ignore = "finding: LetGo::print is the memory's at eviction, not the upload's"]
 fn what_is_streamed_in_before_the_old_copy_goes_is_shown_unread() {
     for seed in 1..60 {
         turn(seed, 4, 2, true);

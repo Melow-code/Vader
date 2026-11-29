@@ -1314,6 +1314,9 @@ pub(crate) struct HostTexture {
     /// upload whose staging buffer is still kept (`u32::MAX`: none): what a
     /// copy into a part of it leaves as it is (`crate::texture::before_copy`).
     pub(crate) titles: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// With bindless eviction: what the last submitted upload put in it, as
+    /// [`crate::texture::fingerprint`] knows it.
+    pub(crate) uploaded: std::sync::Arc<Uploaded>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -1328,6 +1331,11 @@ pub(crate) struct HostTexture {
 /// hash of the title memory it was read from.
 #[cfg(windows)]
 pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+
+/// The fingerprint of the title's bytes an upload put in a host copy, and the
+/// title's level they begin at; `None`: not known.
+#[cfg(windows)]
+pub(crate) type Uploaded = std::sync::Mutex<Option<(u32, u64)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -3387,10 +3395,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         // (Its slots the queue comes to are parked too, while its memory
         // holds what it does now.)
         let unread = slots[&at].iter().any(|s| s.2);
-        let print = |first| {
-            let (memory, len) = crate::texture::title_span(at as This, first)?;
-            Some(crate::texture::fingerprint(memory, len))
-        };
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
@@ -3404,9 +3408,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
                 let gone = made.take();
                 if unread && let Some((host, _)) = gone.as_ref() {
-                    let first = host.base;
+                    // (Of what it was uploaded from: the title may have
+                    // streamed something else in since. One of which nothing
+                    // is known is made again when a record of it is written.)
+                    let uploaded = *host.uploaded.lock().unwrap_or_else(|e| e.into_inner());
                     *r.host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner()) =
-                        print(first).map(|print| crate::feedback_marks::LetGo { frame, first, print });
+                        uploaded.map(|(first, print)| crate::feedback_marks::LetGo { frame, first, print });
                 }
                 gone
             } else {
@@ -3634,6 +3641,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             titles: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            uploaded: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
@@ -3661,6 +3669,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             titles: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            uploaded: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: true,
@@ -3688,6 +3697,7 @@ impl HostTexture {
             grown: Default::default(),
             holds: Default::default(),
             titles: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            uploaded: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,

@@ -193,9 +193,10 @@ impl Parked {
 pub(crate) struct LetGo {
     /// The frame it went in.
     pub(crate) frame: u64,
-    /// The title's level the copy began at.
+    /// The title's level its last upload began at.
     pub(crate) first: u32,
-    /// The fingerprint of the title memory from that level on, as it went.
+    /// The fingerprint of the title's bytes from that level on that were
+    /// uploaded.
     pub(crate) print: u64,
 }
 

@@ -60,6 +60,14 @@ pub(crate) struct Staging {
     serial: u64,
     holds: Arc<crate::resource::Holds>,
     titles: Arc<std::sync::atomic::AtomicU32>,
+    /// The fingerprint of the bytes the staging buffer was filled from (0:
+    /// not asked for, see [`Staging::detile`]), and where the host copy's is
+    /// told when it is uploaded ([`Staging::note_held`]).
+    print: std::sync::atomic::AtomicU64,
+    /// Its upload was noted ahead of its first filling, in the same
+    /// submission (`VICTORY_WIDE_TEXTURES`): the filling tells the print.
+    noted: std::sync::atomic::AtomicBool,
+    held: Arc<crate::resource::Uploaded>,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
@@ -1871,6 +1879,28 @@ impl Staging {
     fn note_held(&self) {
         let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        if crate::feedback::evict_on() {
+            let print = self.print.load(std::sync::atomic::Ordering::Relaxed);
+            self.noted.store(print == 0, std::sync::atomic::Ordering::Relaxed);
+            if print != 0 {
+                self.tell_print(print);
+            }
+        }
+    }
+
+    /// The host copy holds bytes of fingerprint `print`, from the staging
+    /// buffer's first level on. One told of larger levels too stays as long
+    /// as their memory is as it was: a view of the smaller ones alone was
+    /// uploaded for, of the same texture.
+    fn tell_print(&self, print: u64) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((from, whole)) = *held
+            && from < self.first
+            && fingerprint(self.memory as u64, self.layout.bytes_from(from)) == whole
+        {
+            return;
+        }
+        *held = Some((self.first, print));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2284,6 +2314,15 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Bindless eviction: what the host copy will hold, of these very
+        // bytes, not of what title memory holds when it is let go.
+        if crate::feedback::evict_on() {
+            let print = fingerprint_of(tiled);
+            self.print.store(print, std::sync::atomic::Ordering::Relaxed);
+            if self.noted.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.tell_print(print);
+            }
+        }
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -2390,28 +2429,40 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
 /// (a texture streams in whole mips; the small ones lie first). Read
 /// through the kernel, so pages not there count as zeros.
 pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
-    const WINDOW: usize = 16 << 10;
     thread_local! {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let len = len as usize;
-    let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
-        let mut take = |from: usize, bytes: usize| {
+        read.resize(3 * FINGERPRINT_WINDOW, 0);
+        fingerprint_by(len as usize, |from, bytes| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
-            print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
-        };
-        if len <= 3 * WINDOW {
-            take(0, len);
-        } else {
-            take(0, WINDOW);
-            take((len / 2) & !0xfff, WINDOW);
-            take(len - WINDOW, WINDOW);
-        }
-    });
+            digest(&read[..bytes]).0
+        })
+    })
+}
+
+/// The [`fingerprint`] of title memory that held `bytes`.
+pub(crate) fn fingerprint_of(bytes: &[u8]) -> u64 {
+    fingerprint_by(bytes.len(), |from, len| digest(&bytes[from..from + len]).0)
+}
+
+const FINGERPRINT_WINDOW: usize = 16 << 10;
+
+/// [`fingerprint`] of `len` bytes, the digest of those from an offset on as
+/// `digest` (offset, bytes) says.
+fn fingerprint_by(len: usize, mut digest: impl FnMut(usize, usize) -> u128) -> u64 {
+    const WINDOW: usize = FINGERPRINT_WINDOW;
+    let mut print = 0u128;
+    let mut take = |from: usize, bytes: usize| print = print.rotate_left(37) ^ digest(from, bytes);
+    if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
     u64::from_le_bytes(first) | 1
 }
@@ -2844,6 +2895,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         serial: copy.serial,
         holds: copy.holds.clone(),
         titles: copy.titles.clone(),
+        print: std::sync::atomic::AtomicU64::new(0),
+        noted: std::sync::atomic::AtomicBool::new(false),
+        held: copy.uploaded.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: upload_bytes,
         memory,
