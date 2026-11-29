@@ -9908,7 +9908,12 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let took = started.elapsed();
+        let us = took.as_micros() as u64;
+        if crate::copytop::on() {
+            let card = shadow.card_sides().is_some();
+            crate::copytop::note(shadow.span(), card, (to - from) as u64, copied as u64, took.as_nanos() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -11369,6 +11374,7 @@ impl Meter {
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
             crate::drops::line(frames);
+            crate::copytop::line(frames);
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
