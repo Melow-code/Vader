@@ -1589,6 +1589,12 @@ pub fn fold(native: &NativeProgram) -> Result<(NativeProgram, Folded), (usize, W
         at.insert(inst.offset, f.out.words.len());
         let name = inst.name().ok_or((inst.offset, "an unknown opcode"))?;
         let err = |w: Why| (inst.offset, w);
+        // (the registers past the program's count are the twins')
+        if let Some((r, w)) = crate::ir::machine_effects(inst, true, n)
+            && r.iter().chain(&w).any(|r| matches!(r, Reg::V(v) if *v >= n))
+        {
+            return Err(err("a VGPR past the program's count"));
+        }
         let dropped = matches!(name, "s_nop" | "s_inst_prefetch" | "s_clause" | "s_setprio" | "s_sleep" | "v_nop")
             || name.starts_with("s_waitcnt");
         if dropped {

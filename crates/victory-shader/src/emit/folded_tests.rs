@@ -1289,3 +1289,16 @@ fn a_dpp16_row_mask_is_each_halfs_own() {
         ]
     });
 }
+
+/// A read of several VGPRs past the program's count: they are another console lane's.
+#[test]
+fn a_range_past_the_programs_vgprs_is_not_folded() {
+    let mut c = Code::default();
+    c.vop2("v_lshlrev_b32", 10, int(3), 0);
+    // ds_read2_b32 v[15:16], v10 offset1:1: v16 is lane t + 32's v0
+    c.ds("ds_read2_b32", 15, 10, 0);
+    let mut n = native(&c.words(), 64, 1024);
+    let at = n.code.len() - 12;
+    n.code[at + 1] = 1;
+    assert!(crate::fold::fold(&n).is_err(), "v16 of a program of 16 VGPRs");
+}
