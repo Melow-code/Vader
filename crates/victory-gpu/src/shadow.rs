@@ -3650,6 +3650,48 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Where host copies lie ([`places`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Places {
+    /// Copies in the card's memory, and in the PC's, which the card reads
+    /// over the bus: how many, and their bytes.
+    pub(crate) card: (u64, u64),
+    pub(crate) pc: (u64, u64),
+    /// Of each, the bytes of those asked for lately.
+    pub(crate) card_lately: u64,
+    pub(crate) pc_lately: u64,
+}
+
+impl Places {
+    /// Sums up copies as (in the card's memory, bytes, asked for lately).
+    fn of(copies: impl Iterator<Item = (bool, u64, bool)>) -> Places {
+        let mut out = Places::default();
+        for (card, len, lately) in copies {
+            let (sum, recent) = if card { (&mut out.card, &mut out.card_lately) } else { (&mut out.pc, &mut out.pc_lately) };
+            sum.0 += 1;
+            sum.1 += len;
+            if lately {
+                *recent += len;
+            }
+        }
+        out
+    }
+}
+
+/// For the frame-rate line: where the copies of windows outside buffers lie,
+/// and of title buffers, and how much of each was asked for in the last
+/// four frames. The room for either on the card is given in the order
+/// they are made ([`window_card_most`], [`card_limits`]), not by use.
+pub(crate) fn places() -> [Places; 2] {
+    const LATELY: u64 = 4;
+    let one = |s: &Arc<Shadow>| {
+        (s.card.is_some() || s.mapped, s.len, !crate::host::long_ago(s.used.load(Ordering::Relaxed), 0, LATELY))
+    };
+    let windows = Places::of(LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().filter(|s| !s.in_place()).map(one));
+    let buffers = Places::of(buffers_read().values().filter_map(|e| e.shadow.as_ref()).filter(|s| !s.in_place()).map(one));
+    [windows, buffers]
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -7221,6 +7263,15 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    #[test]
+    fn copies_are_summed_up_by_where_they_lie() {
+        use super::Places;
+        assert_eq!(Places::of(std::iter::empty()), Places::default());
+        let copies = [(true, 4, true), (false, 8, false), (false, 16, true), (true, 32, false), (false, 64, true)];
+        let wanted = Places { card: (2, 36), pc: (3, 88), card_lately: 4, pc_lately: 80 };
+        assert_eq!(Places::of(copies.into_iter()), wanted);
     }
 
     #[test]

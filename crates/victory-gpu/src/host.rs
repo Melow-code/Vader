@@ -11063,6 +11063,19 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                let [windows, buffers] = crate::shadow::places();
+                for (what, p) in [("windows outside title buffers", windows), ("title buffers", buffers)] {
+                    tracing::info!(
+                        "host copies of {what}: {} of {} MB in the card's memory ({} MB asked for in the last 4 frames), {} of {} MB \
+                         in the PC's, read over the bus ({} MB asked for in the last 4 frames)",
+                        p.card.0,
+                        p.card.1 >> 20,
+                        p.card_lately >> 20,
+                        p.pc.0,
+                        p.pc.1 >> 20,
+                        p.pc_lately >> 20,
+                    );
+                }
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
