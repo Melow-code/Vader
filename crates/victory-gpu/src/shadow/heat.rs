@@ -358,7 +358,9 @@ pub(super) fn look(map: &mut BTreeMap<(u64, u64), Arc<Shadow>>, most: u64, there
         return gone;
     }
     let now = most.saturating_sub(there);
-    let soon = most.saturating_sub(on_card);
+    // (Those mapped on the card are not of it: `window_mapped_most`.)
+    let taken: u64 = map.iter().filter(|(_, s)| s.card.is_some()).map(|(key, _)| key.1).sum();
+    let soon = most.saturating_sub(taken);
     // (Less than the window of an ask without a length.)
     if now < 2 * super::WINDOW {
         FULL.store(true, Relaxed);
