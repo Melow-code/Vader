@@ -2904,6 +2904,17 @@ fn sweep_passes(host_idle: Option<u64>, card: (u64, u64), both: bool) -> [Option
     ]
 }
 
+/// The textures of one look of the idle sweep: up to `limit` from address
+/// `from` on. A cursor with nothing after it (the last part ended at the last
+/// texture, or those behind it were released) starts again at the first when
+/// `wrap` (`VICTORY_SWEEP_WRAP=0`: it stayed past the end, as before, and no
+/// look found anything).
+#[cfg(any(windows, test))]
+fn sweep_batch(all: &std::collections::BTreeSet<usize>, from: usize, limit: usize, wrap: bool) -> impl Iterator<Item = usize> + '_ {
+    let start = if wrap && all.range(from..).next().is_none() { 0 } else { from };
+    all.range(start..).take(limit).copied()
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -3019,7 +3030,7 @@ pub(crate) fn let_go_idle() {
         let mut looked = 0;
         // What this pass let go: the card's rule stops at its `most`.
         let mut taken = 0u64;
-        for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+        for at in sweep_batch(&all, from, part, crate::toggled!("VICTORY_SWEEP_WRAP")).chain(by_age.iter().map(|&(_, at)| at)) {
             if taken >= most {
                 break;
             }
@@ -4914,6 +4925,20 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn the_idle_sweep_restarts_past_the_last_texture() {
+        let mut all = std::collections::BTreeSet::from([1usize, 3, 5, 7]);
+        assert_eq!(super::sweep_batch(&all, 0, 2, true).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(super::sweep_batch(&all, 8, 2, true).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(super::sweep_batch(&all, 8, 2, false).count(), 0);
+        assert_eq!(super::sweep_batch(&all, 4, 9, true).collect::<Vec<_>>(), [5, 7]);
+        all.remove(&7);
+        all.remove(&5);
+        assert_eq!(super::sweep_batch(&all, 4, 2, true).collect::<Vec<_>>(), [1, 3]);
+        all.clear();
+        assert_eq!(super::sweep_batch(&all, 4, 2, true).count(), 0);
+    }
 
     /// The use less the free blocks and with what is kept, and the higher line
     /// not above the queue's (numbers of an 11 GB card over its line).

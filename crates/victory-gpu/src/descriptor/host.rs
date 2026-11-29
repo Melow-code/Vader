@@ -1729,6 +1729,21 @@ impl TextureQueue {
         (self.entries[pos as usize].write == write).then_some(pos as usize)
     }
 
+    /// [`TextureQueue::same_pos`] of a slot that now waits for something
+    /// else than room on the card: the hold of the same write is over. Left
+    /// in `held`, the next room there was ([`TextureQueue::room`]) made the
+    /// slot due before its own look was, and took one of its few looks
+    /// again. `VICTORY_HELD_RESCHEDULE=0`: left in, as before.
+    fn rescheduled(&mut self, index: u32, write: u64) -> Option<usize> {
+        if crate::toggled!("VICTORY_HELD_RESCHEDULE") && self.held.get(&index) == Some(&write) {
+            self.held.remove(&index);
+            if self.held.is_empty() {
+                self.marks.set_held(false);
+            }
+        }
+        self.same_pos(index, write)
+    }
+
     /// The entry of `index` if it is still the write the pass was handed.
     fn same(&mut self, index: u32, write: u64) -> Option<&mut Entry> {
         let pos = self.same_pos(index, write)?;
@@ -1745,7 +1760,7 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
+        if let Some(pos) = self.rescheduled(index, write) {
             let e = &mut self.entries[pos];
             if e.flags & FLAG_CHECKED != 0 {
                 e.flags &= !FLAG_CHECKED;
@@ -1796,7 +1811,7 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
+        if let Some(pos) = self.rescheduled(index, write) {
             let e = &mut self.entries[pos];
             // A whole-upload fingerprint cannot describe a partial upload.
             if e.flags & FLAG_CHECKED != 0 {
@@ -1816,7 +1831,7 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
-        if let Some(pos) = self.same_pos(index, write) {
+        if let Some(pos) = self.rescheduled(index, write) {
             let e = &mut self.entries[pos];
             e.due = due;
             e.looks = 1;
@@ -8030,6 +8045,52 @@ mod tests {
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
+    }
+
+    /// Room on the card wakes only the slots that still wait for it: one
+    /// uploaded since, whole or in part, or found without its memory, has a
+    /// look of its own to wait for.
+    #[test]
+    fn room_only_wakes_slots_still_waiting_for_card_space() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=4 {
+            q.written(slot, 0, 0, false);
+        }
+        let due = q.due(0, 4);
+        for &(slot, write) in &due {
+            q.hold(slot, write, 4);
+        }
+        for (slot, write) in due {
+            match slot {
+                1 => q.recheck(slot, write, 10, (16, 8), 1, 0, 4),
+                2 => q.partly(slot, write, 8, 4),
+                3 => q.later(slot, write, 8, 4),
+                _ => q.hold(slot, write, 12),
+            }
+        }
+        assert_eq!(q.room(5), 1, "slot 4 alone waits for room");
+        let slots = |frame| {
+            let mut slots: Vec<u32> = q.due(frame, 4).into_iter().map(|(slot, _)| slot).collect();
+            slots.sort_unstable();
+            slots
+        };
+        assert_eq!(slots(5), [4]);
+        assert_eq!(slots(10), [1, 2, 3, 4]);
+    }
+
+    /// With the last hold gone, so is its mark.
+    #[test]
+    fn a_rescheduled_slot_takes_its_hold_mark_along() {
+        let marks = std::sync::Arc::new(QueueMarks::new(8));
+        let mut q = TextureQueue::with_marks(marks.clone());
+        q.written(1, 0, 0, false);
+        let (slot, write) = q.due(0, 1)[0];
+        q.hold(slot, write, 4);
+        assert!(marks.has_held());
+        q.recheck(slot, write, 10, (16, 8), 1, 0, 4);
+        assert!(!marks.has_held());
+        assert_eq!(q.room(5), 0);
+        assert!(q.due(9, 1).is_empty());
     }
 
     /// What the pass tells of several slots under one take of the lock ends
