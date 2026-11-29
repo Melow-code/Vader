@@ -4522,7 +4522,8 @@ mod tests {
     /// every view, and guarded again when that is over.
     #[test]
     fn a_block_written_again_and_again_rests_longer() {
-        const KEEP: std::time::Duration = std::time::Duration::from_millis(300);
+        // (Long past what the rounds take on any machine; ended below.)
+        const KEEP: std::time::Duration = std::time::Duration::from_secs(3600);
         let (_, one, two) = two_views(BLOCK);
         let page = |view: usize| view / PAGE;
         HOT_IN_TEST.set(KEEP);
@@ -4530,9 +4531,6 @@ mod tests {
             assert!(writes(view, view + BLOCK, true).is_some());
         }
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
-        // (Not opened lately as far as the guards know: another test's
-        // memory may have been at the address.)
-        guards().opened.remove(&(two / BLOCK));
         // SAFETY (all): a view, opened by the handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
         // The first time: guarded again at the next asking (no rest here).
@@ -4546,7 +4544,8 @@ mod tests {
             assert!(writable(two) && !writable(one), "no fault for the next write");
             unsafe { ((two + 8) as *mut u8).write(3) };
         }
-        std::thread::sleep(KEEP + std::time::Duration::from_millis(50));
+        // Its rest over.
+        guards().opened.insert(two / BLOCK, (std::time::Instant::now(), std::time::Duration::ZERO));
         HOT_IN_TEST.set(std::time::Duration::ZERO);
         assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
         assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
