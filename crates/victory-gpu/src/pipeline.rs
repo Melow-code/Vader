@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: crate::cold::Cold,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -134,7 +134,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: crate::cold::Cold::keep(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -156,7 +156,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Without its code (`dxil`).
     pub(crate) host: victory_shader::emit::HostShader,
+    pub(crate) dxil: crate::cold::Cold,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -210,14 +212,14 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let late = if self.is_late { ".late" } else { "" };
                     let stem = format!("{}.{}{late}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &*t.dxil);
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -283,7 +285,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if masked {
+    let mut host = if masked {
         crate::shader_cache::host_shader_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
@@ -310,6 +312,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     Ok(Translated {
         mesh_requires_link,
+        dxil: std::mem::take(&mut host.dxil).into(),
         host,
         threads,
         used,
@@ -980,7 +983,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.to_vec()))
             .collect()
     }
 

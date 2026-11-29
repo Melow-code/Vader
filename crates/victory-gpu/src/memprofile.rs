@@ -147,6 +147,8 @@ pub struct Keeps {
     /// Textures are cut from the narrowest range they fit in, and of idle ones
     /// those in the emptiest blocks go first (`VICTORY_POOL_TIGHT`).
     pub tight_blocks: bool,
+    /// Shaders lie in a file of our own, mapped (`VICTORY_SHADERS_COLD`).
+    pub cold_shaders: bool,
     /// Physical memory under which uploads nobody waits for are rationed.
     pub physical_floor_mb: u64,
 }
@@ -195,6 +197,7 @@ impl Keeps {
                 Card::Large => 100,
             },
             tight_blocks: !matches!(card, Card::Large),
+            cold_shaders: short,
             physical_floor_mb: match ram {
                 Ram::Small => 768,
                 Ram::Middle => 1024,

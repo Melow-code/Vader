@@ -1133,7 +1133,7 @@ mod tests {
             Arc::new(Shader {
                 stage: "compute",
                 hash: hash.to_owned(),
-                container: Vec::new(),
+                container: Vec::new().into(),
                 #[cfg(windows)]
                 ambient: None,
                 mirror: None,
@@ -1352,7 +1352,7 @@ mod tests {
             Arc::new(Shader {
                 stage,
                 hash: "1122334455667788".to_owned(),
-                container: name.to_vec(),
+                container: name.to_vec().into(),
                 ambient: None,
                 mirror: None,
                 translated: OnceLock::from(None),
