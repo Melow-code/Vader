@@ -1809,10 +1809,15 @@ thread_local! {
 /// so the host draws these draws with this second translation, and every
 /// other draw with the first.
 pub fn with_pixel_mask<T>(f: impl FnOnce() -> T) -> T {
-    let before = PIXEL_MASK.replace(true);
-    let out = f();
-    PIXEL_MASK.set(before);
-    out
+    /// Undone by a panic too: the workers that translate catch them.
+    struct Undo(bool);
+    impl Drop for Undo {
+        fn drop(&mut self) {
+            PIXEL_MASK.set(self.0);
+        }
+    }
+    let _undo = Undo(PIXEL_MASK.replace(true));
+    f()
 }
 
 #[cfg(test)]

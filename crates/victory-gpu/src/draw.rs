@@ -1628,9 +1628,15 @@ impl State {
     }
 
     /// `OMSetSampleMaskX(mask)`: the mask later draws are made under
-    /// ([`State::pixel_mask`]).
+    /// ([`State::pixel_mask`]). `VICTORY_SAMPLE_MASK=0`: none, as before.
     pub(crate) fn set_sample_mask(&mut self, mask: u64) {
-        self.sample_mask = (mask != u64::MAX).then_some(mask);
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0"));
+        let mask = (on && mask != u64::MAX).then_some(mask);
+        // (Another mask is another pipeline or constant: no execution under
+        // it joins one under the mask before, `crate::indirect::merge`.)
+        self.rebound(OTHERS, self.sample_mask != mask);
+        self.sample_mask = mask;
     }
 
     /// The pixels of each 2x2 quad the sample mask keeps, as the masked
