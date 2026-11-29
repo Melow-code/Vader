@@ -359,6 +359,14 @@ fn every_slot_has_its_turn() {
                 assert!((0..256).any(|k| looks_in_turn(index, k * stride, parts)), "{index} of {parts}, every {stride}");
             }
         }
+        // A pass's slots (1,024 at most; neighbours in the heap, or every so
+        // many) in one turn: well under what a pass looks at.
+        for step in [1u32, 2, 3, 7, 16, 64, 100] {
+            for from in (0..720_000u32).step_by(4_999) {
+                let many = (0..128 * parts).filter(|k| looks_in_turn(from + k * step, from, parts)).count();
+                assert!(parts == 1 || many < 256, "{many} of {parts} parts from {from} every {step}");
+            }
+        }
         let n = (0..10_000).filter(|&i| looks_in_turn(i, 3, parts)).count() as u32;
         assert!(n.abs_diff(10_000 / parts) < 10_000 / parts / 8, "{n} of {parts} parts");
     }
