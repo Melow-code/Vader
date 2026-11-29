@@ -1715,6 +1715,10 @@ fn alias_runs() -> bool {
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
+    if victory_gpu::pagecount::on() {
+        count_pages();
+        victory_gpu::pagecount::copied(ranges);
+    }
     lift_thread();
     if side_by_side() <= 1 {
         return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
@@ -1752,6 +1756,39 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         ok &= change(&mut physical, ops);
     }
     ok
+}
+
+/// Says how the title's pages lie each ten seconds (`VICTORY_PAGE_COUNT=1`,
+/// `victory_gpu::pagecount`), from a thread of its own.
+fn count_pages() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let started = std::thread::Builder::new().name("victory-page-count".into()).spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                if let Some(line) = victory_gpu::pagecount::line(&shown_views()) {
+                    tracing::info!("{line}");
+                }
+            }
+        });
+        if let Err(error) = started {
+            tracing::warn!(%error, "no thread to count the title's pages (VICTORY_PAGE_COUNT)");
+        }
+    });
+}
+
+/// Every view of the title's pages, in order of address.
+fn shown_views() -> Vec<victory_gpu::pagecount::View> {
+    physical()
+        .views
+        .iter()
+        .map(|(&at, (len, slice))| victory_gpu::pagecount::View {
+            at: at as u64,
+            len: *len as u64,
+            section: slice.section.handle as u64,
+            first: slice.index as u64,
+        })
+        .collect()
 }
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
@@ -3750,6 +3787,16 @@ mod tests {
                 assert_eq!(first(k).read(), 5);
             }
         }
+        // What `VICTORY_PAGE_COUNT` is told: the copies' addresses show the
+        // pages they were copied from.
+        let views = shown_views();
+        let shown = |k: usize| {
+            let at = at(k) as u64;
+            let v = views.iter().find(|v| v.at <= at && at < v.at + v.len).expect("shown");
+            (v.section, v.first + (at - v.at) / PAGE as u64)
+        };
+        assert!(views.is_sorted_by_key(|v| v.at));
+        assert!((0..N / 2).all(|k| shown(N + k) == shown(k)));
         // An address twice: the last one counts; page 0 unmaps.
         let to = [at(0), at(1), at(0), at(2), at(3), at(0)];
         let what = [pages[5], pages[6], 0, 0, pages[7], pages[8]];

@@ -299,6 +299,13 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
         .min()
 }
 
+/// The memory live records of placed textures name, from the levels they show
+/// on, each ending where the next texture starts (for `crate::pagecount`).
+pub(crate) fn placed_ranges() -> Vec<(u64, u64)> {
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().filter_map(std::sync::Weak::upgrade).flat_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).ranges()).collect()
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose first level with memory changed since a texture pass last took
 /// them ([`HostHeap::texture_views_remade`]).
@@ -939,6 +946,18 @@ impl Spans {
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
         self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+    }
+
+    /// What is read of each texture ([`placed_ranges`]).
+    fn ranges(&self) -> Vec<(u64, u64)> {
+        self.by_start
+            .iter()
+            .map(|(&start, (end, slots))| {
+                let read = slots.iter().filter_map(|slot| self.first.get(slot)).map(|&(_, end)| end).max().unwrap_or(*end);
+                let next = self.next_start(start, *end).unwrap_or(*end);
+                (start, read.min(next))
+            })
+            .collect()
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -2606,7 +2625,7 @@ impl HostHeap {
         };
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // SAFETY: plain heap creation.
-            unsafe {
+            let made: ID3D12DescriptorHeap = unsafe {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
@@ -2614,7 +2633,9 @@ impl HostHeap {
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })
-            }
+            }?;
+            crate::cardcount::descriptors(&made, if sampler { "sampler heap" } else { "view heap" });
+            Ok(made)
         };
         // A view heap ends at the null slot shaders clamp view indices to
         // (`probe_view_limit`), whatever the title's own count: the title's

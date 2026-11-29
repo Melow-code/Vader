@@ -6011,6 +6011,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    crate::pagecount::asked(address, len);
     lookup(address, len, false)
 }
 
@@ -6036,6 +6037,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
+    crate::pagecount::asked(address, len);
     lookup(address, len, true)
 }
 

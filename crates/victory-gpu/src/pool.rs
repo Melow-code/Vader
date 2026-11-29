@@ -1068,6 +1068,9 @@ pub(crate) unsafe fn texture(
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
         }
+        if let Some(h) = &heap {
+            crate::cardcount::heap(h, "block of textures");
+        }
         heap
     };
     let (len, align) = (info.SizeInBytes, info.Alignment.max(1));
@@ -1214,6 +1217,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "a block of buffers is not resident");
             return None;
         }
+        crate::cardcount::heap(&heap, "block of buffers");
         Some(heap)
     })?;
     let (flags, state) = match kind {
