@@ -1569,6 +1569,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.pipeline = pipeline as usize;
+        self.sample_mask = None;
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
