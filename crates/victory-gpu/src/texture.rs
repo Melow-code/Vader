@@ -59,6 +59,7 @@ pub(crate) struct Staging {
     /// Which host copy it uploads into, and what that is told to hold.
     serial: u64,
     holds: Arc<crate::resource::Holds>,
+    titles: Arc<std::sync::atomic::AtomicU32>,
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
@@ -649,6 +650,7 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
+            s.titles.store(u32::MAX, Relaxed);
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
@@ -662,16 +664,61 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
     (went, bytes)
 }
 
-/// Textures the host GPU wrote by a copy or resolve: their contents are on
-/// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+/// What the host GPU wrote to a title texture by a copy or resolve: its
+/// contents are on the host, not in title memory, which stays as it was.
+#[derive(Default)]
+pub(crate) struct HostWrite {
+    /// A list recorded such a write.
+    recorded: std::sync::atomic::AtomicBool,
+    /// A list with such a write was submitted ([`HostWrite::submitted`]).
+    ran: std::sync::atomic::AtomicBool,
+}
 
-/// A host copy or resolve writes `resource`.
-pub(crate) fn host_written(resource: This) {
-    let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
-    };
+impl HostWrite {
+    /// A list that writes the texture goes to the card, behind its own
+    /// prelude: what is submitted from here on runs after the write. Called
+    /// under the submission lock, in the order the card runs the lists.
+    pub(crate) fn submitted(&self) {
+        self.ran.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn ran(&self) -> bool {
+        self.ran.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// [`HostWrite`] by texture. A list holds the state of each texture it writes
+/// or uploads, not its address: a texture the title releases is forgotten
+/// here ([`forget`]), and what its lists say of it later is not said of
+/// another texture made at the same address.
+static HOST_WRITTEN: Mutex<Option<HashMap<usize, Arc<HostWrite>>>> = Mutex::new(None);
+
+/// What the host wrote to `resource`, from here on held by a list.
+fn host_write(resource: usize) -> Arc<HostWrite> {
+    let mut map = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(Default::default).entry(resource).or_default().clone()
+}
+
+/// Whether a submitted list has written `resource`.
+fn host_write_ran(resource: usize) -> bool {
+    HOST_WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&resource))
+        .is_some_and(|w| w.ran())
+}
+
+/// `list` records a host copy or resolve into `resource`.
+pub(crate) fn host_written(list: &HostList, resource: This) {
+    let write = host_write(resource as usize);
+    let new = !write.recorded.swap(true, std::sync::atomic::Ordering::AcqRel);
+    list.defer_host_write(resource as usize, write);
+    // An upload on its way through the copy queue, which keeps no order with
+    // the lists, runs first; none is taken there from here on.
+    if new && let Some(copy) = crate::resource::made_copy(resource) {
+        ahead::listed(&copy);
+    }
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -698,16 +745,19 @@ static COPY_ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(
 
 /// The title records a copy or resolve into `resource` ([`COPY_ASKED`]);
 /// buffers are left out.
-/// Off unless `VICTORY_COPY_ASKED=1`: the check at submission
-/// ([`prelude_recheck`], off as well) covers the uploads the game's settings
-/// make (`VICTORY_PRELUDE_UPLOADS=1`), and this one also holds back a list that
+/// Off unless `VICTORY_COPY_ASKED=1`: the order of submission ([`ordered`])
+/// covers the uploads the game's settings make (`VICTORY_PRELUDE_UPLOADS=1`), and this one also holds back a list that
 /// samples the texture before the copy, which then shows it unfilled.
 pub(crate) fn copy_asked(resource: This) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| cfg!(test) || std::env::var_os("VICTORY_COPY_ASKED").is_some_and(|v| v == "1"));
-    if on && crate::resource::texture_memory(resource).is_some() {
+    if copies_asked() && crate::resource::texture_memory(resource).is_some() {
         note_copy_asked(resource as usize);
     }
+}
+
+/// The switch of [`copy_asked`].
+pub(crate) fn copies_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_ASKED").is_some_and(|v| v == "1"))
 }
 
 fn note_copy_asked(resource: usize) {
@@ -726,7 +776,8 @@ pub(crate) fn host_copied(resource: usize) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|set| set.contains(&resource))
+        .and_then(|map| map.get(&resource))
+        .is_some_and(|w| w.recorded.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// The title memory of textures the host copied into, by address: bytes
@@ -775,12 +826,15 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]), or the title has recorded one ([`COPY_ASKED`]): its
 /// host copy cannot be made again from title memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
-    host_copied(resource)
-        || COPY_ASKED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|set| set.contains(&resource))
+    host_copied(resource) || is_copy_asked(resource)
+}
+
+fn is_copy_asked(resource: usize) -> bool {
+    COPY_ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(&resource))
 }
 
 /// The title released a resource.
@@ -789,11 +843,11 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    for written in [&HOST_WRITTEN, &COPY_ASKED] {
-        let mut set = written.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = set.as_mut() {
-            set.remove(&resource);
-        }
+    if let Some(map) = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&resource);
+    }
+    if let Some(set) = COPY_ASKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.remove(&resource);
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -823,14 +877,143 @@ pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource)
 /// [`upload`] by the first copy into `resource`, before that copy: a copy
 /// asked for ([`COPY_ASKED`]) does not hold it back, only one translated.
 pub(crate) fn upload_before_copy(list: &HostList, resource: This, texture: &ID3D12Resource) {
-    BEFORE_COPY.set(true);
-    upload(list, resource, texture);
-    BEFORE_COPY.set(false);
+    before_copy_as(BeforeCopy::Uploads, || upload(list, resource, texture));
+}
+
+/// Why the thread records an upload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeforeCopy {
+    /// A list samples the texture.
+    No,
+    /// [`upload_before_copy`].
+    Uploads,
+    /// [`before_copy`]: only if the host copy holds the title's bytes when
+    /// the list is submitted.
+    Refreshes,
 }
 
 thread_local! {
-    /// The thread records [`upload_before_copy`].
-    static BEFORE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_COPY: std::cell::Cell<BeforeCopy> = const { std::cell::Cell::new(BeforeCopy::No) };
+}
+
+fn before_copy_as(why: BeforeCopy, record: impl FnOnce()) {
+    BEFORE_COPY.set(why);
+    record();
+    BEFORE_COPY.set(BeforeCopy::No);
+}
+
+/// Whether the order lists are submitted in decides between a title texture's
+/// uploads and the host's own writes of it ([`HostWrite`]): an upload is left
+/// out if a list submitted before wrote the texture, and made if the write is
+/// submitted later, whatever the order several threads translated them in.
+/// Needs every upload to be decided at submission ([`prelude_uploads`]);
+/// without, the order they were recorded in decides, as before.
+pub(crate) fn ordered() -> bool {
+    prelude_uploads() && prelude_recheck()
+}
+
+/// Whether an upload of `resource` that `list` records now is left out for a
+/// write of the host's own: the list's, one submitted already (what `list`
+/// does runs after it), or with `VICTORY_COPY_ASKED=1` one asked for. (Not
+/// [`ordered`]: any recorded.) One recorded and not submitted is decided
+/// about when `list` is submitted.
+pub(crate) fn held_back(list: &HostList, resource: This) -> bool {
+    let why = BEFORE_COPY.get();
+    if !ordered() {
+        return copy_holds_back(resource as usize, why != BeforeCopy::No);
+    }
+    let asked = || why == BeforeCopy::No && copies_asked() && is_copy_asked(resource as usize);
+    list.host_writes(resource as usize) || host_write_ran(resource as usize) || asked()
+}
+
+/// Before `list` records a copy of the title's into a part of `resource`,
+/// [`ordered`]: what the texture holds outside that part. The first copy
+/// submitted finds the title's bytes there if a list submitted before it
+/// sampled the texture; else zeros, as in a texture that was an allocation of
+/// its own (`zeros`; without: the title's bytes either way). See
+/// `VICTORY_COPY_OVER_TITLE` in `crate::list`.
+pub(crate) fn before_copy(list: &HostList, resource: This, texture: &ID3D12Resource, zeros: bool) {
+    if held_back(list, resource) {
+        return;
+    }
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return;
+    };
+    // One taken to the copy queue runs first; none is taken behind the copy.
+    ahead::listed(&copy);
+    let sampled = list.used(resource as usize);
+    if !zeros || sampled {
+        return upload_before_copy(list, resource, texture);
+    }
+    if is_staged(resource) {
+        before_copy_as(BeforeCopy::Refreshes, || upload(list, resource, texture));
+    }
+    list.defer_first_copy(FirstCopy { copy, write: host_write(resource as usize) });
+}
+
+/// A list's copy into a title texture that no list was known to have written
+/// when it was recorded ([`before_copy`]).
+#[derive(Clone)]
+pub(crate) struct FirstCopy {
+    copy: Arc<crate::resource::HostTexture>,
+    write: Arc<HostWrite>,
+}
+
+impl FirstCopy {
+    /// At the submission of `list`, its uploads decided: the zeros that go
+    /// where the host copy holds nothing of the title's, if this is the first
+    /// write of the texture.
+    pub(crate) fn zeros(&self, list: &HostList) -> Option<Fill> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.write.ran() {
+            return None;
+        }
+        let from = self.copy.titles.load(Relaxed);
+        let host = host()?;
+        let (buffer, parts) = zero_parts(list, host, &self.copy.texture, from)?;
+        Some(Fill::Zeros { copy: self.copy.clone(), buffer, parts, whole: from == u32::MAX })
+    }
+}
+
+/// What a list's prelude puts in a title texture's host copy, decided at the
+/// list's submission.
+pub(crate) enum Fill {
+    /// Its staging buffer, and whether for the first time.
+    Upload(PreludeUpload, bool),
+    /// Zeros, into these subresources from these places of `buffer`.
+    Zeros {
+        copy: Arc<crate::resource::HostTexture>,
+        buffer: ID3D12Resource,
+        parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        /// All of it: what the card holds there is not kept.
+        whole: bool,
+    },
+}
+
+impl Fill {
+    pub(crate) fn copy(&self) -> &Arc<crate::resource::HostTexture> {
+        match self {
+            Fill::Upload(upload, _) => &upload.copy,
+            Fill::Zeros { copy, .. } => copy,
+        }
+    }
+
+    /// Whether nothing the host copy holds is kept.
+    pub(crate) fn first(&self) -> bool {
+        match self {
+            Fill::Upload(_, first) => *first,
+            Fill::Zeros { whole, .. } => *whole,
+        }
+    }
+
+    /// Records the copies on `list` (the prelude), the host texture in the
+    /// copy destination state.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        match self {
+            Fill::Upload(upload, _) => upload.record(list),
+            Fill::Zeros { copy, buffer, parts, .. } => record_parts(list, &copy.texture, buffer, parts),
+        }
+    }
 }
 
 /// Whether an upload of `resource` is held back by a copy into it: one
@@ -939,10 +1122,8 @@ thread_local! {
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
     // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too. One the title only
-    // asked to copy into so far is not filled from title memory either: the
-    // upload could run after the copy ([`COPY_ASKED`]).
-    if copy_holds_back(resource as usize, BEFORE_COPY.get()) {
+    // even if the title later writes its memory too.
+    if held_back(list, resource) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -1021,7 +1202,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
     // the list is submitted, after the check that refreshes the staging
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
-    if prelude_uploads() && !baking {
+    // A bake's is made there whatever it holds ([`PreludeUpload::always`]):
+    // in the list it would run after a copy into the texture that was
+    // recorded later and submitted before. (Not [`ordered`]: in the list.)
+    if prelude_uploads() && (!baking || ordered()) {
         if no_wait() && fill_unlocked() {
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
@@ -1030,7 +1214,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize });
+        list.defer_prelude_upload(PreludeUpload {
+            staging,
+            copy,
+            on_demand,
+            resource: resource as usize,
+            write: host_write(resource as usize),
+            refreshes: BEFORE_COPY.get() == BeforeCopy::Refreshes,
+            always: baking,
+        });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1148,23 +1340,24 @@ pub(crate) struct PreludeUpload {
     staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
-    /// The title's texture, for the check at submission that the host has
-    /// not written it since the list was recorded ([`host_written`]).
+    /// The title's texture, and what the host wrote to it, for the check at
+    /// submission ([`ordered`]).
     resource: usize,
+    write: Arc<HostWrite>,
+    /// Made by a copy into a part of it, for the rest: only where the host
+    /// copy holds the title's bytes ([`before_copy`]).
+    refreshes: bool,
+    /// Made for a bake, which reads what title memory holds at submission:
+    /// the copy is recorded also if the staging buffer is as it was.
+    always: bool,
 }
 
-/// Whether a host copy or resolve has written the title's texture `resource`.
-fn is_host_written(resource: usize) -> bool {
-    HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
-}
-
-/// `VICTORY_PRELUDE_RECHECK=1`: a prelude upload is checked again at
-/// submission for a host write made after its list was recorded. Off: the
-/// write is noted when its copy is recorded, not when it is submitted, so the
-/// check also leaves out uploads that must come before that copy.
+/// `VICTORY_PRELUDE_RECHECK=0`: the order uploads and host writes were
+/// recorded in decides between them, not the one they are submitted in
+/// ([`ordered`]).
 fn prelude_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_none_or(|v| v != "0"))
 }
 
 impl PreludeUpload {
@@ -1180,14 +1373,15 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        // The host wrote the texture (a bake's copy into it) after this list
-        // was recorded, on another recording thread: its title memory holds
+        // A list submitted before this one wrote the texture (a bake's copy
+        // into it), and this one was recorded before that: title memory holds
         // what it held before, often another texture's bytes, and copying it
         // over the host's contents left them there for good (no later list
         // uploads a host-written texture): a character's baked skin drawn as
         // coloured specks or a blue face for a whole scene, in about half the
-        // runs (the diner's bartender).
-        if prelude_recheck() && is_host_written(self.resource) {
+        // runs (the diner's bartender). A write submitted later, this list's
+        // own among them, leaves the upload where it belongs.
+        if ordered() && self.write.ran() {
             static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SKIPPED.fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -1199,16 +1393,26 @@ impl PreludeUpload {
                     width = desc.Width,
                     height = desc.Height,
                     format = desc.Format.0,
-                    "prelude upload left out: the host wrote the texture after the list that samples it was recorded"
+                    "prelude upload left out: the host wrote the texture in a list submitted before the one that samples it"
                 );
             }
             return None;
         }
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        if self.refreshes && self.copy.titles.load(Relaxed) == u32::MAX {
+            return None;
+        }
+        let claimed = claim_upload(&self.staging.uploaded, &self.staging.dirty);
+        let Some(first_upload) = claimed.or(self.always.then_some(false)) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        // What a draw samples through a table is kept staged, and is the
+        // title's for a copy into a part of it. (A texture picked by index is
+        // uploaded for one look at whatever lies in its memory.)
+        if !self.staging.once.load(Relaxed) && is_staged(self.resource as This) {
+            self.copy.titles.fetch_min(self.staging.first - self.staging.level0, Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1402,10 +1606,26 @@ impl Drop for Claimed {
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
+    if let Some((buffer, parts)) = zero_parts(list, host, texture, u32::MAX) {
+        record_parts(&list.list, texture, &buffer, &parts);
+    }
+}
+
+/// The subresources of `texture` that an upload of its levels from `from` on
+/// leaves out (`u32::MAX`: there was none), and zeros for them in a buffer
+/// that `list` holds. `None`: there are none.
+#[allow(clippy::type_complexity)] // the buffer and where in it each part is
+fn zero_parts(
+    list: &HostList,
+    host: &crate::host::Host,
+    texture: &ID3D12Resource,
+    from: u32,
+) -> Option<(ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
-    let count = u32::from(d.MipLevels) * layers;
+    let mips = u32::from(d.MipLevels);
+    let count = mips * layers;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut bytes = 0u64;
     // SAFETY: outputs for `count` subresources.
@@ -1413,29 +1633,47 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         host.device
             .GetCopyableFootprints(&d, 0, count, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes));
     }
-    if bytes == 0 || bytes == u64::MAX {
-        return;
+    let (first, end) = uploaded_parts(mips, layers, from);
+    let parts: Vec<_> = (0..count).zip(footprints).filter(|(i, _)| *i < first || *i >= end).collect();
+    if parts.is_empty() || bytes == 0 || bytes == u64::MAX {
+        return None;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
-        return;
-    };
+    let (buffer, data) = list.upload(host, bytes)?;
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    for (i, footprint) in footprints.iter().enumerate() {
+    Some((buffer, parts))
+}
+
+/// The subresources an upload of the levels from `from` on writes: first and
+/// end ([`staging`] counts them on from the first; none past the last level).
+fn uploaded_parts(mips: u32, layers: u32, from: u32) -> (u32, u32) {
+    if from >= mips { (mips * layers, mips * layers) } else { (from, from + (mips - from) * layers) }
+}
+
+/// Records copies from `parts` of `buffer` into those subresources of
+/// `texture`, which is in the copy destination state. Both live until the
+/// list has run.
+fn record_parts(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    buffer: &ID3D12Resource,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) {
+    for (index, footprint) in parts {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *index },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above; the list holds the buffer until it is reset.
-            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 }
 
@@ -2135,8 +2373,8 @@ impl Drop for DetileTimed {
 /// anew.
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+    if let Some(s) = map.as_mut().and_then(|map| map.remove(&(resource as usize))) {
+        s.titles.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2605,6 +2843,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read,
         serial: copy.serial,
         holds: copy.holds.clone(),
+        titles: copy.titles.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
         bytes: upload_bytes,
         memory,

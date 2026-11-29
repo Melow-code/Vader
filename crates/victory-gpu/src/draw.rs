@@ -3205,7 +3205,7 @@ impl State {
                 }
                 continue;
             }
-            if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
+            if !crate::texture::title_written(texture) || crate::texture::held_back(list, resource) {
                 // A texture the host renders to, writes or copied into: its
                 // contents are the host's own; the slot only has to show it.
                 if shown {

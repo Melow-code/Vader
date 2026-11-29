@@ -1444,9 +1444,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
+    /// Set once `deferred.prelude_uploads` or `first_copies` is non-empty so `prelude_fills`
     /// skips locking `deferred` on lists with none.
-    has_prelude_uploads: std::sync::atomic::AtomicBool,
+    has_prelude_fills: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken
     /// from [`PRELUDES`] when a submission of the list first needs one, given
     /// back when the list is reset (every submission of it has run).
@@ -2990,6 +2990,12 @@ struct Deferred {
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// Copies into parts of title textures that may be the first ones: the
+    /// prelude puts zeros in the rest if they are
+    /// (`crate::texture::before_copy`).
+    first_copies: Vec<crate::texture::FirstCopy>,
+    /// The title textures the list's copies and resolves write.
+    host_writes: std::collections::HashMap<usize, std::sync::Arc<crate::texture::HostWrite>, std::hash::BuildHasherDefault<AddressHash>>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -5019,7 +5025,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
-                has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
+                has_prelude_fills: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6702,10 +6708,13 @@ impl Host {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads, this_submission) {
+            let fills = list.prelude_fills(&mut batch);
+            if let Some(prelude) = list.prelude(&fills, this_submission) {
                 lists.push(Some(prelude));
             }
+            // Every submission comes by here, its lists in the order they
+            // run, one submission at a time.
+            list.host_writes_submitted();
             lists.push(list.list.cast().ok());
         }
         batch.fill();
@@ -7487,7 +7496,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.has_prelude_uploads.store(false, Ordering::Relaxed);
+        self.has_prelude_fills.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8067,17 +8076,17 @@ impl HostList {
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind. Title
-    /// textures whose upload is decided at submission (`uploads`,
+    /// textures whose upload is decided at submission (`fills`,
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], submission: u64) -> Option<ID3D12CommandList> {
+    fn prelude(&self, fills: &[crate::texture::Fill], submission: u64) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() {
+        if twins.is_empty() && fills.is_empty() && states.is_empty() {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -8133,13 +8142,13 @@ impl HostList {
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
         let mut aliasing = Vec::new();
-        for (upload, first_upload) in uploads {
-            let copy = &upload.copy;
+        for fill in fills {
+            let copy = fill.copy();
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the
             // card holds of that one is done with before the first upload
             // into this one.
-            if *first_upload && crate::pool::is_pooled(&copy.texture) {
+            if fill.first() && crate::pool::is_pooled(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -8183,7 +8192,7 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         let detiles: Vec<_> = self.deferred().detiles.clone();
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && fills.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -8214,11 +8223,13 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
-                for (upload, _) in uploads {
-                    upload.staging().record_detile(list, submission);
+                for fill in fills {
+                    if let crate::texture::Fill::Upload(upload, _) = fill {
+                        upload.staging().record_detile(list, submission);
+                    }
                 }
-                for (upload, _) in uploads {
-                    upload.record(list);
+                for fill in fills {
+                    fill.record(list);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -8855,32 +8866,61 @@ impl HostList {
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
     /// prelude records if the check finds it due
-    /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
+    /// (`crate::texture::prelude_uploads`; [`HostList::prelude_fills`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
-        self.has_prelude_uploads.store(true, Ordering::Relaxed);
+        self.has_prelude_fills.store(true, Ordering::Relaxed);
     }
 
-    /// At submission, after the list's steps: the textures whose upload its
-    /// prelude records, each with whether it is the first upload into its
-    /// host copy. Their staging buffers are refreshed first (those the
-    /// submission's steps left pending). Ported from
+    /// The list's copy into a part of a title texture may be the first one
+    /// (`crate::texture::before_copy`).
+    pub(crate) fn defer_first_copy(&self, copy: crate::texture::FirstCopy) {
+        self.deferred().first_copies.push(copy);
+        self.has_prelude_fills.store(true, Ordering::Relaxed);
+    }
+
+    /// The list records a copy or resolve into title texture `resource`.
+    pub(crate) fn defer_host_write(&self, resource: usize, write: std::sync::Arc<crate::texture::HostWrite>) {
+        self.deferred().host_writes.insert(resource, write);
+    }
+
+    /// Whether the list has recorded such a one.
+    pub(crate) fn host_writes(&self, resource: usize) -> bool {
+        self.deferred().host_writes.contains_key(&resource)
+    }
+
+    /// At submission, behind the list's own prelude: what it writes counts as
+    /// written for every list behind it.
+    fn host_writes_submitted(&self) {
+        for write in self.deferred().host_writes.values() {
+            write.submitted();
+        }
+    }
+
+    /// At submission, after the list's steps: what its prelude puts in title
+    /// textures' host copies. The staging buffers are refreshed first (those
+    /// the submission's steps left pending). Ported from
     /// Belobug/VIctory-Belobug-AMD 5d6bd84.
-    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
-        if !self.has_prelude_uploads.load(Ordering::Relaxed) {
+    fn prelude_fills(&self, batch: &mut Batch) -> Vec<crate::texture::Fill> {
+        if !self.has_prelude_fills.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let waiting = self.deferred().prelude_uploads.clone();
-        if waiting.is_empty() {
-            return Vec::new();
+        let (waiting, copies) = {
+            let deferred = self.deferred();
+            (deferred.prelude_uploads.clone(), deferred.first_copies.clone())
+        };
+        if !waiting.is_empty() {
+            batch.refresh_textures();
         }
-        batch.refresh_textures();
-        waiting
+        let mut fills: Vec<_> = waiting
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
-            .collect()
+            .filter_map(|upload| upload.finish_refresh().map(|first| crate::texture::Fill::Upload(upload, first)))
+            .collect();
+        // (Once the uploads are decided: the zeros go where they do not.)
+        fills.extend(copies.iter().filter_map(|copy| copy.zeros(self)));
+        fills
     }
 
     /// A copy source owned exclusively by this list until reset after its

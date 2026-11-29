@@ -3,7 +3,7 @@
 use super::*;
 use crate::object::slot;
 
-fn desc(dimension: u32, (w, h, d): (u64, u32, u16), format: u32, mips: u16, samples: u32, flags: u32) -> ResourceDesc {
+pub(super) fn desc(dimension: u32, (w, h, d): (u64, u32, u16), format: u32, mips: u16, samples: u32, flags: u32) -> ResourceDesc {
     ResourceDesc {
         dimension,
         alignment: 0,
@@ -66,7 +66,7 @@ fn made_with_view_is_the_whole_chains_bytes() {
     assert!(!made_with_view(&desc(3, (64, 64, 1), 0xdead, 1, 1, 4), 1 << 20));
 }
 
-const CHILD: &str = "VICTORY_REVIEW_CHILD";
+pub(super) const CHILD: &str = "VICTORY_REVIEW_CHILD";
 
 /// Runs the ignored test `name` of this module in a process of its own with
 /// the game's setting for uploads (a setting is read once a process).
@@ -85,26 +85,26 @@ fn child(name: &str, recheck: Option<&str>) -> (bool, String) {
     (out.status.success(), text)
 }
 
-const TITLE: u8 = 0x55;
-const COPIED: u8 = 0xC3;
+pub(super) const TITLE: u8 = 0x55;
+pub(super) const COPIED: u8 = 0xC3;
 
 #[repr(C)]
-struct Location {
-    resource: This,
-    kind: u32,
-    footprint: PlacedFootprint,
+pub(super) struct Location {
+    pub(super) resource: This,
+    pub(super) kind: u32,
+    pub(super) footprint: PlacedFootprint,
 }
 
-struct Rig {
-    image: This,
-    source: This,
-    queue: This,
+pub(super) struct Rig {
+    pub(super) image: This,
+    pub(super) source: This,
+    pub(super) queue: This,
 }
 
 impl Rig {
     /// An 8x8 texture the title fills with [`TITLE`], and a buffer of
     /// [`COPIED`] to copy from.
-    fn new() -> Rig {
+    pub(super) fn new() -> Rig {
         let null = std::ptr::null();
         let properties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
         let (mut image, mut source, mut queue) = (null, null, null);
@@ -127,7 +127,7 @@ impl Rig {
         Rig { image, source, queue }
     }
 
-    fn list(&self) -> This {
+    pub(super) fn list(&self) -> This {
         let null = std::ptr::null();
         let allocator_iid = object::guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
         let list_iid = object::guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
@@ -144,7 +144,7 @@ impl Rig {
     }
 
     /// The title's own copy of the top left `size` x `size` texels.
-    fn copy(&self, list: This, size: u32) {
+    pub(super) fn copy(&self, list: This, size: u32) {
         let rows = PlacedFootprint { offset: 0, format: 28, width: size, height: size, depth: 1, row_pitch: 256 };
         let to = Location { resource: self.image, kind: 0, footprint: PlacedFootprint { offset: 0, ..rows } };
         let from = Location { resource: self.source, kind: 1, footprint: rows };
@@ -152,13 +152,13 @@ impl Rig {
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, std::ptr::null());
     }
 
-    fn submit(&self, list: This) {
+    pub(super) fn submit(&self, list: This) {
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
         slot::<extern "system" fn(This, u32, *const This)>(self.queue, 0x50)(self.queue, 1, &list);
     }
 
     /// The texture's texels on the card, one byte each.
-    fn read(&self) -> Vec<u8> {
+    pub(super) fn read(&self) -> Vec<u8> {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
         let host = crate::host::host().unwrap();
@@ -214,7 +214,7 @@ impl Rig {
     }
 
     /// The copied corner holds the copy, the rest what `rest` says.
-    fn check(&self, size: usize, rest: u8) {
+    pub(super) fn check(&self, size: usize, rest: u8) {
         let got = self.read();
         for (i, &b) in got.iter().enumerate() {
             let copied = i % 8 < size && i / 8 < size;
@@ -223,7 +223,7 @@ impl Rig {
     }
 }
 
-fn here() -> bool {
+pub(super) fn here() -> bool {
     std::env::var_os(CHILD).is_some() && crate::host::host().is_some()
 }
 
@@ -292,7 +292,7 @@ fn in_order_child() {
 /// ran first, and without the check it does.
 #[test]
 fn a_copy_that_ran_is_not_written_over() {
-    let (ok, text) = child("late_sampler_child", Some("1"));
+    let (ok, text) = child("late_sampler_child", None);
     assert!(ok, "{text}");
     if crate::host::host().is_some() {
         let (ok, _) = child("late_sampler_child", Some("0"));
@@ -300,8 +300,7 @@ fn a_copy_that_ran_is_not_written_over() {
     }
 }
 
-/// With the game's settings (the check off) the uploads that belong before the
-/// copy are made: a list samples the texture, then copies over a part of it.
+/// With the game's settings the uploads that belong before the copy are made: a list samples the texture, then copies over a part of it.
 #[test]
 fn an_upload_before_a_partial_copy_of_its_list_is_made() {
     let (ok, text) = child("same_list_child", Some("0"));

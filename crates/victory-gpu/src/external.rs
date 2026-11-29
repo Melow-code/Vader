@@ -37,10 +37,10 @@ pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     Some(())
 }
 
-/// The library wrote `resource` on the host: its contents are there, not in
-/// title memory.
-pub(crate) fn output_written(resource: This) {
-    crate::texture::host_written(resource);
+/// The library writes `resource` in `list`: from then on its contents are on
+/// the host, not in title memory.
+pub(crate) fn output_written(list: &HostList, resource: This) {
+    crate::texture::host_written(list, resource);
 }
 
 /// Sends what the title submitted (the line of submissions first) and

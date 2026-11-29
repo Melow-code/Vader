@@ -1310,6 +1310,10 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// The first of its levels that the title's bytes are in, put there by an
+    /// upload whose staging buffer is still kept (`u32::MAX`: none): what a
+    /// copy into a part of it leaves as it is (`crate::texture::before_copy`).
+    pub(crate) titles: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -3513,6 +3517,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            titles: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
@@ -3539,6 +3544,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            titles: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: true,
@@ -3565,6 +3571,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            titles: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: false,
@@ -6567,3 +6574,6 @@ float4 lit() : SV_Target { return 1.0; }
 
 #[cfg(all(test, windows))]
 mod review_geom;
+
+#[cfg(all(test, windows))]
+mod order_tests;

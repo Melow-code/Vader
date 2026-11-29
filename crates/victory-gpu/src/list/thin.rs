@@ -378,7 +378,11 @@ impl Recording {
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
-        let (calls, closed) = tests::translate(back, stream);
+        let (calls, closed) = if tests::real() {
+            translate(back, stream, || self.abandoned.load(Acquire))
+        } else {
+            tests::translate(back, stream)
+        };
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         closed
@@ -404,8 +408,9 @@ impl Recording {
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
             #[cfg(test)]
-            let _ = crate::queue::line_moved;
-            #[cfg(not(test))]
+            if !tests::real() {
+                return;
+            }
             crate::queue::line_moved();
         }
     }
@@ -436,15 +441,12 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed (in the tests: none).
-#[cfg(test)]
-fn back_list(_kind: u32) -> This {
-    std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
-}
-
-/// A list of ours, closed.
-#[cfg(not(test))]
+/// A list of ours, closed (in the tests that make none: none).
 fn back_list(kind: u32) -> This {
+    #[cfg(test)]
+    if !tests::real() {
+        return std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+    }
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -1097,7 +1099,14 @@ mod tests {
     static LOG: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
     thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
 
-    /// [`super::translate`] in the tests: no list is made, the calls are
+    /// Whether lists are made and translated: in a process of a test's own
+    /// that runs with the game's settings.
+    pub(super) fn real() -> bool {
+        static REAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *REAL.get_or_init(|| std::env::var_os("VICTORY_THIN").is_some_and(|v| v == "1"))
+    }
+
+    /// [`super::translate`] in the other tests: no list is made, the calls are
     /// written into [`LOG`].
     pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
         let (mut i, mut calls, mut closed) = (0, 0, false);
@@ -1268,13 +1277,31 @@ mod tests {
         assert_eq!(record(0), [0; RECORD]);
     }
 
-    /// A copy into a texture is noted at the title's call, before any thread
-    /// of ours translates it: a list translated first that samples the
-    /// texture does not upload title memory over what the copy writes (the
-    /// decoration atlas on Series X faces). A copy into a buffer's footprint
-    /// notes nothing.
+    /// A copy into a texture is noted at the title's call with
+    /// `VICTORY_COPY_ASKED=1`, and not without it, as the game runs. (The
+    /// switch is read once a process: each has one of its own.)
     #[test]
-    fn a_copy_into_a_texture_is_noted_at_the_call() {
+    fn a_copy_into_a_texture_is_noted_at_the_call_when_asked() {
+        for asked in [None, Some("0"), Some("1")] {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args(["--exact", "list::thin::tests::copy_into_child", "--ignored", "--nocapture"]).env_remove("VICTORY_COPY_ASKED");
+            if let Some(asked) = asked {
+                run.env("VICTORY_COPY_ASKED", asked);
+            }
+            let out = run.output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && text.contains("1 passed"), "{asked:?}: {text}");
+            assert!(text.contains(&format!("noted: {}", asked == Some("1"))), "{asked:?}: {text}");
+        }
+    }
+
+    /// Before any thread of ours translates the copy: a list translated first
+    /// that samples the texture does not upload title memory over what the
+    /// copy writes (the decoration atlas on Series X faces). A copy into a
+    /// buffer's footprint notes nothing.
+    #[test]
+    #[ignore = "run by its parent, in a process of its own"]
+    fn copy_into_child() {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -1304,7 +1331,8 @@ mod tests {
         );
         dst.kind = 0;
         note_copy_into(&dst);
-        assert!(crate::texture::host_wrote(texture as usize));
+        assert_eq!(crate::texture::host_wrote(texture as usize), crate::texture::copies_asked());
+        println!("noted: {}", crate::texture::host_wrote(texture as usize));
         assert!(
             !crate::texture::host_copied(texture as usize),
             "not translated yet"
