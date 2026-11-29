@@ -7737,3 +7737,6 @@ mod arena_card_tests {
         assert!(!take_under(&windows, 1, 1 << 30));
     }
 }
+
+#[cfg(all(test, windows))]
+mod review_geom;

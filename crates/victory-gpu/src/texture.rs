@@ -3153,3 +3153,6 @@ mod partial_tests {
         assert!(partial_due(Some(100), 130, false));
     }
 }
+
+#[cfg(all(test, windows))]
+mod review_geom;

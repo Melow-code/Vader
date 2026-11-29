@@ -1,0 +1,64 @@
+//! Review of 35dda373: the state behind `OMSetSampleMaskX`.
+use super::*;
+
+/// Sample 0 of each pixel of the quad decides; a full mask, or one that
+/// leaves only other samples out, is no mask; what a list resets is gone.
+#[test]
+fn the_mask_is_sample_zero_of_each_pixel() {
+    let mut s = State::default();
+    assert_eq!(s.pixel_mask(), None);
+    for pixels in 0..16u32 {
+        let spread = |one: u64| (0..4).map(|i| if pixels >> i & 1 == 1 { one << (16 * i) } else { 0 }).sum::<u64>();
+        for mask in [spread(0xffff), spread(1), spread(0x8001)] {
+            s.set_sample_mask(mask);
+            assert_eq!(s.pixel_mask(), (pixels != 0xf).then_some(pixels), "{mask:#x}");
+        }
+    }
+    s.set_sample_mask(0xfffe_fffe_fffe_fffe);
+    assert_eq!(s.pixel_mask(), Some(0));
+    s.set_sample_mask(0x0001_0001_0001_0001);
+    assert_eq!(s.pixel_mask(), None);
+    s.set_sample_mask(0);
+    s.reset(std::ptr::null());
+    assert_eq!(s.pixel_mask(), None);
+}
+
+/// Another mask is another binding (no indirect execution joins one under
+/// the mask before), and the same mask again is not.
+#[test]
+fn another_mask_is_another_binding() {
+    let mut s = State::default();
+    let start = s.rebinds();
+    s.set_sample_mask(u64::MAX);
+    assert_eq!(s.rebinds(), start);
+    s.set_sample_mask(1);
+    let one = s.rebinds();
+    assert_ne!(one, start);
+    s.set_sample_mask(1);
+    assert_eq!(s.rebinds(), one);
+    s.set_sample_mask(3);
+    assert_ne!(s.rebinds(), one);
+}
+
+/// 256495af: what is sent is within D3D12's limits, never more than asked in
+/// any dimension, and what was sent before (x alone) is sent the same.
+#[test]
+fn a_direct_mesh_grid_is_legal_or_not_sent() {
+    let sizes = [0u32, 1, 2, 63, 64, 65, 2047, 2048, 65_534, 65_535, 65_536, u32::MAX];
+    for x in sizes {
+        assert_eq!(direct_mesh_grid([x, 1, 1]), Some(([x.min(65_535), 1, 1], x.min(65_535))));
+        for y in sizes {
+            for z in sizes {
+                let total = |d: [u32; 3]| d.into_iter().map(u128::from).product::<u128>();
+                let cut = [x, y, z].map(|n| n.min(65_535));
+                match direct_mesh_grid([x, y, z]) {
+                    Some((d, n)) => {
+                        assert_eq!(d, cut);
+                        assert!(u128::from(n) == total(d) && n < 1 << 22);
+                    }
+                    None => assert!(total(cut) >= 1 << 22),
+                }
+            }
+        }
+    }
+}

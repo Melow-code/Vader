@@ -2867,3 +2867,6 @@ mod tests {
         assert_eq!(release(tex), 0);
     }
 }
+
+#[cfg(all(test, windows))]
+mod review_geom;

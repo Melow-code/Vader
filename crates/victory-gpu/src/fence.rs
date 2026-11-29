@@ -403,3 +403,6 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }
+
+#[cfg(all(test, windows))]
+mod review_geom;

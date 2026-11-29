@@ -4068,3 +4068,6 @@ mod tests {
         assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
     }
 }
+
+#[cfg(test)]
+mod review_geom;

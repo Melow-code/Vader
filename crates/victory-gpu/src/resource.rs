@@ -6564,3 +6564,6 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
     }
 }
+
+#[cfg(all(test, windows))]
+mod review_geom;
