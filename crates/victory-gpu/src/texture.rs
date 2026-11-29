@@ -699,8 +699,8 @@ static COPY_ASKED: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(
 /// The title records a copy or resolve into `resource` ([`COPY_ASKED`]);
 /// buffers are left out.
 /// Off unless `VICTORY_COPY_ASKED=1`: the check at submission
-/// ([`prelude_recheck`]) covers the uploads the game's settings make
-/// (`VICTORY_PRELUDE_UPLOADS=1`), and this one also holds back a list that
+/// ([`prelude_recheck`], off as well) covers the uploads the game's settings
+/// make (`VICTORY_PRELUDE_UPLOADS=1`), and this one also holds back a list that
 /// samples the texture before the copy, which then shows it unfilled.
 pub(crate) fn copy_asked(resource: This) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1158,11 +1158,13 @@ fn is_host_written(resource: usize) -> bool {
     HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
 }
 
-/// `VICTORY_PRELUDE_RECHECK=0`: a prelude upload is not checked again at
-/// submission for a host write made after its list was recorded (as before).
+/// `VICTORY_PRELUDE_RECHECK=1`: a prelude upload is checked again at
+/// submission for a host write made after its list was recorded. Off: the
+/// write is noted when its copy is recorded, not when it is submitted, so the
+/// check also leaves out uploads that must come before that copy.
 fn prelude_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_some_and(|v| v == "1"))
 }
 
 impl PreludeUpload {
