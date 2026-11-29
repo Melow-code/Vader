@@ -225,6 +225,52 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
     })
 }
 
+/// Why a submission is refused although its fills are out of the copies' way ([`placed_unmet`]).
+const PLACED_UNMET: &str = "a copy at its place in a list waits for flights, or takes or is read before what is done on the card";
+
+/// Whether a copy at its place needs a wait that a submission with a list of
+/// ours in front does not make ([`Host::submit`] asks for waits only when it
+/// has none): the copy takes a source on the CPU that flights may write
+/// ([`place::Waits::Yes`]); a step that stays on the CPU (not `done`) reads
+/// its destination while flights may write it or the source, so title
+/// memory does not hold the copy's bytes ([`place::Waits::ForReaders`], the
+/// rule of [`place::read_by`]); or a buffer copy done on the card ahead of
+/// it writes what it takes or puts, which title memory, where the CPU's
+/// part of the copy looks ([`place::Placed::prepare`]), does not hold yet.
+///
+/// Asked only where the rules that let fills pass a copy are on
+/// ([`placed_order`], [`placed_reads`], [`placed_fills`]): without them
+/// nearly every such submission was refused for the fills themselves.
+fn placed_unmet(does: &[Does], done: &[bool], waits: impl Fn(usize) -> place::Waits) -> bool {
+    does.iter().enumerate().any(|(p, d)| {
+        let Does::Placed { dst, src, len } = *d else {
+            return false;
+        };
+        let (to, from) = ((dst, dst + len), (src, src + len));
+        let written_before = || {
+            does[..p].iter().zip(done).any(|(d, done)| {
+                *done && matches!(*d, Does::Copy { dst, len, .. } if meet((dst, dst + len), to) || meet((dst, dst + len), from))
+            })
+        };
+        let read_on_cpu = || {
+            does.iter().enumerate().any(|(i, r)| {
+                i != p
+                    && !done[i]
+                    && match *r {
+                        Does::Read { from, to: end, .. } => meet((from, end), to),
+                        Does::Placed { src, len, .. } => meet((src, src + len), to),
+                        _ => reads_writes(r).is_some_and(|(r, _)| meet(r, to)),
+                    }
+            })
+        };
+        match waits(p) {
+            place::Waits::Yes => true,
+            place::Waits::ForReaders => read_on_cpu() || written_before(),
+            place::Waits::No => written_before(),
+        }
+    })
+}
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -673,8 +719,14 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let written = line().blocking().clone();
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
-    let mut behind = None;
-    if plan_with(&does, stage(), true, placed_fills(), &mut behind, &mut Vec::new()) != Err(BEHIND_PLACED) {
+    let (mut behind, mut served) = (None, Vec::new());
+    let mut planned = plan_with(&does, stage(), true, placed_fills(), &mut behind, &mut served);
+    // A fill that cannot be given the copy's bytes has the submission cut as
+    // without [`placed_fills`].
+    if planned.is_ok() && show_placed(&written, runs, &does, &steps, &served).is_err() {
+        planned = plan_with(&does, stage(), true, false, &mut behind, &mut Vec::new());
+    }
+    if planned != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -957,6 +1009,23 @@ impl Host {
         let chosen = plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?;
         if chosen.is_empty() && served.is_empty() {
             return Ok(None);
+        }
+        if placed_order() || by_source || serve {
+            let mut done = vec![false; does.len()];
+            for i in chosen.iter().map(|c| c.0).chain(served.iter().map(|s| s.0)) {
+                done[i] = true;
+            }
+            let waits = |p: usize| {
+                let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0)?;
+                match list.deferred().copies.get(steps[p].1) {
+                    Some(Step::Placed(placed)) => Some(placed.waits(written)),
+                    _ => None,
+                }
+            };
+            // (A step that cannot be found is refused.)
+            if placed_unmet(&does, &done, |p| waits(p).unwrap_or(place::Waits::Yes)) {
+                return Err(PLACED_UNMET);
+            }
         }
         // The fills given a copy at its place's bytes: the slot, and where in
         // that copy's host copy on the card they are. Checked before anything
@@ -1453,6 +1522,173 @@ mod tests {
             assert_eq!(card, memory, "{does:?}: {chosen:?}");
         }
         assert!(done > 500 && refused > 100, "{done} {refused}");
+    }
+
+    /// With copies at their place and the fills behind them given their
+    /// bytes ([`placed_fills`]): every read finds what it finds with the
+    /// steps done one after the other once the flights have landed, and the
+    /// card ends with the same bytes. In this model title memory does not hold
+    /// what the flights (`air`) write; the card does, and takes the rest from
+    /// title memory in front of the lists; copies at their place run on the
+    /// card in the lists' order, and on the CPU too where no flight may write
+    /// their bytes.
+    #[test]
+    fn fills_shown_a_placed_copys_bytes_read_what_the_wait_gave() {
+        const CELLS: usize = 80;
+        let mut seed = 98765u32;
+        let mut random = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let (mut done_cases, mut served_cases, mut refused) = (0, 0, 0);
+        for _ in 0..60_000 {
+            let mut air: Vec<(usize, usize)> = Vec::new();
+            join_ranges(
+                &mut air,
+                (0..1 + random(3)).map(|_| {
+                    let at = random(60) as usize;
+                    (at, at + 1 + random(12) as usize)
+                }),
+            );
+            let mut does: Vec<Does> = Vec::new();
+            for _ in 0..2 + random(7) {
+                let (at, other, len) = (random(60) as usize, random(60) as usize, 1 + random(8) as usize);
+                // Near a copy at its place, half of the time.
+                let near = does.iter().rev().find_map(|d| match *d {
+                    Does::Placed { dst, len, .. } => Some((dst, len)),
+                    _ => None,
+                });
+                let (at, len) = match near {
+                    Some((dst, n)) if random(2) == 0 => {
+                        let skip = random(n as u32) as usize;
+                        (dst + skip, (1 + random(8) as usize).min(n - skip + 1))
+                    }
+                    _ => (at, len),
+                };
+                does.push(match random(10) {
+                    0 => copy(other, at, len, touches(&air, at, at + len) || touches(&air, other, other + len)),
+                    1..5 => fill(at, len, touches(&air, at, at + len)),
+                    5 => Does::Read { from: at, to: at + len, asked: touches(&air, at, at + len) },
+                    _ if meet((at, at + len), (other, other + len)) => continue,
+                    _ => Does::Placed { dst: at, src: other, len },
+                });
+            }
+            let mut served = Vec::new();
+            let Ok(chosen) = plan_with(&does, 2, true, true, &mut None, &mut served) else {
+                refused += 1;
+                continue;
+            };
+            // (Without a list of ours the submission waits as before.)
+            if chosen.is_empty() && served.is_empty() {
+                continue;
+            }
+            let mut done = vec![false; does.len()];
+            for i in chosen.iter().map(|c| c.0).chain(served.iter().map(|s| s.0)) {
+                done[i] = true;
+            }
+            let free = |src: usize, dst: usize, len: usize| !touches(&air, src, src + len) && !touches(&air, dst, dst + len);
+            let waits = |p: usize| match does[p] {
+                Does::Placed { dst, src, len } if !free(src, dst, len) => place::Waits::ForReaders,
+                _ => place::Waits::No,
+            };
+            if placed_unmet(&does, &done, waits) {
+                refused += 1;
+                continue;
+            }
+            // (A copy left to the CPU that meets one at its place: their
+            // order is the same with and without the rule.)
+            let crossed = does.iter().enumerate().any(|(i, d)| match *d {
+                Does::Copy { dst, src, len, .. } if !done[i] => does.iter().any(|p| match *p {
+                    Does::Placed { dst: to, src: from, len: n } => [(dst, len), (src, len)]
+                        .iter()
+                        .any(|&(at, len)| meet((at, at + len), (to, to + n)) || meet((at, at + len), (from, from + n))),
+                    _ => false,
+                }),
+                _ => false,
+            });
+            if crossed {
+                continue;
+            }
+            done_cases += 1;
+            served_cases += usize::from(!served.is_empty());
+            let reads = |d: &Does| match *d {
+                Does::Read { from, to, .. } => Some((from, to)),
+                Does::Copy { src, len, .. } | Does::Fill { src, len, .. } => Some((src, src + len)),
+                _ => None,
+            };
+            // After the wait: one after the other.
+            let start: Vec<u32> = (0..CELLS as u32).collect();
+            let mut memory = start.clone();
+            let mut wanted = Vec::new();
+            for d in &does {
+                wanted.push(reads(d).map(|(a, b)| memory[a..b].to_vec()));
+                if let Does::Copy { dst, src, len, .. } | Does::Placed { dst, src, len } = *d {
+                    memory.copy_within(src..src + len, dst);
+                }
+            }
+            // Title memory, and what of it goes up to the card.
+            let mut cpu: Vec<u32> =
+                (0..CELLS).map(|i| if touches(&air, i, i + 1) { 1000 + i as u32 } else { start[i] }).collect();
+            let mut up = cpu.clone();
+            for (i, d) in does.iter().enumerate().filter(|&(i, _)| !done[i]) {
+                if let Some((a, b)) = reads(d) {
+                    assert_eq!(cpu[a..b], wanted[i].as_ref().unwrap()[..], "step {i} of {does:?}, flights {air:?}");
+                }
+                match *d {
+                    Does::Copy { dst, src, len, .. } => {
+                        cpu.copy_within(src..src + len, dst);
+                        up[dst..dst + len].copy_from_slice(&cpu[dst..dst + len]);
+                    }
+                    Does::Placed { dst, src, len } if free(src, dst, len) => cpu.copy_within(src..src + len, dst),
+                    _ => {}
+                }
+            }
+            let mut card: Vec<u32> = (0..CELLS).map(|i| if touches(&air, i, i + 1) { start[i] } else { up[i] }).collect();
+            for level in 0..=chosen.iter().map(|c| c.1).max().unwrap_or(0) {
+                let before = card.clone();
+                for &(i, _) in chosen.iter().filter(|c| c.1 == level) {
+                    let ((from, to), (dst, _)) = reads_writes(&does[i]).unwrap();
+                    assert_eq!(before[from..to], wanted[i].as_ref().unwrap()[..], "step {i} of {does:?}, flights {air:?}: {chosen:?}");
+                    if matches!(does[i], Does::Copy { .. }) {
+                        card[dst..dst + to - from].copy_from_slice(&before[from..to]);
+                    }
+                }
+            }
+            // The lists.
+            for (i, d) in does.iter().enumerate() {
+                if let Does::Placed { dst, src, len } = *d {
+                    card.copy_within(src..src + len, dst);
+                }
+                if served.iter().any(|s| s.0 == i) {
+                    let (a, b) = reads(d).unwrap();
+                    assert_eq!(card[a..b], wanted[i].as_ref().unwrap()[..], "step {i} of {does:?}, flights {air:?}: {served:?}");
+                }
+            }
+            assert_eq!(card, memory, "{does:?}, flights {air:?}: {chosen:?} {served:?}");
+        }
+        assert!(done_cases > 1000 && served_cases > 200 && refused > 1000, "{done_cases} {served_cases} {refused}");
+    }
+
+    /// What a submission with a list of ours in front would not wait for.
+    #[test]
+    fn a_copy_at_its_place_that_needs_a_wait_refuses() {
+        let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
+        let unmet = |does: &[Does], done: &[bool], waits: fn() -> place::Waits| placed_unmet(does, done, |_| waits());
+        assert!(unmet(&[placed], &[false], || place::Waits::Yes));
+        assert!(!unmet(&[placed], &[false], || place::Waits::ForReaders));
+        // A reader on the CPU, on either side; one done on the card is none.
+        let read = Does::Read { from: 2010, to: 2020, asked: false };
+        assert!(unmet(&[placed, read], &[false, false], || place::Waits::ForReaders));
+        assert!(unmet(&[read, placed], &[false, false], || place::Waits::ForReaders));
+        assert!(!unmet(&[placed, read], &[false, false], || place::Waits::No));
+        assert!(unmet(&[placed, fill(2000, 8, false)], &[false, false], || place::Waits::ForReaders));
+        assert!(!unmet(&[placed, fill(2000, 8, true)], &[false, true], || place::Waits::ForReaders));
+        assert!(unmet(&[placed, Does::Placed { dst: 9000, src: 2000, len: 4 }], &[false, false], || place::Waits::ForReaders));
+        // A copy done on the card ahead of it writes what it takes.
+        assert!(unmet(&[copy(3000, 5000, 8, true), placed], &[true, false], || place::Waits::No));
+        assert!(unmet(&[copy(2000, 5000, 8, true), placed], &[true, false], || place::Waits::No));
+        assert!(!unmet(&[copy(3000, 5000, 8, true), placed], &[false, false], || place::Waits::No));
+        assert!(!unmet(&[placed, copy(3000, 5000, 8, true)], &[false, true], || place::Waits::No));
     }
 
     /// What cannot be done on the card refuses the lot, where it stands in
