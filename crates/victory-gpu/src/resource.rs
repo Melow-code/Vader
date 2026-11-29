@@ -2289,6 +2289,13 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
+    // From half of the reserve on; `VICTORY_CARD_ROOM_FOR_TARGETS_HALF=0`: sized by
+    // the peak, which lets the textures have the room of a world's targets
+    // before it makes them.
+    static HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *HALF.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_HALF").is_none_or(|v| v != "0")) {
+        return targets_kept_from(most, most / 2, targets, now.saturating_sub(since), settle);
+    }
     static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
@@ -2327,7 +2334,13 @@ fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
 /// 64 MiB, [`targets_seen`] starts the clock and the reserve comes back.
 #[cfg(any(windows, test))]
 fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
-    if settle > 0 && targets >= most / 4 && still_ms >= settle {
+    targets_kept_from(most, most / 4, targets, still_ms, settle)
+}
+
+/// [`targets_kept`], the world's targets being made from `floor` bytes on.
+#[cfg(any(windows, test))]
+fn targets_kept_from(most: u64, floor: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
+    if settle > 0 && targets >= floor && still_ms >= settle {
         0
     } else {
         most.saturating_sub(targets)
