@@ -4445,7 +4445,8 @@ impl HostHeap {
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
+            // (One made again keeps its place: the next has the one past all.)
+            let at = views.made.get(&words).map_or(2 * views.made.len() as u32, |m| m.at);
             // (A constant buffer's bytes are copied for each draw.)
             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
@@ -8892,6 +8893,42 @@ mod tests {
         let before = TWINS_HERE.get();
         assert!(heap.make_listed(0x7157, rec, first).is_some());
         assert_eq!(TWINS_HERE.get(), before);
+    }
+
+    /// A view made again, for a heap with twins, takes no other view's place
+    /// among the list's descriptors.
+    #[test]
+    fn a_list_view_made_again_keeps_its_place() {
+        let (Some(mut plain), Some(mut twinned)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            return; // no host GPU
+        };
+        plain.twins = Vec::new();
+        let first = [&plain, &twinned].map(|heap| heap.dynamic(4).unwrap());
+        // (On a host without them: a few slots of the heap stand for them.)
+        if twinned.twins.is_empty() {
+            twinned.twins = (0..first[1] + 4).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+            twinned.raw = twinned.dynamic(8).unwrap() - first[1];
+        }
+        let memory = vec![0u64; 1 << 12];
+        let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let recorded = |at: u64| {
+            let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[3, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let mut record = Box::new([0u32; 8]);
+            crate::descriptor::record(record.as_mut_ptr() as u64, View::Placed(false, resource, desc));
+            record
+        };
+        let [a, b, c] = [0, 4096, 8192].map(|n| recorded(addr + n));
+        let words = |r: &[u32; 8]| [r[0], r[1], r[2]];
+        assert!(plain.make_listed(0x7158, words(&a), first[0]).is_some());
+        assert!(twinned.make_listed(0x7158, words(&a), first[1]).is_some());
+        assert!(plain.make_listed(0x7158, words(&b), first[0] + 1).is_some());
+        assert!(plain.make_listed(0x7158, words(&c), first[0] + 2).is_some());
+        let mut at: Vec<u32> = LIST_VIEWS.with(|v| v.borrow().as_ref().unwrap().made.values().map(|m| m.at).collect());
+        at.sort_unstable();
+        assert_eq!(at, [0, 2, 4]);
     }
 
     /// Regression test for the `null < PORTABLE_VIEWS` off-by-one bug: on
