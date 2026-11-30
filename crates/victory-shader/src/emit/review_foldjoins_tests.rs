@@ -283,3 +283,31 @@ fn masks_chosen_by_a_test_are_the_consoles_on_every_card() {
         }
     });
 }
+
+/// The same programs on any machine, card or none: whichever passes run, alone or in the title's
+/// path, no module is written with a boolean select of a constant (an RTX 3070 computes those
+/// right, so there the test above passes without the rewriting).
+#[test]
+fn no_module_is_written_with_a_boolean_select_of_a_constant() {
+    use crate::emit::bitcode::opt::{ALL, DEAD, DEFAULT, FOLD};
+    use crate::emit::shader::CONSTANT_ARMS_WRITTEN;
+    let mut all: Vec<_> = (0..40).chain([120, 261, 467, 832, 1310, 1967]).map(program).collect();
+    all.extend([223, 287, 376, 593].map(super::program));
+    for passes in [None, Some(0), Some(DEAD), Some(FOLD), Some(DEFAULT), Some(ALL)] {
+        let (mut written, mut made) = (0, 0);
+        for (list, threads, _) in &all {
+            let n = native(list, *threads);
+            for form in [alone, whole] {
+                CONSTANT_ARMS_WRITTEN.set(0);
+                let s = match passes {
+                    None => form(&n),
+                    Some(p) => super::super::with_shader_opt(p, || form(&n)),
+                };
+                made += usize::from(s.is_ok());
+                written += CONSTANT_ARMS_WRITTEN.get();
+            }
+        }
+        assert!(made > all.len(), "{made} programs");
+        assert_eq!(written, 0, "passes {passes:?}");
+    }
+}

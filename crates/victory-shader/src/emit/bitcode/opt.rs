@@ -489,6 +489,12 @@ impl Module {
     /// `select c, false, x` among other boolean operations, also as integers compared with 0.
     /// dxc's optimised code has none of them (`-O3` writes the `and` and `or`, `-O0` the select), so
     /// games hardly show the driver the form. Returns whether there was one.
+    ///
+    /// Not every such select is wrong (dxc's `-O0` program with one is right on that card), and
+    /// the constant need not be written: with `lane index < 1000` for `true`, which the driver can
+    /// prove, the 30 programs are as wrong as before; with a value it cannot prove
+    /// (`(lane * lane + lane) & 1 == 0`) all are right, as are their 659 selects of three values.
+    /// So an arm we do not know constant and the driver does is still open.
     pub(crate) fn bool_selects(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
@@ -528,6 +534,18 @@ impl Module {
             }
         }
         changed
+    }
+
+    /// Boolean selects with a constant arm, which [`Module::bool_selects`] leaves none of.
+    #[cfg(test)]
+    pub(crate) fn constant_arm_selects(&self) -> usize {
+        let one = |&&i: &&u32| match self.insts[i as usize].op {
+            Op::Select(_, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                self.int_k(t).is_some() || self.int_k(f).is_some()
+            }
+            _ => false,
+        };
+        self.blocks.iter().flat_map(|b| &b.body).filter(one).count()
     }
 
     /// Per function: what a call of it does.
@@ -3910,13 +3928,7 @@ mod tests {
 
     /// Boolean selects with a constant arm, which [`Module::bool_selects`] leaves none of.
     fn constant_arms(m: &Module) -> usize {
-        let one = |&&i: &&u32| match m.insts[i as usize].op {
-            Op::Select(_, t, f) if m.int_bits(m.insts[i as usize].ty) == Some(1) => {
-                m.int_k(t).is_some() || m.int_k(f).is_some()
-            }
-            _ => false,
-        };
-        m.blocks.iter().flat_map(|b| &b.body).filter(one).count()
+        m.constant_arm_selects()
     }
 
     /// Each form, and the same one twice: `and` and `or`, of the same value for every condition
