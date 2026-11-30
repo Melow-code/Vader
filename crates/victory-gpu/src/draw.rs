@@ -590,7 +590,9 @@ pub(crate) struct State {
     /// since the last `set_targets`, `synced`, or `reset`.
     targets_synced: bool,
     /// Last host state transitioned for `depth` (0 when invalidated).
-    last_depth_state: u32,
+    /// With the list's epoch then, for a texture with a colour twin
+    /// ([`State::depth_ready`]).
+    last_depth_state: (u32, u64),
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1660,7 +1662,7 @@ impl State {
         self.depth = 0;
         self.depth_state = 0;
         self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.last_depth_state = (0, 0);
         self.topology = 0;
         self.topology_set = false;
         self.target_handles.clear();
@@ -1870,7 +1872,7 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.last_depth_state = (0, 0);
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
@@ -2362,7 +2364,7 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            let has_twin = list.twin_use(self.depth as This, false, true);
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -2378,12 +2380,30 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
-            }
+            self.depth_ready(list, state, has_twin);
         }
         true
+    }
+
+    /// The bound depth texture in host state `state` for the draw to be
+    /// recorded. The same state as for the last draw is not asked for again;
+    /// but a copy between a texture and its colour twin leaves the texture in
+    /// another, with the view bound as it was, so there only while nothing
+    /// changed in the list since.
+    pub(crate) fn depth_ready(&mut self, list: &HostList, state: u32, has_twin: bool) {
+        let epoch = || if has_twin { list.epoch() } else { 0 };
+        if (state, epoch()) != self.last_depth_state {
+            crate::list::ensure_state(list, self.depth as This, state);
+            self.last_depth_state = (state, epoch());
+        }
+    }
+
+    /// For tests: one that draws into `depth`.
+    #[cfg(test)]
+    pub(crate) fn drawing_into(depth: This) -> State {
+        let mut state = State::default();
+        state.depth = depth as usize;
+        state
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -5975,7 +5995,7 @@ impl State {
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         self.targets_synced = false;
-        self.last_depth_state = 0;
+        self.last_depth_state = (0, 0);
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }

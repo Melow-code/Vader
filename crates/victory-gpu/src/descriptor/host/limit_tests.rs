@@ -20,7 +20,7 @@ fn the_title_limit_lies_right_ahead_of_the_dynamic_slots() {
     // A small heap's spare room is not given to its dynamic slots: the limit
     // is one, that of a heap as large as the title's.
     assert_eq!(dynamic_slots_for(4, null, None).0, PORTABLE_DYNAMIC_CAP);
-    assert_eq!(title_limit_of(null, None), 737_854);
+    assert_eq!(title_limit_of(null, None), 606_782);
     assert_eq!(title_limit_of(null, Some(PORTABLE_DYNAMIC_CAP)), null - PORTABLE_DYNAMIC_CAP - 1);
     assert_eq!(title_limit_of(0, None), 0);
     // Nonsense stays inside.

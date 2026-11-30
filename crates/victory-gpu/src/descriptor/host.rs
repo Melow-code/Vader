@@ -2520,6 +2520,17 @@ pub(crate) static DYNAMIC_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic
 /// `null - extra` can never underflow.
 const PORTABLE_DYNAMIC_CAP: u32 = DYNAMIC << 1;
 
+/// The dynamic slots of a capped host heap without `VICTORY_DYNAMIC_SLOTS`:
+/// 393,216, which leave the title 606,782. [`DYNAMIC`] ran out in the world
+/// (7,132 asks refused in a run of 75 minutes on an RTX 2080 Ti, the draws of
+/// those refused twice not made; see-through patches on the character and a
+/// ghosted picture upstream, where none was refused with these). What the
+/// title's shaders pick by an index of their own lies far below; from about
+/// 329,000 on its heap is a ring of draws' tables, written anew all the time
+/// (as far as the last host slot, whatever that is), and a table past the
+/// title's host slots is made afresh in these.
+const PORTABLE_DYNAMIC_DEFAULT: u32 = DYNAMIC + (DYNAMIC >> 1);
+
 /// The null slot behind the title's on a host whose view heaps, which end at
 /// the null slot `null`, are capped and keep `dynamic` slots for tables
 /// (0: not capped; a title's whole heap fits ahead of them). The dynamic slots
@@ -2576,7 +2587,7 @@ fn dynamic_slots_for(count: u32, null: u32, requested: Option<u32>) -> (u32, boo
                 // `count`, while still granting unused headroom up to `ceiling`
                 // (even count so dynamic pairs stay aligned).
                 let spare = (null.saturating_sub(count) & !1).min(ceiling);
-                (spare.max(floor), false)
+                (spare.max(PORTABLE_DYNAMIC_DEFAULT.min(ceiling)).max(floor), false)
             }
         };
     }
@@ -8695,8 +8706,8 @@ mod tests {
     #[test]
     fn dynamic_slots_for_portable_and_uncapped_hosts() {
         let nvidia_null = PORTABLE_VIEWS - 1;
-        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, None), (DYNAMIC, false));
-        assert_eq!(dynamic_slots_for(1_048_576, nvidia_null, None), (DYNAMIC, false));
+        assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, None), (PORTABLE_DYNAMIC_DEFAULT, false));
+        assert_eq!(dynamic_slots_for(1_048_576, nvidia_null, None), (PORTABLE_DYNAMIC_DEFAULT, false));
         assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, Some(393_216)), (393_216, false));
         assert_eq!(dynamic_slots_for(1_000_000, nvidia_null, Some(524_288)), (524_288, false));
         assert_eq!(
@@ -8725,8 +8736,8 @@ mod tests {
         };
         // SAFETY: live heap query.
         assert_eq!(unsafe { default_heap.heap.GetDesc().NumDescriptors }, PORTABLE_VIEWS);
-        assert_eq!(default_heap.dynamic, DYNAMIC);
-        assert_eq!(default_heap.count, nvidia_null - DYNAMIC - 1);
+        assert_eq!(default_heap.dynamic, PORTABLE_DYNAMIC_DEFAULT);
+        assert_eq!(default_heap.count, nvidia_null - PORTABLE_DYNAMIC_DEFAULT - 1);
 
         let raised = HostHeap::new_with(false, 1_000_000, Some(nvidia_null), Some(393_216))
             .expect("PORTABLE_VIEWS heap with 393,216 dynamic slots");

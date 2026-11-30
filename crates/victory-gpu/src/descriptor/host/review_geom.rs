@@ -1,10 +1,11 @@
 //! Review of the dynamic slots (d1f46fe2), f8cb1f58, f3adf691 and 18cfb64b.
 use super::*;
 
-/// The title's view heap, and the highest slot of it a run has shown the
-/// title to use (the comment at [`DYNAMIC`]: "about 720,000").
+/// The title's view heap, and the highest slot of it a run has shown a shader
+/// to pick by an index of its own (upstream's count; the slots above, seen up
+/// to 737,843, are draws' tables: [`PORTABLE_DYNAMIC_DEFAULT`]).
 const TITLE: u32 = 1_245_184;
-const HIGHEST: u32 = 720_000;
+const HIGHEST: u32 = 475_711;
 
 fn dynamic_slots_as(count: u32, null: u32, asked: Option<u32>) -> u32 {
     dynamic_slots_for(count, null, asked).0

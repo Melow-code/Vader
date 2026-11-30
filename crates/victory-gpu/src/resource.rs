@@ -414,15 +414,34 @@ pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
 #[cfg(windows)]
 pub(crate) static PLANES_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whether title texture `this` already has a lazily allocated colour twin.
+/// Whether title texture `this` has a colour twin. One that is to have one
+/// (a depth texture with unordered access) is given it at the first question.
 #[cfg(windows)]
 pub(crate) fn has_twin(this: This) -> bool {
     if this.is_null() {
         return false;
     }
     let r = resource(this);
+    // Asked for every texture a draw reads.
+    if r.desc.dimension == BUFFER || r.desc.flags & 6 != 6 {
+        return false;
+    }
+    if !lazy_twins() {
+        // A twin made later starts as if it were up to date: what was drawn
+        // into the depth texture before was never copied into it, and what
+        // shaders read there was stale (blocks of it on screen).
+        return ensure_twin(this).is_some();
+    }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     made.as_ref().is_some_and(|(_, twin)| twin.is_some())
+}
+
+/// `VICTORY_LAZY_TWINS=1`: a depth texture's colour twin is made only when a
+/// view first needs it, and syncs into it are skipped until then.
+#[cfg(windows)]
+fn lazy_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Ensures title texture `this`'s depth-UAV colour twin is allocated if eligible.
@@ -456,8 +475,7 @@ fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
     created
 }
 
-/// The colour twin of title texture `this`, if it has one (allocated lazily on
-/// first UAV use).
+/// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
     ensure_twin(this)
@@ -5888,6 +5906,60 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+    }
+
+    /// The first use of a depth texture with unordered access gives it its
+    /// twin, also when that use is none of the twin: what it draws is then
+    /// noted as missing there. (A twin made at its first view took itself for
+    /// up to date.)
+    #[cfg(windows)]
+    #[test]
+    fn the_first_use_of_a_depth_texture_makes_its_twin() {
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let make = |flags: u32| {
+            let (null, mut out) = (std::ptr::null(), std::ptr::null());
+            let desc = ResourceDesc { flags, ..texture(4, 4, 55, 1) };
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let (both, depth) = (make(6), make(2));
+        let _owners = (Held(both), Held(depth));
+        assert!(!has_twin(depth));
+        assert!(has_twin(both));
+        assert!(!has_twin(std::ptr::null()));
+    }
+
+    /// A draw into a depth texture finds it ready to be drawn into after its
+    /// twin was copied into it, also when nothing else changed for the draw
+    /// (it was left a copy's destination, and the draws into it undefined).
+    #[cfg(windows)]
+    #[test]
+    fn a_depth_texture_is_drawable_again_after_its_twin_is_copied_into_it() {
+        const DEPTH_WRITE: u32 = 0x10;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let (null, mut depth) = (std::ptr::null(), std::ptr::null());
+        let desc = ResourceDesc { flags: 6, ..texture(4, 4, 55, 1) };
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, DEPTH_WRITE, null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
+        let _owner = Held(depth);
+        let list = host.new_list().unwrap();
+        let mut state = crate::draw::State::drawing_into(depth);
+        let draw = |state: &mut crate::draw::State| {
+            let has_twin = list.twin_use(depth, false, true);
+            state.depth_ready(&list, DEPTH_WRITE, has_twin);
+        };
+        draw(&mut state);
+        assert!(list.transition(depth, DEPTH_WRITE).is_none());
+        // A dispatch that writes the twin.
+        assert!(list.twin_use(depth, true, true), "a twin");
+        list.twins_written();
+        draw(&mut state);
+        assert!(list.transition(depth, DEPTH_WRITE).is_none(), "left as the copy had it");
+        list.close();
+        host.execute(&[&list]);
     }
 
     /// A 16-bit depth texture the title also asks unordered access for gets

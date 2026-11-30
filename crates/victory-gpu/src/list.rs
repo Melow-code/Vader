@@ -291,6 +291,12 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
+
+    /// Gives the list's scratch chunks to the next lists once its submission has landed
+    /// ([`crate::host::HostList::release_scratch`]), like [`Self::release_tables`].
+    pub(crate) fn release_scratch(&self) {
+        self.host.release_scratch();
+    }
 }
 
 /// A host list that has run and waits to be used again, the bytes of
@@ -321,6 +327,31 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+
+/// How many of the first of the lists idle since `pushed_at` (oldest first) go
+/// while the PC's memory is short: those nobody took for two seconds, down to
+/// the sixteen a frame takes first.
+#[cfg(windows)]
+fn excess(pushed_at: impl ExactSizeIterator<Item = u64>, now: u64) -> usize {
+    let spare = pushed_at.len().saturating_sub(16);
+    stale(pushed_at, now, 2_000).min(spare)
+}
+
+/// Lets idle lists go while the PC's memory is short ([`excess`]; those in
+/// [`IDLE`] are reset, the card is done with them).
+#[cfg(windows)]
+pub(crate) fn trim_idle(now: u64) {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = excess(idle.0.iter().map(|i| i.2), now);
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        gone
+    };
+    TRIMMED_LISTS.fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    // Outside the lock: the host's objects are released here.
+    drop(gone);
+}
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
@@ -2972,6 +3003,22 @@ mod tests {
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         // A clock that reads earlier than a push does not make it stale.
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    /// While the PC's memory is short: what nobody took for two seconds, but
+    /// never the last sixteen.
+    #[cfg(windows)]
+    #[test]
+    fn idle_lists_go_down_to_a_warm_reserve() {
+        let excess_of = |old: usize, new: usize| {
+            let at: Vec<u64> = std::iter::repeat_n(1_000, old).chain(std::iter::repeat_n(8_500, new)).collect();
+            excess(at.into_iter(), 10_000)
+        };
+        assert_eq!(excess_of(100, 0), 84);
+        assert_eq!(excess_of(100, 30), 100);
+        assert_eq!(excess_of(10, 100), 10);
+        assert_eq!(excess_of(10, 0), 0);
+        assert_eq!(excess_of(0, 100), 0);
     }
 
     /// What barrier groups say of unordered access, from the access before
