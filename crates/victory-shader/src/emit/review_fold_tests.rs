@@ -800,30 +800,49 @@ fn a_barrier_some_wave_never_comes_to_comes_back() {
     run(&b, 64, &KS);
 }
 
+/// `n` compares, then `n` others, each ANDed with one of the first, all ORed; where that holds, a
+/// carry. Then, with `twice`, the same of that mask and one compare more.
+fn pairs(n: u8, twice: bool) -> Vec<I> {
+    let mut b = Vec::new();
+    for i in 0..n {
+        b.push(I::VAdd { d: 1 + i % 6, s: 12, b: 1 + i % 6 });
+        b.push(I::Cmp { gt: true, dst: 44 + 2 * i, s: 12, v: 1 + i % 6 });
+    }
+    for i in 0..n {
+        b.push(I::VAdd { d: 1 + i % 6, s: 13, b: 1 + i % 6 });
+        b.push(I::Cmp { gt: false, dst: 22, s: 13, v: 1 + i % 6 });
+        b.push(I::M2 { op: 0, d: 24, a: M::R(22), b: M::R(44 + 2 * i) });
+        b.push(I::M2 { op: 1, d: 20, a: M::R(20), b: M::R(24) });
+    }
+    b.push(I::Save { d: 30, m: 20 });
+    b.push(I::Br("s_cbranch_execz", 1));
+    b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
+    b.push(I::Label(1));
+    b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
+    if twice {
+        b.push(I::Cmp { gt: true, dst: 22, s: 12, v: 2 });
+        b.push(I::M2 { op: 1, d: 20, a: M::R(20), b: M::R(22) });
+        b.push(I::Save { d: 30, m: 20 });
+        b.push(I::Br("s_cbranch_execz", 2));
+        b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
+        b.push(I::Label(2));
+        b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
+    }
+    b.push(I::CiVcc { op: 0, d: 3, a: 1, b: 3 });
+    b
+}
+
 /// Programs that do not translate, or hardly: how long until that is known.
 /// None is handed to the card's driver that it would be busy with for minutes
-/// ("pairs 8" was: 531,060 bytes, more than 80 minutes of it).
+/// ("pairs 8" was: 531,060 bytes, more than 80 minutes): the tests of a large
+/// condition come in another order, and what the card computes is the
+/// console's all the same.
 #[test]
 fn a_program_nothing_takes_is_given_up_soon() {
-    for (what, n, takes) in [("pairs 5", 5u8, true), ("pairs 6", 6, true), ("pairs 7", 7, false), ("pairs 8", 8, false), ("pairs 12", 12, false), ("pairs 18", 18, false)] {
-        let mut b = Vec::new();
-        for i in 0..n {
-            b.push(I::VAdd { d: 1 + i % 6, s: 12, b: 1 + i % 6 });
-            b.push(I::Cmp { gt: true, dst: 44 + 2 * i, s: 12, v: 1 + i % 6 });
-        }
-        for i in 0..n {
-            b.push(I::VAdd { d: 1 + i % 6, s: 13, b: 1 + i % 6 });
-            b.push(I::Cmp { gt: false, dst: 22, s: 13, v: 1 + i % 6 });
-            b.push(I::M2 { op: 0, d: 24, a: M::R(22), b: M::R(44 + 2 * i) });
-            b.push(I::M2 { op: 1, d: 20, a: M::R(20), b: M::R(24) });
-        }
-        b.push(I::Save { d: 30, m: 20 });
-        b.push(I::Br("s_cbranch_execz", 1));
-        b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
-        b.push(I::Label(1));
-        b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
-        b.push(I::CiVcc { op: 0, d: 3, a: 1, b: 3 });
-        let nat = native(&b, 64);
+    for (n, takes) in [(5u8, true), (6, true), (7, true), (8, true), (12, false), (18, false)] {
+        let what = format!("pairs {n}");
+        let list = pairs(n, false);
+        let nat = native(&list, 64);
         let time = |f: fn(&NativeProgram) -> Result<HostShader, String>| {
             let t = std::time::Instant::now();
             let r = f(&nat).map(|s| s.dxil.len());
@@ -831,13 +850,47 @@ fn a_program_nothing_takes_is_given_up_soon() {
         };
         let made = alone(&nat);
         assert_eq!(made.is_ok(), takes, "{what}: {:?}", made.as_ref().err());
-        if let Ok(s) = made
-            && n == 5 // (6: the card's compiler is at it for 14 s)
-        {
-            card(&s, 64, &KS[..1]);
+        if let Ok(s) = made {
+            assert!(s.dxil.len() < 32 << 10, "{what}: {} bytes", s.dxil.len());
+            let t = std::time::Instant::now();
+            assert_eq!(first_wrong(&s, &list, 64, &KS), None, "{what}");
+            println!("REVIEW {what}: {} bytes, on the card in {:?}", s.dxil.len(), t.elapsed());
         }
         println!("REVIEW time {what}: before {:?} whole {:?} fold {:?}", time(before), time(whole), time(alone));
     }
+}
+
+/// Both sides of the bound (here the test's own) on a condition put in another
+/// order; below the size that is, there is none. A second condition over the
+/// first's parts is bounded by its own size, whatever of it was made before.
+#[test]
+fn a_condition_is_refused_past_the_bound_and_taken_at_it() {
+    let refused = |list: &[I], most: usize| {
+        let was = super::lower::TEST_MOST_IN_CONDITION.replace(most);
+        let made = alone(&native(list, 64));
+        super::lower::TEST_MOST_IN_CONDITION.set(was);
+        match made {
+            Ok(_) => false,
+            Err(e) if e.contains("too large for the host's compiler") => true,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let bound = |list: &[I]| {
+        // Refused at the one, taken at the other.
+        let (mut below, mut at) = (1, 64);
+        assert!(refused(list, below) && !refused(list, at));
+        while at - below > 1 {
+            let middle = (below + at) / 2;
+            if refused(list, middle) { below = middle } else { at = middle }
+        }
+        at
+    };
+    // (Each of the 14 tests once or twice: 16,575 as the program has them.)
+    let one = bound(&pairs(7, false));
+    assert!((14..48).contains(&one), "{one}");
+    let two = bound(&pairs(7, true));
+    assert!((one..one + 8).contains(&two), "{two} after {one}");
+    assert!(!refused(&pairs(3, false), 1));
 }
 
 /// What each form makes of each random program (its length and hash), to compare two commits.
@@ -890,3 +943,119 @@ fn a_constant_mask_is_left_to_the_fold() {
 
 #[path = "review_foldjoins_tests.rs"]
 mod joins;
+
+/// Review of the reordering: random large conditions over compares that hang together (the same
+/// register against bounds), masks chosen by SCC, constant masks, EXEC and numbers, used by a
+/// carry, a skip, a wave-wide skip and as a number; in more than one block.
+fn large(seed: u64) -> (Vec<I>, u32, Vec<[u32; 4]>) {
+    let mut g = G { x: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xAB0B, out: Vec::new(), label: 0 };
+    let mut b = Vec::new();
+    let n = 7 + g.n(3) as u8;
+    let atom = |g: &mut G, b: &mut Vec<I>, dst: u8| match g.n(8) {
+        0 => b.push(I::CSel64 { d: dst, a: M::R(20), b: M::R(24) }),
+        1 => b.push(I::CSel64 { d: dst, a: M::K(g.n(60) as i32 - 10), b: M::K(-1) }),
+        2 => {
+            b.push(I::CmpLt { s: 12 + g.n(4) as u8, k: g.n(60) as i32 });
+            b.push(I::CSel64 { d: dst, a: M::K(0), b: M::K(-1) });
+        }
+        _ => {
+            let v = g.v();
+            b.push(I::VAdd { d: v, s: 12 + g.n(4) as u8, b: v });
+            b.push(I::Cmp { gt: g.n(4) > 0, dst, s: 12 + g.n(4) as u8, v });
+        }
+    };
+    for i in 0..n {
+        atom(&mut g, &mut b, 44 + 2 * i);
+    }
+    for i in 0..n {
+        atom(&mut g, &mut b, 22);
+        b.push(I::M2 { op: [0, 0, 1, 2, 3][g.n(5) as usize], d: 24, a: M::R(22), b: M::R(44 + 2 * i) });
+        b.push(I::M2 { op: [1, 1, 1, 2, 4][g.n(5) as usize], d: 20, a: M::R(20), b: M::R(24) });
+    }
+    b.push(I::Save { d: 30, m: 20 });
+    b.push(I::Br("s_cbranch_execz", 1));
+    b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
+    b.push(I::Cnd { d: 4, a: 1, b: 3, m: M::R(20) });
+    b.push(I::Label(1));
+    b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
+    if g.n(2) == 0 {
+        b.push(I::M2 { op: 2, d: 20, a: M::R(20), b: M::R(VCC) });
+        b.push(I::And32 { d: 13, a: 13, b: 20 + g.n(2) as u8 });
+    }
+    b.push(I::CiVcc { op: 0, d: 3, a: 1, b: 3 });
+    b.push(I::M2 { op: 3, d: 22, a: M::R(20), b: M::R(44) });
+    b.push(I::Br("s_cbranch_scc0", 3));
+    b.push(I::VAdd { d: 6, s: 13, b: 6 });
+    b.push(I::Label(3));
+    let threads = [64, 128, 96, 80][g.n(4) as usize];
+    let ks = (0..6).map(|_| std::array::from_fn(|_| [0, 32, 64, 1, 33][g.n(5) as usize] + g.n(30))).collect();
+    (b, threads, ks)
+}
+
+#[test]
+fn large_conditions_of_all_kinds_are_the_consoles() {
+    let (mut took, mut refused, mut many) = (0, 0, 0);
+    let mut wrong = Vec::new();
+    for seed in 0..60 {
+        let (list, threads, ks) = large(seed);
+        let n = native(&list, threads);
+        for (form, f) in [("alone", alone as fn(&NativeProgram) -> Result<HostShader, String>), ("whole", whole)] {
+            super::lower::REORDERED.set((0, 0, 0));
+            let t = std::time::Instant::now();
+            match f(&n) {
+                Ok(s) => {
+                    took += 1;
+                    let r = super::lower::REORDERED.get();
+                    many += usize::from(r.0 > 0);
+                    if form == "alone" || r.0 > 0 {
+                        println!("REVIEW-LARGE {seed} {form} {} bytes, {r:?} reordered, {:?}", s.dxil.len(), t.elapsed());
+                    }
+                    assert!(s.dxil == f(&n).unwrap().dxil, "{seed} {form}: twice the same");
+                    if let Some(w) = first_wrong(&s, &list, threads, &ks)
+                        // (without the fold, branches lane by lane are not the console's: known)
+                        && (form == "alone" || r.0 > 0)
+                    {
+                        wrong.push(format!("{seed} {form}: {w}"));
+                    }
+                }
+                Err(e) => {
+                    refused += 1;
+                    println!("REVIEW-LARGE {seed} {form} refused: {e} {:?} {:?}", super::lower::REORDERED.get(), t.elapsed());
+                }
+            }
+        }
+    }
+    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What many large conditions in one program cost (each mask on the way is asked).
+#[test]
+fn many_large_conditions_in_one_program() {
+    for n in [6u8, 7, 8, 9] {
+        let mut b = pairs(n, true);
+        let mut out = Vec::new();
+        let mut label = 50;
+        for i in b.drain(..) {
+            out.push(i);
+            if matches!(i, I::M2 { op: 1, d: 20, .. }) {
+                out.push(I::Save { d: 30, m: 20 });
+                out.push(I::Br("s_cbranch_execz", label));
+                out.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
+                out.push(I::Label(label));
+                out.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
+                label += 1;
+            }
+        }
+        let nat = native(&out, 64);
+        for (form, f) in [("alone", alone as fn(&NativeProgram) -> Result<HostShader, String>), ("whole", whole)] {
+            super::lower::REORDERED.set((0, 0, 0));
+            let t = std::time::Instant::now();
+            let r = f(&nat);
+            println!("REVIEW-MANY {n} {form}: {:?} {:?} {:?}", r.as_ref().map(|s| s.dxil.len()), super::lower::REORDERED.get(), t.elapsed());
+            if let Ok(s) = r {
+                assert_eq!(first_wrong(&s, &out, 64, &KS), None);
+            }
+        }
+    }
+}
