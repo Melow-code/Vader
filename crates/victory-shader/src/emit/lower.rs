@@ -811,6 +811,35 @@ pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// The pixel programs whose loops may run 4,096 iterations and not the 128 a pixel loop is cut
+/// at ([`Lower::count_iteration`]): `VICTORY_LONG_LOOPS` (a list of the 16 hex digits run logs
+/// name programs by; `0`: none), unset the title's three that fill the environment BRDF table
+/// (`PS_IntegrateEnvBRDF`, its `_Beckmann` and its `_ThinFilm`: `a467d848ace5810d`,
+/// `8992ac65c3b6b5eb`, `f9b6e2728e0628b0`). Each runs three loops of 1,024 samples a pixel over
+/// a small table, once; cut at 128 the table was never written and the indirect light came out
+/// at half to two thirds of the console's. Found by gtport646 (KyleS98/VIctory-Neo issue 3:
+/// with a cap of 4,096 the cell's paper went from 0.66/0.45/0.38 of the console's to
+/// 0.94/0.75/0.65, eight launches, no device lost). Named programs only: the cap is there
+/// because loops that read counts the host has not got yet ran to it in every lane and lost
+/// the card. Part of the translation: the shader cache keys on the switch.
+const LONG_LOOP_PROGRAMS: [&str; 3] = ["a467d848ace5810d", "8992ac65c3b6b5eb", "f9b6e2728e0628b0"];
+
+fn long_loops() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LONG_LOOPS") {
+        Err(_) => LONG_LOOP_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "0")
+            .collect(),
+    });
+    !list.is_empty() && PROGRAM.with(|p| {
+        let p = p.borrow();
+        !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+    })
+}
+
 fn lds_bounds_exempt() -> bool {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT") {
@@ -1729,22 +1758,6 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
-/// host wave as a wave of its own ("local"): no exchange between the two
-/// halves of a console wave, so no barriers and no need for every lane to
-/// reach the code. What HLSL's wave operations promise holds for any
-/// division of the threads into waves, and the idiom the title's compute
-/// programs use them for does not care which wave a thread is in: count or
-/// sum over the wave, the first lane reserves that many slots with an atomic
-/// add, every lane takes the base (`WaveReadLaneFirst`) plus its prefix.
-/// Each lane still gets a slot of its own; only the order differs.
-/// Only that idiom's operations are lowered this way: a lane mask read as
-/// a number by anything but a bit count, a first-set-bit or `v_mbcnt`, and
-/// lane reads and writes outside whole-wave sections, stop the translation.
-/// shortcut: where a count or sum goes is not checked. A program that uses
-/// a wave-wide result as data for the whole console wave (a tile's maximum,
-/// say, with one wave per thread group) gets its half's result. It is used
-/// only for programs that do not translate otherwise.
 #[cfg(all(test, windows))]
 pub(super) fn in_folded() -> bool {
     FOLDED.get()
@@ -1784,6 +1797,22 @@ fn strict_values() -> bool {
     FOLDED.get() && !ZEROS.get()
 }
 
+/// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
+/// host wave as a wave of its own ("local"): no exchange between the two
+/// halves of a console wave, so no barriers and no need for every lane to
+/// reach the code. What HLSL's wave operations promise holds for any
+/// division of the threads into waves, and the idiom the title's compute
+/// programs use them for does not care which wave a thread is in: count or
+/// sum over the wave, the first lane reserves that many slots with an atomic
+/// add, every lane takes the base (`WaveReadLaneFirst`) plus its prefix.
+/// Each lane still gets a slot of its own; only the order differs.
+/// Only that idiom's operations are lowered this way: a lane mask read as
+/// a number by anything but a bit count, a first-set-bit or `v_mbcnt`, and
+/// lane reads and writes outside whole-wave sections, stop the translation.
+/// shortcut: where a count or sum goes is not checked. A program that uses
+/// a wave-wide result as data for the whole console wave (a tile's maximum,
+/// say, with one wave per thread group) gets its half's result. It is used
+/// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -2431,7 +2460,7 @@ impl<'a> Lower<'a> {
             // Three dwords past the table count meetings, wait polls and wait atomics.
             let spare = HOST_LDS_DWORDS.saturating_sub(s.lds_dwords).saturating_sub(3);
             let per = 2 * waves;
-            let cap = if per == 0 { 0 } else { spare / per };
+            let cap = spare.checked_div(per).unwrap_or(0);
             let base = s.lds_dwords;
             s.lds_dwords += cap * per;
             let tally = s.lds_dwords;
@@ -15167,6 +15196,8 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         let limit = match super::loop_limit() {
+            // (the environment BRDF table's programs: [`long_loops`])
+            LOOP_LIMIT if self.s.pixel && long_loops() => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
@@ -15243,8 +15274,34 @@ impl<'a> Lower<'a> {
     }
 
     fn fill_phis(&mut self) -> Result<(), Stop> {
+        // Filling a join may ask for lane-mask joins (a ballot), and filling those may read
+        // joins of numbers (a mask chosen by a scalar test): both until neither asks for more.
+        // Only then are the joins nothing reads filled, with zero where a path brings no DXIL
+        // value. No join of numbers comes up meanwhile (`data_phis` is filled as the blocks are
+        // lowered, before this): one is only marked read.
+        let mut joins = std::mem::take(&mut self.data_phis);
+        loop {
+            self.fill_mask_phis()?;
+            self.read_through_joins();
+            let (read, rest): (Vec<_>, Vec<_>) = joins
+                .into_iter()
+                .partition(|&(_, b, i)| self.read_phis.contains(&self.x.p.blocks[b].phis[i].value));
+            joins = rest;
+            if read.is_empty() {
+                break;
+            }
+            self.fill_data_phis(read)?;
+        }
+        self.fill_data_phis(joins)?;
+        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
+            self.s.m.set_phi(phi, incoming);
+        }
+        Ok(())
+    }
+
+    /// Marks read the joins a read join reads (`VICTORY_STRICT_JOINS`).
+    fn read_through_joins(&mut self) {
         let p = self.x.p;
-        self.fill_mask_phis()?;
         // A join that only another join reads is read wherever that one is. Left
         // unmarked, a value without a DXIL form coming into it became zero without a
         // word (the looked-up tint of the material resolve programs, whose size
@@ -15273,7 +15330,11 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+    }
+
+    fn fill_data_phis(&mut self, joins: Vec<(V, usize, usize)>) -> Result<(), Stop> {
+        let p = self.x.p;
+        for (v, b, i) in joins {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
             // A join of numbers with dead registers (`dead`): the paths that bring those
@@ -15364,12 +15425,6 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
-        }
-        // (a join of numbers one of which is a lane mask takes that mask's ballot, which may ask
-        // for lane-mask joins nothing else read)
-        self.fill_mask_phis()?;
-        for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
-            self.s.m.set_phi(phi, incoming);
         }
         Ok(())
     }
@@ -16636,3 +16691,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/review_neo147.rs"]
+mod review_neo147;

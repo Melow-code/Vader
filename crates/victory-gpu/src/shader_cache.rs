@@ -47,7 +47,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 34] = [
+const KEYED: [&str; 35] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WAVE_FOLDED",
     "VICTORY_WAVE_FOLDED_LAST",
@@ -75,6 +75,7 @@ const KEYED: [&str; 34] = [
     "VICTORY_LDS_LOOP_ATOMICS",
     "VICTORY_LDS_BOUNDS",
     "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_LONG_LOOPS",
     "VICTORY_LOOPS_WAVE",
     "VICTORY_LDS_FIRST_INIT",
     "VICTORY_LDS_INIT_HOIST",
@@ -697,3 +698,6 @@ mod review_base2 {
         assert_eq!(keys[0], build(), "the plain one's is as it was");
     }
 }
+
+#[cfg(test)]
+mod review_neo147;

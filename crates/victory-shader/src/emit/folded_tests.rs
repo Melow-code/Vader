@@ -1188,6 +1188,38 @@ fn a_join_of_masks_only_a_late_ballot_reads_has_its_values() {
     });
 }
 
+/// A lane-mask join only a late ballot reads takes a mask a scalar test chose, and that test is
+/// a join nothing else reads: it has its values too, not a zero where a path brings a mask
+/// operation's SCC.
+#[test]
+fn a_test_only_a_late_mask_join_reads_has_its_values() {
+    let mut c = first_four();
+    c.a.vop3("v_mbcnt_lo_u32_b32", 3, 0, &[int(-1), int(0)]);
+    c.vopc("v_cmp_gt_u32", sgpr(0), 0);
+    c.a.vop3("v_cmp_gt_u32", 22, 0, &[int(25), vgpr(0)]);
+    c.a.sopc("s_cmp_eq_u32", sgpr(1), int(7));
+    c.branch("s_cbranch_scc1", "a");
+    c.a.sop2("s_and_b64", 24, sgpr(VCC), sgpr(22));
+    c.label("a"); // SCC: the test, or "some lane has the bit"
+    c.a.sop2("s_cselect_b64", 20, sgpr(VCC), sgpr(22));
+    c.a.sopc("s_cmp_eq_u32", sgpr(3), int(5));
+    c.branch("s_cbranch_scc1", "m");
+    c.a.sop1("s_mov_b64", 20, sgpr(22));
+    c.label("m"); // s20: a join of masks
+    c.a.sopc("s_cmp_eq_u32", sgpr(2), int(9));
+    c.branch("s_cbranch_scc1", "b");
+    c.a.sop2("s_and_b32", 12, Src::Lit(0x5A5A_FFFF), sgpr(20));
+    c.vop2("v_add_nc_u32", 4, int(1), 4);
+    c.label("b"); // s12: a number or a mask's dword
+    let sets = [[10, 0, 0, 5], [0, 0, 0, 5], [40, 7, 0, 5], [0, 7, 0, 5], [10, 0, 0, 1], [10, 0, 9, 5]];
+    check_translated(c, &sets, |&[s0, s1, s2, s3], t| {
+        let n = if s3 == 5 && (s1 == 7 || s0 > 0) { s0 } else { 25 };
+        let mask = (0..32).filter(|&l| l < n).fold(0u32, |m, l| m | 1 << l);
+        let (s12, v4) = if s2 == 9 { (1, 0) } else { (mask & 0x5A5A_FFFF, 1) };
+        [t + 1, t + 2, t.min(32), t + 4 + v4, s12, 2]
+    });
+}
+
 /// A test of EXEC behind a label: a jump comes there with EXEC as a run left it (one half's
 /// lanes), the code above the label leaves it whole. The two must not be taken for one another.
 #[test]

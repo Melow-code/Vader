@@ -374,6 +374,18 @@ impl Module {
         })
     }
 
+    /// The constants the module compares with, in order.
+    #[cfg(test)]
+    pub(super) fn compared_with(&self) -> Vec<i64> {
+        self.insts
+            .iter()
+            .filter_map(|inst| match &inst.op {
+                Op::Cmp(_, _, b) => self.int_value(*b),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Evaluates the arithmetic of a synthetic test program whose root constants are `user`;
     /// `None` for an operation it does not know.
     #[cfg(test)]
