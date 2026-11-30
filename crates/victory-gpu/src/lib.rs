@@ -27,11 +27,14 @@ mod ambient;
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+mod cold;
 #[cfg(windows)]
 mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod copytop;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -44,6 +47,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod drops;
 #[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
@@ -104,6 +109,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod memprofile;
+pub mod memwatch;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -114,6 +121,7 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+pub mod targets_book;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;

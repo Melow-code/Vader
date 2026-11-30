@@ -854,8 +854,9 @@ pub(crate) fn sync_line(frames: f64) {
         let left = if left == u32::MAX { "an unknown number of".to_owned() } else { left.to_string() };
         tracing::info!(
             "dynamic descriptor slots: {:.0} asks per frame, {refused} refused since the last line (asked once more after a \
-             wait; refused again, the draw is not made); {left} slots free when the fewest were",
-            asked as f64 / frames
+             wait; refused again, the draw is not made); {left} slots free when the fewest were; the title uses its view slots below {}",
+            asked as f64 / frames,
+            host::past::HIGHEST.load(std::sync::atomic::Ordering::Relaxed)
         );
     }
     let quick = [0, 1].map(|i| host::SPANS_QUICK[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);

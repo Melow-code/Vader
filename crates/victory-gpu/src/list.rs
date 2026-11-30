@@ -2308,6 +2308,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_on(host_list_held(this), this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if !ran {
+                s.indirect_dropped();
+            }
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]

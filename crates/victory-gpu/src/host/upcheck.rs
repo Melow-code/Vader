@@ -556,7 +556,7 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {
@@ -673,6 +673,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_upload_fallback_snapshots_only_dirty_bytes() {
+        let Some(host) = host() else { return };
+        let (dest, mapped) = host.shared_buffer(16).expect("test destination");
+        let mut source = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut keep = None;
+        // SAFETY: the destination is mapped for 16 bytes and has no GPU users yet.
+        unsafe { std::ptr::write_bytes(mapped, 0xcc, 16) };
+        run(host, |list| {
+            // SAFETY: these ranges fit both buffers; keep holds the upload through the fence.
+            keep = Some(unsafe { host.snapshot_private_ranges(list, &dest, source.as_ptr(), &[(2, 5), (9, 13)]) });
+            source.fill(0xff);
+        }).expect("GPU copy completed");
+        // SAFETY: the fence in run completed and the mapping is still live.
+        let actual = unsafe { std::slice::from_raw_parts(mapped, 16) };
+        assert_eq!(actual, &[0xcc, 0xcc, 2, 3, 4, 0xcc, 0xcc, 0xcc, 0xcc, 9, 10, 11, 12, 0xcc, 0xcc, 0xcc]);
+    }
+
+    #[test]
     fn notes_are_cut_to_whole_words() {
         // Bytes 5..18 of a copy: the words at 8 and 12.
         let (was, new): (Vec<u8>, Vec<u8>) = ((5..18).collect(), (105..118).collect());
@@ -779,6 +797,76 @@ mod tests {
         run(host, |list| unsafe { list.CopyBufferRegion(&held, 0, &shadow.buffer, 0, LEN as u64) }).unwrap();
         // SAFETY: the mapping; the copy has run.
         unsafe { std::slice::from_raw_parts(data, LEN) }.to_vec()
+    }
+
+    /// The CPU's side in pageable memory: what the title writes reaches the
+    /// card, what a shader writes comes back, and no buffer of the PC's memory
+    /// the card shares stands behind the copy.
+    #[test]
+    #[ignore = "run by its parent, in a process of its own"]
+    fn pageable_child() {
+        let Some(host) = host() else {
+            return;
+        };
+        let pageable = std::env::var("VICTORY_CARD_CPU_HEAP").as_deref() == Ok("1");
+        let mirrored = || crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) as usize;
+        let before = mirrored();
+        let (title, start, shadow) = title(0x5555, false);
+        assert_eq!(mirrored() - before, if pageable { LEN } else { 0 });
+        assert_eq!(shadow.card_sides().unwrap().0.is_none(), pageable);
+        let mut x = 88_172_645_463_325_252u64;
+        let mut lists = Vec::new();
+        for round in 0..24usize {
+            // Some runs, some single bytes.
+            for _ in 0..40 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let at = (x as usize >> 8) % (LEN - 5000);
+                let n = if x & 1 == 0 { 1 } else { (x as usize >> 32) % 5000 };
+                title[at..at + n].fill(x as u8);
+            }
+            let list = host.new_list().unwrap();
+            shadow.refresh(&list, start as u64, LEN as u64);
+            shadow.gpu_writes(&list, start as u64, 4096);
+            write(host, &list, &shadow, 1024, &[round as u8 + 1; 256]);
+            list.close();
+            host.execute_own(&list);
+            settle_now(WHY_SYNC);
+            assert_eq!(title[1024..1280], [round as u8 + 1; 256], "round {round}: what the shader wrote");
+            let held = card(host, &shadow);
+            // SAFETY: a plain query. (A copy of a device that went is half done.)
+            unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is there");
+            let wrong: Vec<usize> = (0..LEN).filter(|&i| held[i] != title[i]).collect();
+            // SAFETY: the CPU's side, LEN bytes, which nothing writes now.
+            let mirror = unsafe { std::slice::from_raw_parts(shadow.card_data(), LEN) };
+            let stale = wrong.iter().filter(|&&i| mirror[i] != title[i]).count();
+            assert!(
+                wrong.is_empty(),
+                "round {round}: {} bytes of the card's are not the title's, {:?} to {:?}; {stale} of them the CPU's side has not either",
+                wrong.len(),
+                wrong.first(),
+                wrong.last()
+            );
+            lists.push(list);
+        }
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        eprintln!("REVIEW pageable={pageable}: {} MiB of mirrors in pageable memory", (mirrored() - before) >> 20);
+    }
+
+    #[test]
+    fn a_pageable_mirror_keeps_the_card_and_the_title_alike() {
+        if host().is_none() {
+            return;
+        }
+        for heap in ["1", "0"] {
+            let mut all = vec![("VICTORY_RELAY", "2"), ("VICTORY_RELAY_COPY", "1"), ("VICTORY_CARD_BUFFERS_MIN_KB", "64")];
+            all.push(("VICTORY_CARD_CPU_HEAP", heap));
+            let (ok, text) = crate::feedback::review_mem::child("host::upcheck::tests::pageable_child", &all);
+            assert!(ok, "{heap}: {text}");
+            assert!(text.contains(&format!("REVIEW pageable={}", heap == "1")), "{text}");
+        }
     }
 
     /// (e) of the list in `Host::relay_card_back`'s fetch: a flight's result

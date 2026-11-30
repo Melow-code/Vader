@@ -152,13 +152,7 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    crate::residency::memory_status().map(|s| s.ullAvailPhys)
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -653,6 +647,7 @@ fn sweep() {
         }
         trim_spare_uploads();
         trim_spare_chunks();
+        send::trim();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -1143,6 +1138,8 @@ fn create() -> anyhow::Result<Host> {
                     .is_ok()
             {
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (VICTORY_ADAPTER names another)");
+                let vendor = adapter.GetDesc1().map_or(0, |d| d.VendorId);
+                crate::memprofile::card_is(own, vendor);
             }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
@@ -1699,7 +1696,8 @@ fn lazy_prelude() -> bool {
 // patches 13 and 17.
 
 /// Whether host command allocators are taken anew now and then
-/// (`VICTORY_ALLOCATOR_TRIM=1`; off by default), and after how many
+/// (`VICTORY_ALLOCATOR_TRIM`, 1 or 0; else as the memory profile says: on
+/// with under 40 GiB of RAM or a card of under 9), and after how many
 /// seconds. A D3D12 command allocator never gives back the memory of the
 /// most its list ever recorded into it: a list that once took a loading
 /// frame's commands keeps that for the run, and upstream 1,600 of them
@@ -1716,7 +1714,7 @@ fn lazy_prelude() -> bool {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("VICTORY_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+        crate::memprofile::on_or("VICTORY_ALLOCATOR_TRIM", crate::memprofile::keeps().trim_lists).then(|| {
             std::env::var("VICTORY_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
@@ -2285,7 +2283,7 @@ fn card_budget() -> bool {
 /// buffer of its own: other lists sharing it would see those barriers.
 fn budget_pack() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_PACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::memprofile::on_or("VICTORY_BUDGET_PACK", crate::memprofile::keeps().trim_lists))
 }
 
 /// The bytes of one budget, and of one buffer of [`BUDGET_SLABS`].
@@ -2488,6 +2486,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// The few bytes of chunks kept even when the PC's memory is short
+/// ([`spare_trim_to`]).
+const SPARE_FLOOR: u64 = 16 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2629,7 +2630,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
-                };
+                }
+                .min(crate::memprofile::keeps().scratch_mb << 20);
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -2705,15 +2707,15 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomi
 static UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [const { Mutex::new(Spare::new()) }; 2];
 
 /// The most bytes [`UPLOAD_SPARE`] keeps of each kind
-/// (`VICTORY_UPLOAD_POOL_MB`, 1024; 0: no pool, a buffer per copy as
-/// before). Every copy a list recorded made a buffer of its own and waited
-/// for it to be resident: 19,324 shared buffers and 9.3 s of waits in a
-/// 5-minute session (RTX 4090).
+/// (`VICTORY_UPLOAD_POOL_MB`, the memory profile's: 128 to 1024; 0: no pool, a
+/// buffer per copy as before). Every copy a list recorded made a buffer of
+/// its own and waited for it to be resident: 19,324 shared buffers and 9.3 s
+/// of waits in a 5-minute session (RTX 4090). Two kinds of it sit in L0:
+/// with under 24 GiB of RAM they add up past the 8 GiB Windows gives the
+/// card (issue #1520).
 fn upload_pool_most() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
-    }) << 20
+    *MB.get_or_init(|| crate::memprofile::number_or("VICTORY_UPLOAD_POOL_MB", crate::memprofile::keeps().upload_pool_mb)) << 20
 }
 
 fn take_upload(shared: bool, class: u64) -> Option<Chunk> {
@@ -2738,9 +2740,10 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 
 /// Under memory pressure: the kept copy sources down to [`SPARE_MOST`] of
 /// each kind, the ones given last kept, while plenty of the PC's memory is
-/// free ([`keeps_under_pressure`]); else all of them.
+/// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
+/// gone only when commit is critical ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = if keeps_under_pressure() { SPARE_MOST } else { 0 };
+    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
     let mut freed = Vec::new();
     for spare in &UPLOAD_SPARE {
         let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
@@ -2752,6 +2755,42 @@ fn trim_spare_uploads() {
         spare.low = spare.low.min(spare.bytes);
     }
     drop(freed);
+}
+
+/// The bytes spares of copy sources are trimmed to. With plenty of the PC's
+/// memory free ([`keeps_under_pressure`]) the usual [`SPARE_MOST`]; with
+/// memory short a hot floor, all gone only when commit is critical: on a
+/// 16 GB PC the host's memory pressure never clears (recovering needs 5 GiB
+/// free), and wiping the spares whole at 1 Hz made each second's first
+/// copies wait for fresh allocations (#1520). Every input is a parameter,
+/// so a test can replay it.
+fn spare_trim_to(keeps: bool, critical: bool) -> u64 {
+    if keeps {
+        SPARE_MOST
+    } else if critical {
+        0
+    } else {
+        SPARE_FLOOR
+    }
+}
+
+/// Bytes of copy sources and of list scratch nobody holds.
+pub(crate) fn spares() -> [u64; 2] {
+    let uploads = UPLOAD_SPARE.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).bytes).sum();
+    [uploads, ALIVE[4].load(Ordering::Relaxed)]
+}
+
+/// Lets go of the spares a submission would be given, down to what
+/// [`spare_trim_to`] says, and of the empty blocks; how many bytes of the
+/// first went. For a PC at its edge, whatever the submissions do
+/// (`crate::memwatch`): nothing names what is in these lists.
+pub(crate) fn let_spares_go() -> u64 {
+    let before: u64 = spares().iter().sum();
+    trim_spare_uploads();
+    trim_spare_chunks();
+    send::trim();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+    before.saturating_sub(spares().iter().sum())
 }
 
 /// Whether spares are kept, down to [`SPARE_MOST`], under memory pressure:
@@ -2773,26 +2812,22 @@ pub(crate) fn drop_spare_chunks() {
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
-/// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
+/// to [`spare_trim_to`]'s line).
 fn trim_spare_chunks() {
-    trim_spare(!keeps_under_pressure());
+    trim_spare(spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit()));
 }
 
-/// [`trim_spare_chunks`]: all of them, or down to [`SPARE_MOST`].
-fn trim_spare(all: bool) {
+/// [`trim_spare_chunks`]: down to `most` bytes.
+fn trim_spare(most: u64) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
         }
-        if all {
-            spare.bytes = 0;
-            spare.low = 0;
-            std::mem::take(&mut spare.kept)
-        } else {
+        {
             // The chunks given last are kept.
             let mut freed = Vec::new();
-            while spare.bytes > SPARE_MOST && !spare.kept.is_empty() {
+            while spare.bytes > most && !spare.kept.is_empty() {
                 let (chunk, size) = spare.kept.remove(0);
                 spare.bytes -= size;
                 freed.push((chunk, size));
@@ -3093,6 +3128,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Per-shadow backups held until the GPU finishes a submission whose packed upload failed.
+    _fallback_uploads: Vec<ID3D12Resource>,
     /// Held through completion of the DIRECT commands consuming the copy.
     upload_slot: Option<upq::Slot>,
 }
@@ -4710,6 +4747,10 @@ fn late_line(frames: f64) {
             r[4] / 1000.0,
         );
         if send::own() {
+            let private_mib = crate::shadow::PRIVATE_CPU_BYTES.load(Ordering::Relaxed) >> 20;
+            if private_mib != 0 {
+                tracing::info!(private_mib, "CPU mirrors in pageable process memory");
+            }
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
@@ -4772,7 +4813,7 @@ mod menu;
 mod panel;
 pub(crate) mod place;
 mod send;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, own as own_sends, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -5378,6 +5419,7 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        let mut fallback_uploads = Vec::new();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5418,9 +5460,14 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
-                            for &(a, b) in ranges {
-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                        if own.is_none() && !ranges.is_empty() {
+                            if let Some(staging) = staging {
+                                for &(a, b) in ranges {
+                                    list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                }
+                            } else {
+                                let upload = self.snapshot_private_ranges(list, &shadow.buffer, shadow.card_data(), ranges);
+                                fallback_uploads.push(upload);
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -5506,6 +5553,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            _fallback_uploads: fallback_uploads,
             upload_slot,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
@@ -5673,6 +5721,30 @@ impl Host {
         }
         work.out += 1;
         Some(plan)
+    }
+
+    /// Fallback when the packed upload cannot be allocated. Snapshot only the dirty
+    /// bytes, so later CPU writes cannot change the source of an in-flight copy.
+    ///
+    /// # Safety
+    /// The list is open, ranges are nonempty and within both buffers, and the
+    /// caller keeps the destination and the returned upload alive through retirement.
+    unsafe fn snapshot_private_ranges(&self, list: &ID3D12GraphicsCommandList, destination: &ID3D12Resource,
+        source: *const u8, ranges: &[(usize, usize)]) -> ID3D12Resource {
+        let bytes = ranges.iter().map(|&(a, b)| b - a).sum::<usize>();
+        let (upload, mapped) = self.upload_buffer(bytes as u64).unwrap_or_else(|| {
+            fail(format_args!("could not snapshot {bytes} dirty bytes from a private CPU mirror"))
+        });
+        let mut offset = 0;
+        for &(a, b) in ranges {
+            // SAFETY: the ranges are inside the mirror and the new mapping fits their sum.
+            unsafe {
+                std::ptr::copy_nonoverlapping(source.add(a), mapped.add(offset), b - a);
+                list.CopyBufferRegion(destination, a as u64, &upload, offset as u64, (b - a) as u64);
+            }
+            offset += b - a;
+        }
+        upload
     }
 
     /// With [`relay`]: whether the compare's result area is half taken by
@@ -10028,7 +10100,12 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let took = started.elapsed();
+        let us = took.as_micros() as u64;
+        if crate::copytop::on() {
+            let card = shadow.card_sides().is_some();
+            crate::copytop::note(shadow.span(), card, (to - from) as u64, copied as u64, took.as_nanos() as u64);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -11503,6 +11580,9 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::drops::line(frames);
+            crate::copytop::line(frames);
+            crate::pipeline::prebuilt_check::line();
             let (defrag_dispatches, defrag_groups, defrag_indirect) = crate::draw::defrag_counts();
             if defrag_dispatches > 0 || defrag_indirect > 0 {
                 tracing::info!(
@@ -13893,6 +13973,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn spares_are_trimmed_to_a_hot_floor_while_memory_is_short() {
+        use crate::host::{SPARE_FLOOR, SPARE_MOST, spare_trim_to};
+        // Plenty free: the usual line.
+        assert_eq!(spare_trim_to(true, false), SPARE_MOST);
+        // Memory short, commit fine: the hot floor stays, so each second's
+        // first copies reuse a chunk instead of allocating anew (on a 16 GB
+        // PC the memory pressure never clears; wiping whole at 1 Hz, #1520).
+        assert_eq!(spare_trim_to(false, false), SPARE_FLOOR);
+        // Memory short and commit critical: everything goes, as before.
+        assert_eq!(spare_trim_to(false, true), 0);
+        // Commit critical wins over plenty free: it is the harder state.
+        assert_eq!(spare_trim_to(true, true), SPARE_MOST);
     }
 }
 

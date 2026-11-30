@@ -430,8 +430,35 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+thread_local! {
+    /// Why the host pipeline this thread made last could not be.
+    static REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Notes why this thread's host pipeline cannot be made, for
+/// [`last_refusal`].
+fn refusal(what: &str, error: Option<&windows::core::Error>) {
+    let text = match error {
+        Some(e) => format!("{what}: {:#010x}", e.code().0),
+        None => what.to_owned(),
+    };
+    REFUSAL.with(|r| *r.borrow_mut() = Some(text));
+}
+
+/// For tests of what is made of it.
+#[cfg(test)]
+pub(super) fn refused_for_test(what: &str, code: i32) {
+    refusal(what, Some(&windows::core::Error::from_hresult(windows::core::HRESULT(code))));
+}
+
+/// Takes what [`refusal`] noted on this thread.
+pub(super) fn last_refusal() -> Option<String> {
+    REFUSAL.with(|r| r.borrow_mut().take())
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+    refusal(reason, None);
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -624,6 +651,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                refusal("host root signature refused", Some(&e));
                 return None;
             }
         };
@@ -634,8 +662,8 @@ impl HostPipeline {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
+                    pShaderBytecode: t.dxil.as_ptr().cast(),
+                    BytecodeLength: t.dxil.len(),
                 },
             )
         };
@@ -658,6 +686,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    refusal("host pipeline refused", Some(&e));
                     host.log_messages();
                     return None;
                 }
@@ -740,6 +769,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
+                    refusal("host mesh pipeline refused", Some(&e));
                     host.log_messages();
                     return None;
                 }
@@ -767,8 +797,8 @@ impl HostPipeline {
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = &stages[0].0.translated()?.dxil;
+            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -846,6 +876,7 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                refusal("host pipeline refused", Some(&e));
                 host.log_messages();
                 return None;
             }

@@ -586,9 +586,7 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
-            for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
-            }
+            self.note_committed(page..page + run);
             page += run;
         }
         Some(base + index * PAGE)
@@ -614,11 +612,17 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
-        for p in pages {
-            let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
-        }
+        self.note_committed(pages);
         true
+    }
+
+    /// `pages` are committed, whoever asked: counted once each.
+    fn note_committed(&self, pages: std::ops::Range<usize>) {
+        use std::sync::atomic::Ordering;
+        let new = pages.filter(|p| self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel) >> (p % 64) & 1 == 0).count();
+        if new > 0 {
+            count_pages(2, new as u64);
+        }
     }
 }
 
@@ -640,6 +644,8 @@ impl Drop for Section {
                 })
             };
         }
+        let held: u64 = self.committed.iter().map(|w| u64::from(w.load(Ordering::Acquire).count_ones())).sum();
+        count_pages(3, held);
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
@@ -674,6 +680,37 @@ impl Physical {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+    }
+}
+
+/// Pages the title was given, gave back, and that are committed, since the
+/// start: allocated, freed, committed, of those committed the ones of sections
+/// gone whole. (A section's pages cannot be decommitted one by one: what the
+/// title gave back of a section it keeps the rest of stays committed, and
+/// nothing said whether it ever does.)
+static PAGE_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The line about them, in MB: what the title holds, what is committed of it,
+/// and what it gave back of sections that are still there.
+fn pages_line(counts: [u64; 4]) -> String {
+    let mb = |pages: u64| (pages * PAGE as u64) >> 20;
+    let [made, freed, committed, gone] = counts;
+    format!(
+        "physical pages: the title holds {} MB of {} MB given since the start, {} MB given back; committed now {} MB",
+        mb(made.saturating_sub(freed)),
+        mb(made),
+        mb(freed),
+        mb(committed.saturating_sub(gone)),
+    )
+}
+
+/// `n` pages more of [`PAGE_COUNTS`]' `what`; said at each doubling from
+/// 256 MB on of what was given back, and at each giving.
+fn count_pages(what: usize, n: u64) {
+    let was = PAGE_COUNTS[what].fetch_add(n, Ordering::Relaxed);
+    let doubled = (was + n) >> 12 > 0 && (was >> 12 == 0 || (was + n).ilog2() != was.ilog2());
+    if what == 0 || what == 1 && doubled {
+        tracing::info!("{}", pages_line(PAGE_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))));
     }
 }
 
@@ -931,6 +968,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    count_pages(0, n as u64);
     1
 }
 
@@ -950,6 +988,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    count_pages(1, gone.len() as u64);
     drop(gone);
     1
 }
@@ -3190,6 +3229,34 @@ mod tests {
         // SAFETY: our own reservation.
         assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
     }
+
+    /// A page is counted as committed once, whichever view commits it, and no
+    /// more once its section went.
+    #[test]
+    fn pages_are_counted_as_they_come_commit_and_go() {
+        let _one = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        let now = || PAGE_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let pages = allocate(8);
+        let section = page_table().pages[&pages[0]].section.clone();
+        let before = section.committed.iter().map(|w| w.load(Ordering::Acquire).count_ones()).sum::<u32>();
+        assert_eq!(before, 0);
+        assert!(section.window(0, 4).is_some() && section.window(2, 4).is_some());
+        let after = section.committed.iter().map(|w| w.load(Ordering::Acquire).count_ones()).sum::<u32>();
+        assert_eq!(after, 6);
+        let freed = now()[1];
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+        assert!(now()[1] >= freed + 8);
+        let gone = now()[3];
+        drop(section);
+        assert!(now()[3] >= gone + 6);
+        assert_eq!(
+            pages_line([160, 32, 96, 16]),
+            "physical pages: the title holds 8 MB of 10 MB given since the start, 2 MB given back; committed now 5 MB"
+        );
+    }
+
+    /// Tests of the counts run one at a time.
+    static COUNTED: Mutex<()> = Mutex::new(());
 
     #[test]
     fn transfers_shrink_the_title_budget() {

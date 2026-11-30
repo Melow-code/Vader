@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: crate::cold::Cold,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -115,6 +115,12 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// The folder of what is kept from run to run, once it is known.
+#[cfg(windows)]
+pub(crate) fn library_folder() -> Option<std::path::PathBuf> {
+    library::folder()
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -123,12 +129,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            #[cfg(windows)]
+            if prebuilt_check::on() {
+                prebuilt_check::came(bytes);
+            }
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: crate::cold::Cold::keep(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -150,7 +160,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Without its code (`dxil`).
     pub(crate) host: victory_shader::emit::HostShader,
+    pub(crate) dxil: crate::cold::Cold,
     /// Oversized mesh templates are linked to a pixel signature at PSO creation.
     mesh_requires_link: bool,
     /// A compute program's threads in a group.
@@ -204,14 +216,14 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let late = if self.is_late { ".late" } else { "" };
                     let stem = format!("{}.{}{late}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &*t.dxil);
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -277,7 +289,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if masked {
+    let mut host = if masked {
         crate::shader_cache::host_shader_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
@@ -304,6 +316,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     Ok(Translated {
         mesh_requires_link,
+        dxil: std::mem::take(&mut host.dxil).into(),
         host,
         threads,
         used,
@@ -518,6 +531,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// The reasons its drops were named for (`crate::drops`).
+    #[cfg(windows)]
+    drops: std::sync::atomic::AtomicU16,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -605,6 +621,38 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
+}
+
+/// Why the title pipeline `this` has no host pipeline (`crate::drops`);
+/// `None` if it has one.
+#[cfg(windows)]
+pub(crate) fn unmade(this: This) -> Option<crate::drops::Why> {
+    if this.is_null() {
+        return Some(crate::drops::Why::NoPipeline);
+    }
+    make::unmade(&pipeline(this).host)
+}
+
+/// `f` with the reasons `this` was named for, and how to name it: its
+/// programs by stage and hash, and what more is known of why it has no host
+/// pipeline. (None set: nothing to name.)
+#[cfg(windows)]
+pub(crate) fn drop_named(this: This, f: impl FnOnce(&std::sync::atomic::AtomicU16, &dyn Fn() -> (String, String)) -> bool) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    f(&p.drops, &|| {
+        let programs: Vec<String> = p
+            .shaders
+            .iter()
+            .map(|s| {
+                let name = if s.stage == "compute" { crate::drops::program_name(&s.container) } else { "" };
+                format!("{} {}{}{name}", s.stage, s.hash, if name.is_empty() { "" } else { " " })
+            })
+            .collect();
+        (programs.join(" + "), make::unmade_more(&p.host))
+    });
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -755,6 +803,8 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        drops: Default::default(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -929,6 +979,8 @@ pub mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+pub(crate) mod prebuilt_check;
+#[cfg(windows)]
 mod make;
 #[cfg(windows)]
 pub(crate) mod samplers;
@@ -981,7 +1033,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.to_vec()))
             .collect()
     }
 

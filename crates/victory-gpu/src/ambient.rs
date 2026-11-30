@@ -155,6 +155,28 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
 
+/// Whether the miss program is left out for the surfaces `layer`; `keep`:
+/// `VICTORY_RAYMISS_KEEP`. It runs unless that is `0`.
+///
+/// Without the ray-tracing structures it is the one writer of the rays that
+/// the screen-space march did not resolve: the programs that shade hits are
+/// left out (`pipeline::make`) and have none. Left out as well (as it was by
+/// default), those texels of the rays' image keep whatever its memory held,
+/// and that memory may be another pass's (`crate::alias_rt`). Read as
+/// R11G11B10 that is garbage of any hue, which the hold after the resolve
+/// ([`Role::Reflect`]) bounds in brightness and leaves in its hue: red and
+/// green on the TV, table, glass and floors of a house (run of 2026-11-29).
+///
+/// It was left out for a white grain on floors: the sky's light in rays
+/// beside dark screen-space ones. With `VICTORY_AMBIENT_SPECULAR` (and no
+/// share of the sky) the stand-in that follows it replaces that light on
+/// every surface texel by a smooth estimate, so neither shows. Only where
+/// the stand-in cannot run does the sky's light stay; that is what the
+/// title's own rays would bring to one that hits nothing. Water's always runs.
+pub(crate) fn miss_left_out(keep: Option<&std::ffi::OsStr>, layer: u32) -> bool {
+    keep.is_some_and(|v| v == "0") && matches!(layer, MISS_OPAQUE | MISS_ALPHA)
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
     Off,
@@ -1704,10 +1726,24 @@ mod tests {
         assert_eq!(scrub([0.2, -0.5, 0.9]), [0.2, 0.0, 0.9]);
     }
 
-    /// Runs `raise` `times` over a 16x16 image that holds `was` everywhere,
-    /// before a plane 4 m away, with every cell and point sending out
-    /// `around`; the image after. `None`: no host GPU.
+    /// [`passed`] of `raise` over the diffuse light's image.
     fn raised(was: u32, around: f32, level: f32, times: usize) -> Option<Vec<u32>> {
+        let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        passed(|pass| &pass.raise, format, was, around, [level, 0.0], times)
+    }
+
+    /// Runs a pass `times` over a 16x16 image of a 32-bit format that holds
+    /// `was` everywhere, before a plane 4 m away, with every cell and point
+    /// sending out `around` and the pass's level and constant; the image
+    /// after. `None`: no host GPU.
+    fn passed(
+        pick: impl Fn(&Pass) -> &ID3D12PipelineState,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        was: u32,
+        around: f32,
+        [level, constant]: [f32; 2],
+        times: usize,
+    ) -> Option<Vec<u32>> {
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::core::Interface;
         const SIDE: u32 = 16;
@@ -1747,7 +1783,7 @@ mod tests {
                     .unwrap();
                 made.unwrap()
             };
-            let (light, depth) = (image(DXGI_FORMAT_R32_UINT), image(DXGI_FORMAT_R32_FLOAT));
+            let (light, depth) = (image(format), image(DXGI_FORMAT_R32_FLOAT));
             let place = |resource: &ID3D12Resource, anonymous, kind| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(resource),
                 Type: kind,
@@ -1761,7 +1797,7 @@ mod tests {
                 },
             };
             let mut kept = Vec::new();
-            for (to, format, texel) in [(&light, DXGI_FORMAT_R32_UINT, was), (&depth, DXGI_FORMAT_R32_FLOAT, (0.1f32 / 4.0).to_bits())] {
+            for (to, format, texel) in [(&light, format, was), (&depth, DXGI_FORMAT_R32_FLOAT, (0.1f32 / 4.0).to_bits())] {
                 let (from, data) = host.upload_buffer(u64::from(SIDE) * 256).unwrap();
                 std::slice::from_raw_parts_mut(data.cast::<u32>(), SIDE as usize * 64).fill(texel);
                 list.CopyTextureRegion(
@@ -1820,7 +1856,7 @@ mod tests {
                 None,
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step as usize },
             );
-            let floats = [level, 0.0, 0.0, 0.6, 0.1, 0.45];
+            let floats = [level, constant, 0.0, 0.6, 0.1, 0.45];
             let mut words = [0u32; WORDS];
             for (to, v) in words.iter_mut().zip(floats) {
                 *to = v.to_bits();
@@ -1830,7 +1866,7 @@ mod tests {
             words[9] = 4.0f32.to_bits();
             list.SetDescriptorHeaps(&[Some(heap.clone())]);
             list.SetComputeRootSignature(&pass.root);
-            list.SetPipelineState(&pass.raise);
+            list.SetPipelineState(pick(&pass));
             list.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
             list.SetComputeRootDescriptorTable(1, gpu);
             list.SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(step) });
@@ -1843,7 +1879,7 @@ mod tests {
             list.ResourceBarrier(&[barrier(&light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let back = host.read_back_buffer(u64::from(SIDE) * 256).unwrap();
             list.CopyTextureRegion(
-                &place(&back, rows(DXGI_FORMAT_R32_UINT), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT),
+                &place(&back, rows(format), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT),
                 0,
                 0,
                 0,
@@ -1864,6 +1900,47 @@ mod tests {
             back.Unmap(0, None);
             drop(kept);
             Some(out)
+        }
+    }
+
+    /// The reflections' miss program runs for every surface by default; only
+    /// `0` leaves it out, and never water's.
+    #[test]
+    fn the_miss_program_runs_unless_it_is_switched_off() {
+        let env = |v: &str| std::ffi::OsString::from(v);
+        for layer in [MISS_OPAQUE, MISS_ALPHA, 2, u32::MAX] {
+            assert!(!miss_left_out(None, layer));
+            assert!(!miss_left_out(Some(&env("1")), layer));
+            assert!(!miss_left_out(Some(&env("")), layer));
+        }
+        assert!(miss_left_out(Some(&env("0")), MISS_OPAQUE));
+        assert!(miss_left_out(Some(&env("0")), MISS_ALPHA));
+        assert!(!miss_left_out(Some(&env("0")), 2));
+        assert!(!miss_left_out(Some(&env("0")), u32::MAX));
+    }
+
+    /// On the card: the stand-in after the miss program gives every texel of
+    /// a surface the estimate, whatever lay there (the sky's light that made
+    /// the grain, bytes of another pass, numbers that are none), while none
+    /// of the title's sky is kept.
+    #[test]
+    fn the_stand_in_replaces_whatever_the_reflections_held() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let (red, green, sky) = (0x3c0, 0x3c0 << 11, 0x4c0 | 0x4c0 << 11 | 0x260 << 22);
+        let on = |was| passed(|pass| &pass.reflect, DXGI_FORMAT_R11G11B10_FLOAT, was, 0.5, [0.8, 0.0], 1);
+        let Some(black) = on(0) else {
+            return; // no host GPU
+        };
+        // 0.4 in each channel (six bits behind the 1, five of exponent).
+        let channel = |v: u32| (1.0 + (v & 63) as f32 / 64.0) * ((v >> 6) as f32 - 15.0).exp2();
+        for &v in &black {
+            for at in [0, 11] {
+                let got = channel(v >> at & 0x7ff);
+                assert!((got - 0.4).abs() < 0.02, "{v:#x}: {got}");
+            }
+        }
+        for was in [red, green, sky, u32::MAX, 0x7c0] {
+            assert_eq!(on(was).unwrap(), black, "{was:#x}");
         }
     }
 

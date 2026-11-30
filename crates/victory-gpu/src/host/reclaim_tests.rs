@@ -50,6 +50,6 @@ fn a_chunk_trimmed_right_after_the_landing_waits_out_the_lag() {
     list.close();
     list.release_scratch();
     assert_eq!(list.scratch_kept(), 0);
-    trim_spare(true);
+    trim_spare(0);
     assert!(references(&buffer) > 1, "freed at once");
 }
