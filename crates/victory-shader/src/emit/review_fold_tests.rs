@@ -1228,15 +1228,13 @@ fn written(n: &NativeProgram, f: Form, from: Option<usize>) -> Result<Made, Stri
     let s = s?;
     // (of the forms tried, the one that was taken: its bytes are the shader's)
     let is_in = |bytes: &[u8]| s.dxil.windows(bytes.len()).any(|w| w == bytes);
-    let w = modules.into_iter().rev().find(|w| is_in(&w.bitcode)).ok_or("no module written is the shader's")?;
+    let w = modules.into_iter().rev().find(|w| is_in(&w.bitcode)).expect("a module written is the shader's");
     // The fold's threads are two console lanes each, 32 for a console wave: another fact that
-    // must agree with the lowering's word.
-    let StageIo::Cs(cs) = &n.io else { return Err("no compute program".into()) };
+    // must agree with the lowering's word (not an `Err`, which would pass for a refusal).
+    let StageIo::Cs(cs) = &n.io else { panic!("no compute program") };
     let console: u32 = cs.threads.iter().product();
     let threads = if w.folded { console.div_ceil(64) * 32 } else { console };
-    if w.module.group_threads() != Some(threads) {
-        return Err(format!("{:?} threads in a group, folded: {}", w.module.group_threads(), w.folded));
-    }
+    assert_eq!(w.module.group_threads(), Some(threads), "threads in a group, folded: {}", w.folded);
     Ok(Made { s, m: w.module, folded: w.folded })
 }
 
