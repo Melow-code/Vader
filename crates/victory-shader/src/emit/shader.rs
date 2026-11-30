@@ -1050,7 +1050,6 @@ impl Shader {
                 n.set(Some(injected + self.m.disguise_bool_select_arms()));
             }
         });
-        self.m.lower_bool_selects(true);
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

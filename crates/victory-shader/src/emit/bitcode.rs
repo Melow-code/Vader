@@ -690,7 +690,10 @@ impl Module {
         live
     }
 
-    pub fn write(&self) -> Vec<u8> {
+    pub fn write(&mut self) -> Vec<u8> {
+        // Serialization is the last boundary before DXIL reaches the host
+        // compiler, so hand-built modules cannot bypass the workaround.
+        self.lower_bool_selects(true);
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -1414,7 +1417,7 @@ mod tests {
     #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
     fn bench_write() {
         for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let m = synthetic(regs, stages, read);
+            let mut m = synthetic(regs, stages, read);
             let bytes = m.write();
             let runs = 5;
             let t = std::time::Instant::now();

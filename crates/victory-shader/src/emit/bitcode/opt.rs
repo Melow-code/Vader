@@ -497,7 +497,8 @@ impl Module {
     /// The driver can infer a constant from an SSA value (e.g. lane index < 1000), so
     /// use gates for every i1 select before writing, including with optimisation off.
     ///
-    /// During optimisation, lower only literal arms so other passes can still use selects.
+    /// During optimisation, lower only the cheap exact forms so other passes can still use
+    /// general selects.
     pub(crate) fn lower_bool_selects(&mut self, all: bool) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
@@ -506,7 +507,36 @@ impl Module {
                 if let Op::Select(c, t, f) = self.insts[i as usize].op
                     && self.int_bits(self.insts[i as usize].ty) == Some(1)
                 {
+                    // These are exact even when the value is undef. Do this
+                    // before the literal-arm forms: it also keeps the
+                    // no-optimisation path from paying for a select whose
+                    // arms already agree.
+                    if t == f {
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, t, f);
+                        changed = true;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
+                    if let Some((_, k)) = self.int_k(c) {
+                        let x = if k != 0 { t } else { f };
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, x, x);
+                        changed = true;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
                     let arm = |v| self.int_k(v).map(|(_, k)| k != 0);
+                    if let (Some(t), Some(f)) = (arm(t), arm(f))
+                        && t != f
+                    {
+                        // A two-literal select is c or !c. XOR with the
+                        // selected literal keeps that at one instruction,
+                        // including when c is undef.
+                        let x = self.bool(!t);
+                        self.insts[i as usize].op = Op::Bin(Bin::Xor, c, x);
+                        changed = true;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
                     let literal = match (arm(t), arm(f)) {
                         (Some(true), _) => Some((Bin::Or, false, f)),
                         (_, Some(false)) => Some((Bin::And, false, t)),
@@ -4042,7 +4072,6 @@ mod tests {
         for passes in [0, DEAD, FOLD, FOLD | REUSE | DEAD, DEFAULT, ALL] {
             let mut m = program(true);
             m.optimise(passes);
-            m.lower_bool_selects(true);
             super::super::BOOL_SELECTS_WRITTEN.set(0);
             m.write();
             assert_eq!(super::super::BOOL_SELECTS_WRITTEN.get(), 0, "passes {passes}");
@@ -4052,6 +4081,51 @@ mod tests {
         let mut m = program(false);
         assert!(!m.lower_bool_selects(true));
         assert_eq!(m.write(), program(false).write());
+    }
+
+    #[test]
+    fn boolean_select_writer_covers_hand_built_modules_and_is_deterministic() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let c = m.cmp(b, pred::NE, zero, one);
+        let x = m.cmp(b, pred::NE, zero, zero);
+        let y = m.cmp(b, pred::EQ, zero, zero);
+        let same = m.select(b, c, x, x);
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        let literal_flip = m.select(b, c, no, yes);
+        let constant_condition = m.select(b, yes, x, y);
+        let wide = m.select(b, c, zero, one);
+        m.call(b, writes, vec![same, literal_flip, constant_condition, wide]);
+        m.terminate(b, Term::Ret);
+
+        super::super::BOOL_SELECTS_WRITTEN.set(0);
+        let first = m.write();
+        assert_eq!(super::super::BOOL_SELECTS_WRITTEN.get(), 0);
+        let V::Inst(same) = same else { unreachable!() };
+        let V::Inst(constant_condition) = constant_condition else {
+            unreachable!()
+        };
+        let V::Inst(literal_flip) = literal_flip else {
+            unreachable!()
+        };
+        let V::Inst(wide) = wide else { unreachable!() };
+        assert!(m
+            .insts
+            .iter()
+            .all(|inst| !matches!(inst.op, Op::Select(..)) || m.int_bits(inst.ty) != Some(1)));
+        assert!(matches!(m.insts[same as usize].op, Op::Bin(Bin::Or, a, b) if a == x && b == x));
+        assert!(matches!(
+            m.insts[constant_condition as usize].op,
+            Op::Bin(Bin::Or, a, b) if a == x && b == x
+        ));
+        assert!(matches!(
+            m.insts[literal_flip as usize].op,
+            Op::Bin(Bin::Xor, a, b) if a == c && b == yes
+        ));
+        assert!(matches!(m.insts[wide as usize].op, Op::Select(..)));
+        assert_eq!(first, m.write());
     }
 
     #[test]
