@@ -15250,8 +15250,11 @@ impl<'a> Lower<'a> {
                 } = self.x.st.exits[d]
                 {
                     let out = [taken, not_taken].map(|t| !body.contains(&t));
-                    let ok = taken != h
-                        && not_taken != h
+                    // (Not the back edge of a loop around this one: that
+                    // loop's count is what stops it, see [`Self::exit`].)
+                    let back = |t: usize| self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[d];
+                    let ok = !back(taken)
+                        && !back(not_taken)
                         && out[0] != out[1]
                         && !self.x.st.wide.contains(&d)
                         && !self.exit_caps.contains_key(&d)
