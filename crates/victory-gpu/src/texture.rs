@@ -3614,9 +3614,14 @@ mod review_base {
     }
 
     /// Threads that ask for one texture's state at once get one state, and one
-    /// asking does not wait for another's ([`HostWrites`]).
+    /// asking does not wait for another's ([`HostWrites`]). (In a
+    /// process of its own: a writer that asks between the two readers below
+    /// holds the second up, and the first waits for that one.)
     #[test]
     fn threads_share_a_textures_state() {
+        if !crate::testmem::alone!(threads_share_a_textures_state) {
+            return;
+        }
         let texture = 0x7e57_0000_3000usize;
         let start = std::sync::Barrier::new(8);
         let got: Vec<_> = std::thread::scope(|s| {

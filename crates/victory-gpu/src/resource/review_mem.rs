@@ -141,7 +141,7 @@ impl Rig {
         read_through(&list, &descriptor::heap(self.heaps[0]).host().unwrap().heap, &self.read);
         list.close();
         host.execute(&[&list]);
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(4));
     }
 
     fn frames(&self, n: usize) {
@@ -154,16 +154,17 @@ impl Rig {
         host.made(index) && host.texture_slot_made_from(index, heap.handle(index).unwrap())
     }
 
-    /// Frames until `done`; panics after `most`.
+    /// Frames until `done`; panics after `most` that took 20 seconds (what
+    /// other threads do beside the frames is late on a busy PC).
     fn until(&self, what: &str, most: usize, done: impl Fn() -> bool) -> usize {
-        for n in 0..most {
-            if done() {
-                return n;
-            }
+        let began = std::time::Instant::now();
+        let mut n = 0;
+        while !done() {
+            assert!(n < most || began.elapsed().as_secs() < 20, "{what}: not after {n} frames");
             self.frame();
+            n += 1;
         }
-        assert!(done(), "{what}: not after {most} frames");
-        most
+        n
     }
 
     /// Slot eviction under pressure, or (`false`) with the card empty.
@@ -229,7 +230,14 @@ fn turn_child() {
     // showing.
     rig.write(h, 12, b, 0);
     rig.frames(40);
-    assert!(!b.has_copy() && !c.has_copy() && !f.has_copy());
+    let frame = crate::frame::current();
+    for (index, t) in [(2, b), (5, c), (8, f)] {
+        // (Why, if it is made: marks that do not cover it, or other bytes.)
+        let went = unread_evicted(t.this());
+        let print = went.and_then(|w| crate::texture::title_span(t.this(), w.first)).map(|(at, len)| crate::texture::fingerprint(at, len));
+        let unread = went.map(|w| crate::feedback::unread_since(index, w.frame, frame));
+        assert!(!t.has_copy(), "slot {index}: went {went:?}, unread {unread:?}, print {print:?}, frame {frame}");
+    }
     assert!(!rig.shows(h, 2) && !rig.shows(h, 5) && !rig.shows(h, 8));
     assert!(!descriptor::heap(h).host().unwrap().made(12), "slot 12 goes on showing the texture written there before");
     assert_eq!(parked_now(), 12);

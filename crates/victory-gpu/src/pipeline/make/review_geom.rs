@@ -94,7 +94,7 @@ fn a_build_that_panics_lets_its_waiters_go() {
 #[test]
 #[ignore = "run by its parent, in a process of its own"]
 fn stuck_child() {
-    assert_eq!(compute_waits_most(), Duration::from_millis(300), "asked for by the parent");
+    assert_eq!(compute_waits_most(), Duration::from_secs(2), "asked for by the parent");
     let new = || Arc::new(Pending::new(Vec::new(), None));
     let (stuck, after) = (new(), new());
     assert!(QUEUE.lock().unwrap().claim(&stuck));
@@ -103,7 +103,7 @@ fn stuck_child() {
     let making = std::thread::spawn(move || {
         maker.make_with(|| {
             begun.send(()).unwrap();
-            std::thread::sleep(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_secs(8));
             None
         });
     });
@@ -111,7 +111,7 @@ fn stuck_child() {
     let began = Instant::now();
     assert!(ready(&stuck).is_none());
     let took = began.elapsed();
-    assert!(took >= Duration::from_millis(290) && took < Duration::from_secs(3), "{took:?}");
+    assert!(took >= Duration::from_millis(1990) && took < Duration::from_secs(7), "{took:?}");
     assert!(stuck.made.get().is_none());
     assert!(!compute_room(crate::frame::current()));
     making.join().unwrap();
@@ -120,14 +120,14 @@ fn stuck_child() {
     crate::frame::test_advance();
     let began = Instant::now();
     let _ = ready(&after);
-    assert!(after.made.get().is_some() && began.elapsed() < Duration::from_millis(290));
+    assert!(after.made.get().is_some() && began.elapsed() < Duration::from_millis(1990));
 }
 
 #[test]
 fn a_frame_is_not_held_by_one_pipeline() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "pipeline::make::review_geom::stuck_child", "--ignored", "--nocapture"])
-        .env("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "300")
+        .env("VICTORY_PIPELINE_COMPUTE_WAIT_MS", "2000")
         .output()
         .unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

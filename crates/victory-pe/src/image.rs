@@ -442,10 +442,12 @@ mod tests {
     use super::*;
 
     /// The test binary itself is a real MSVC-linked PE32+ image.
+    #[cfg(windows)]
     fn own_image() -> Vec<u8> {
         std::fs::read(std::env::current_exe().unwrap()).unwrap()
     }
 
+    #[cfg(windows)]
     #[test]
     fn parses_own_test_binary() {
         let info = ImageInfo::parse(&own_image()).unwrap();
@@ -467,7 +469,7 @@ mod tests {
 
     #[test]
     fn rva_to_file_offset_maps_entry_point() {
-        let data = own_image();
+        let data = importing_image();
         let info = ImageInfo::parse(&data).unwrap();
         let off = info.rva_to_file_offset(info.entry_rva).unwrap() as usize;
         assert!(off < data.len());
@@ -475,7 +477,7 @@ mod tests {
 
     #[test]
     fn rva_to_file_offset_rejects_offsets_past_4_gib() {
-        let mut info = ImageInfo::parse(&own_image()).unwrap();
+        let mut info = ImageInfo::parse(&importing_image()).unwrap();
         let rva = info.sections[0].rva + 0x20;
         assert!(info.rva_to_file_offset(rva).is_some());
         // Used to overflow (a panic in debug builds, a wrong offset in
@@ -488,14 +490,14 @@ mod tests {
     fn rejects_garbage_without_panicking() {
         assert!(ImageInfo::parse(b"").is_err());
         assert!(ImageInfo::parse(b"MZ not really").is_err());
-        let mut truncated = own_image();
+        let mut truncated = importing_image();
         truncated.truncate(0x200);
         assert!(ImageInfo::parse(&truncated).is_err());
     }
 
     #[test]
     fn rejects_iat_outside_image() {
-        let mut data = own_image();
+        let mut data = importing_image();
         let dd = layout::data_directory_offset(&data, dir::IMPORT).unwrap();
         let import_rva = layout::read_u32(&data, dd).unwrap();
         let desc = ImageInfo::parse(&data)
@@ -509,6 +511,37 @@ mod tests {
             Err(PeError::Malformed(_))
         ));
     }
+
+    /// [`synthetic_image`] with, in the place of exports, an entry point and
+    /// an import of `ExitProcess` from `KERNEL32.dll`.
+    fn importing_image() -> Vec<u8> {
+        let mut body = vec![0u8; 0x200];
+        let mut put = |at: usize, bytes: &[u8]| body[at..at + bytes.len()].copy_from_slice(bytes);
+        // The descriptor: names table, dll name, slots (RVAs); a null one ends.
+        put(0x40, &0x1080u32.to_le_bytes());
+        put(0x4C, &0x10C0u32.to_le_bytes());
+        put(0x50, &0x10A0u32.to_le_bytes());
+        put(0x80, &0x10D0u64.to_le_bytes());
+        put(0xA0, &0x10D0u64.to_le_bytes());
+        put(0xC0, b"KERNEL32.dll\0");
+        put(0xD2, b"ExitProcess\0");
+        let mut d = synthetic_image(&body);
+        let opt = 0x58;
+        d[opt + 16..opt + 20].copy_from_slice(&0x1010u32.to_le_bytes());
+        d[opt + 112..opt + 120].fill(0);
+        d[opt + 120..opt + 124].copy_from_slice(&0x1040u32.to_le_bytes());
+        d[opt + 124..opt + 128].copy_from_slice(&0x28u32.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn an_import_is_read() {
+        let info = ImageInfo::parse(&importing_image()).unwrap();
+        assert_eq!(info.imports.len(), 1);
+        assert_eq!(info.imports[0].dll, "KERNEL32.dll");
+        assert_eq!(info.imports[0].entries[0].iat_slot_rva, 0x10A0);
+    }
+
     /// A minimal PE32+ image: one section at RVA 0x1000 holding `body`, with
     /// the export directory (RVA 0x1000, 0x80 bytes) pointing at it.
     fn synthetic_image(body: &[u8]) -> Vec<u8> {

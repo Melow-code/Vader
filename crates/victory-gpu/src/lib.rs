@@ -130,6 +130,8 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod watch;
+#[cfg(all(windows, test))]
+mod testmem;
 #[cfg(windows)]
 mod texback;
 

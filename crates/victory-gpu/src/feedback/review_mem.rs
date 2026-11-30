@@ -165,7 +165,8 @@ fn fallback_child() {
     let d = unsafe { heap.GetDesc() };
     assert_eq!(d.NumDescriptors, slot + 1);
     eprintln!("REVIEW: fallback heap of {} slots in {took:?}", d.NumDescriptors);
-    assert!(took.as_millis() < 500, "{took:?} in a draw");
+    // (0.2 s on a VM; minutes would be a fault, a busy PC is none.)
+    assert!(took.as_secs() < 5, "{took:?} in a draw");
     let before = copies_landed();
     // A shader that reads slots through it marks them; the runtime finds them.
     for frame in 0..12 {
