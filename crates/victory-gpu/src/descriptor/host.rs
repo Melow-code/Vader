@@ -706,6 +706,9 @@ pub(crate) struct PendingListFlip {
     id: u64,
     pub(crate) origin: (usize, u64),
     flip: Flip,
+    /// Its list was sent or went (set under [`PENDING_LIST_FLIPS`]'s lock):
+    /// nothing takes it from there any more.
+    gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PendingListFlip {
@@ -734,6 +737,7 @@ static UNSENT_FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 static AGAIN_LATER: Mutex<Vec<(u64, Flip)>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 fn take_pending_list_flip(id: u64) -> Option<Flip> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
@@ -3810,16 +3814,18 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
+        let gone = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
         {
             let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
             pending.push(PendingListFlip {
                 id,
                 origin,
                 flip: Flip { after: 0, heap, index, handle, key, late },
+                gone: gone.clone(),
             });
             PENDING_LIST_COUNT.store(pending.len(), Release);
         }
-        struct PendingGuard(u64);
+        struct PendingGuard(u64, std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl PendingGuard {
             fn id(&self) -> u64 {
                 self.0
@@ -3828,7 +3834,12 @@ impl HostHeap {
         impl Drop for PendingGuard {
             fn drop(&mut self) {
                 // (Still there: the list is never sent.)
-                if let Some(flip) = take_pending_list_flip(self.0) {
+                let left = {
+                    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+                    self.1.store(true, Relaxed);
+                    take_pending_from(&mut pending, self.0)
+                };
+                if let Some(flip) = left {
                     let mut unsent = UNSENT_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
                     if unsent.len() < 1 << 16 {
                         unsent.push(flip);
@@ -3836,7 +3847,7 @@ impl HostHeap {
                 }
             }
         }
-        let guard = PendingGuard(id);
+        let guard = PendingGuard(id, gone);
         list.defer_host(move || {
             // Call a `&self` method so Rust 2021+ moves the whole `guard`
             // into this closure rather than copying `guard.0` and dropping
@@ -3897,6 +3908,12 @@ impl HostHeap {
     /// still flips it out of `neutral()` once submitted.
     pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        // (The list went while the flip was away from here.)
+        if item.gone.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(pending);
+            UNSENT_FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(item.flip);
+            return;
+        }
         pending.push(item);
         PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
     }
@@ -9928,11 +9945,13 @@ mod bake_flip_tests {
                 id: id1,
                 origin: (1, 1),
                 flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
+                gone: Default::default(),
             });
             pending.push(PendingListFlip {
                 id: id2,
                 origin: (2, 1),
                 flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
+                gone: Default::default(),
             });
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
         }
@@ -9955,6 +9974,7 @@ mod bake_flip_tests {
                     id,
                     origin: (3, 1),
                     flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
+                    gone: Default::default(),
                 });
             }
             PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
