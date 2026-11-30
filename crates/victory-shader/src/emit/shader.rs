@@ -708,8 +708,6 @@ impl Shader {
                 }
             }
         }
-        // (whichever passes ran)
-        self.m.bool_selects();
         // The marks ([`feedback_slot`]) make a pixel program a writer of an
         // unordered view, which the host then tests for depth and stencil
         // only after it has run, for every pixel. The early test is asked
@@ -1047,7 +1045,12 @@ impl Shader {
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         #[cfg(test)]
-        CONSTANT_ARMS_WRITTEN.with(|n| n.set(n.get() + self.m.constant_arm_selects()));
+        super::bitcode::opt::FOLDABLE_SELECT_ARMS.with(|n| {
+            if let Some(injected) = n.get() {
+                n.set(Some(injected + self.m.disguise_bool_select_arms()));
+            }
+        });
+        self.m.lower_bool_selects(true);
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1269,12 +1272,4 @@ mod tests {
             assert_eq!(null_slot(None, last), last);
         }
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Boolean selects with a constant arm in the modules this thread's shaders wrote: none
-    /// ([`Module::bool_selects`]). A test on any machine sees one, where only some cards compute
-    /// it wrong.
-    pub(crate) static CONSTANT_ARMS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

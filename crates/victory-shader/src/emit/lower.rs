@@ -582,14 +582,14 @@ struct Look {
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// A lane condition of more nodes than this is put in another order first
-/// ([`super::reorder`]); smaller ones are lowered as they are.
-const REORDER_FROM: usize = 1024;
+/// ([`super::reorder`]). A boolean select may become several gates in DXIL.
+const REORDER_FROM: usize = 256;
 
 /// The most nodes looked at and put in another order.
 const REORDER_MOST: usize = 1 << 18;
 
-/// The most instructions one lane condition may become, in the best order
-/// found. The host's compiler takes such a chain of selects the worse the
+/// The most nodes one lane condition may have, in the best order
+/// found. The host's compiler took such a chain of selects the worse the
 /// longer it is (RTX 3070, 610.88, one thread of a VM: 1,071 of them 1.2 s,
 /// 4,191 of them 13.6 s, 16,575 of them 319 s, 65,919 more than 80 minutes, on
 /// the thread that makes the pipeline). Minutes are paid once, the pipeline is
