@@ -140,6 +140,7 @@ fn create_tier2_heap(device: &ID3D12Device, size: u64) -> Option<ID3D12Heap> {
         return None;
     }
     crate::host::name(&heap, || format!("aliased RT physical chunk ({} MiB)", size >> 20));
+    crate::cardcount::heap(&heap, "aliased targets");
     Some(heap)
 }
 

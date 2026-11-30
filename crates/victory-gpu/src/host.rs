@@ -7336,6 +7336,7 @@ impl Host {
                             NodeMask: 0,
                         })
                         .ok()?;
+                    crate::cardcount::descriptors(&heap, "fallback view heap");
                     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -10525,6 +10526,7 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
@@ -10555,6 +10557,9 @@ impl Host {
                 &mut buffer,
             )
         };
+        if let Some(b) = &buffer {
+            crate::cardcount::resource_at(b, "read back", std::panic::Location::caller());
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -10564,6 +10569,7 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Upload, size) {
@@ -10573,6 +10579,7 @@ impl Host {
     }
 
     /// [`Host::upload_buffer`] as an allocation of its own.
+    #[track_caller]
     pub(crate) fn upload_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -10618,6 +10625,9 @@ impl Host {
         {
             crate::book::made(b, || "an upload buffer".into());
         }
+        if let Some(b) = &buffer {
+            crate::cardcount::resource_at(b, "upload buffer", std::panic::Location::caller());
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -10637,6 +10647,7 @@ impl Host {
     /// Does not trigger [`crate::residency::allocation_error`] on failure so
     /// callers can cleanly fall back to [`Host::upload_buffer`] without pausing
     /// staging uploads globally.
+    #[track_caller]
     pub(crate) fn writeback_upload_buffer(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -10683,6 +10694,9 @@ impl Host {
         {
             crate::book::made(b, || "a write-back upload buffer".into());
         }
+        if let Some(b) = &buffer {
+            crate::cardcount::resource_at(b, "write-back upload buffer", std::panic::Location::caller());
+        }
         match made {
             Ok(()) => {
                 MADE[0].fetch_add(1, Ordering::Relaxed);
@@ -10700,6 +10714,7 @@ impl Host {
     /// driver supports it, otherwise falls back cleanly to [`Host::upload_buffer`].
     /// Latches write-back off after a non-OOM driver error so unsupported
     /// adapters do not retry on every chunk. Returns `(buffer, ptr, is_wb)`.
+    #[track_caller]
     pub(crate) fn upload_buffer_maybe_wb(&self, size: u64, wb: bool) -> Option<(ID3D12Resource, *mut u8, bool)> {
         static WB_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
         if wb && WB_OK.load(Ordering::Relaxed) {
@@ -11078,6 +11093,7 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                crate::cardcount::log(|| host().and_then(|h| h.video_memory()));
                 // What the queue's room test (`crate::resource::room`) weighs.
                 if let Some([budget, used, blocks, buffers, targets, line, effective, filled]) =
                     crate::resource::room_terms(host().and_then(|h| h.video_memory()))
@@ -12143,6 +12159,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
@@ -12154,6 +12171,7 @@ impl Host {
     }
 
     /// [`Host::shared_buffer`], made now.
+    #[track_caller]
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (cut from a block, if it is small enough: `crate::pool::cpu_buffer`)
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
@@ -12163,6 +12181,7 @@ impl Host {
     }
 
     /// [`Host::shared_buffer_now`] as an allocation of its own.
+    #[track_caller]
     pub(crate) fn shared_buffer_own(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -12212,6 +12231,9 @@ impl Host {
         {
             crate::book::made(b, || "a shared buffer".into());
         }
+        if let Some(b) = &buffer {
+            crate::cardcount::resource_at(b, "shared buffer", std::panic::Location::caller());
+        }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
@@ -12247,6 +12269,7 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
@@ -12296,7 +12319,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                crate::cardcount::resource_at(&buffer, "card memory the CPU maps", std::panic::Location::caller());
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
                 None
@@ -12306,6 +12333,7 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -12342,6 +12370,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+        }
+        if let Some(b) = &buffer {
+            crate::cardcount::resource_at(b, "buffer shaders write", std::panic::Location::caller());
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| buffer_resident(&self.device, b))).and_then(|()| buffer_mapped(&self.device));
         match made {

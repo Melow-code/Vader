@@ -567,6 +567,7 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
+    crate::cardcount::resource(&texture, "depth twin");
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -628,6 +629,7 @@ fn twin_texture(
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
+            crate::cardcount::resource(&texture, "depth plane twin");
             std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS))
         })
     } else {
@@ -4185,6 +4187,9 @@ fn host_texture_as(
     crate::host::name(&texture, || {
         format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
     });
+    if !reserved {
+        crate::cardcount::resource(&texture, if fills(desc) { "texture the title fills, alone" } else { "target, depth or written texture" });
+    }
     Ok((texture, false))
 }
 

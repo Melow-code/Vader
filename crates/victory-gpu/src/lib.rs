@@ -107,6 +107,9 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod cardcount;
+pub mod pagecount;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
