@@ -494,3 +494,6 @@ mod tests {
         let _ = book.line(&[], &[(TOP - PAGE, TOP + PAGE)]).text();
     }
 }
+
+#[cfg(test)]
+mod review;
