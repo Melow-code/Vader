@@ -728,6 +728,10 @@ static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
 /// the next pass ([`HostHeap::texture_slots_unsent`]). Most of them had left
 /// the queue with their upload, and nothing else asked for them.
 static UNSENT_FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
+/// Flips lost while their slot waits to be tried again, and the frame it is
+/// tried in ([`HostHeap::texture_slot_again`]): the slot has left the queue
+/// (its upload was recorded), and nothing else asks for it then.
+static AGAIN_LATER: Mutex<Vec<(u64, Flip)>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn take_pending_list_flip(id: u64) -> Option<Flip> {
@@ -3969,6 +3973,48 @@ impl HostHeap {
         }
     }
 
+    /// Queues the slots again whose wait to be tried is over at `frame`
+    /// ([`AGAIN_LATER`]), but for those the queue has (its looks try them).
+    fn texture_slots_waited(&self, frame: u64) {
+        let own = std::ptr::from_ref(self) as usize;
+        let mine: Vec<(u64, Flip)> = {
+            let mut later = AGAIN_LATER.lock().unwrap_or_else(|e| e.into_inner());
+            if !later.iter().any(|(due, f)| *due <= frame && f.heap == own) {
+                return;
+            }
+            let (mine, others) = later.drain(..).partition(|(due, f)| *due <= frame && f.heap == own);
+            *later = others;
+            mine
+        };
+        for (_, f) in mine {
+            if f.key != 0
+                && record_key(f.handle) == f.key
+                && self.made.get(f.index) != Some(f.key)
+                && !self.texture_slot_queued(f.index)
+                && !self.texture_slot_flips(f.index, f.handle)
+            {
+                self.texture_slot_try(f, frame);
+            }
+        }
+    }
+
+    /// The slot of flip `f`, whose view could not be made, is queued again now
+    /// or after its wait, a few times ([`HostHeap::texture_slot_again`]).
+    fn texture_slot_try(&self, f: Flip, frame: u64) {
+        match self.texture_slot_again(f.index, f.handle, frame) {
+            Ok(()) => self.texture_slot_read_again(f.index),
+            Err(Some(due)) => {
+                let mut later = AGAIN_LATER.lock().unwrap_or_else(|e| e.into_inner());
+                // (One entry a slot: the last record's.)
+                later.retain(|(_, l)| (l.heap, l.index) != (f.heap, f.index));
+                if later.len() < Again::SLOTS {
+                    later.push((due, f));
+                }
+            }
+            Err(None) => {}
+        }
+    }
+
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
@@ -3978,6 +4024,7 @@ impl HostHeap {
     /// [`HostHeap::texture_slots_flip`] at `frame`.
     fn texture_slots_flip_at(&self, frame: u64) -> usize {
         self.texture_slots_unsent();
+        self.texture_slots_waited(frame);
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
@@ -4006,7 +4053,7 @@ impl HostHeap {
         // made from it now: queued again below. Nothing else asked for them
         // (the pass was done with them when it recorded the upload), and
         // they showed the neutral texture for good.
-        let mut lost: Vec<(u32, u64, bool)> = Vec::new();
+        let mut lost: Vec<(Flip, bool)> = Vec::new();
         for f in ready {
             let _made = self.made.lock(f.index);
             let Some(shown) = self.made.get(f.index) else {
@@ -4023,7 +4070,7 @@ impl HostHeap {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 if f.key != 0 && record_key(f.handle) == f.key {
-                    lost.push((f.index, f.handle, true));
+                    lost.push((f, true));
                 }
                 continue;
             };
@@ -4035,7 +4082,7 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
-                    lost.push((f.index, f.handle, false));
+                    lost.push((f, false));
                     continue;
                 }
             }
@@ -4071,15 +4118,17 @@ impl HostHeap {
                     flipped += 1;
                 }
             } else {
-                lost.push((f.index, f.handle, true));
+                lost.push((f, true));
             }
         }
-        for (index, handle, made) in lost {
+        for (f, made) in lost {
             LATE[5].fetch_add(1, Relaxed);
             // (One whose view could not be made: a few times. One whose memory
             // is away waits for that in the queue.)
-            if !made || self.texture_slot_again(index, handle, frame).is_ok() {
-                self.texture_slot_read_again(index);
+            if made {
+                self.texture_slot_try(f, frame);
+            } else {
+                self.texture_slot_read_again(f.index);
             }
         }
         FLIPPED[0].fetch_add(flipped as u64, Relaxed);

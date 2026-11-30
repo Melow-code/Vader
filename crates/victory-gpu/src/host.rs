@@ -2628,13 +2628,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                }
-                .min(crate::memprofile::keeps().scratch_mb << 20);
-                spare.give(chunk, size, limit)
+                spare.give(chunk, size, scratch_most())
             } else {
                 Some(chunk)
             };
@@ -2676,6 +2670,13 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
 }
 
+/// The most bytes of scratch chunks kept that no list holds, given back at a
+/// landing or at a reset.
+fn scratch_most() -> u64 {
+    let most = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+    most.min(crate::memprofile::keeps().scratch_mb << 20)
+}
+
 /// [`give_chunks`] for a list whose submission has landed but which is reset
 /// only after the bury lag: the chunks the spare pool takes go there, the
 /// others come back, to be freed at that reset as before (nothing is freed
@@ -2683,11 +2684,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 fn spare_what_fits(chunks: Vec<(Chunk, u64)>) -> Vec<(Chunk, u64)> {
     let mut kept = Vec::new();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-        SPARE_KEPT
-    } else {
-        SPARE_MOST
-    };
+    let limit = scratch_most();
     for (chunk, size) in chunks {
         match spare.give(chunk, size, limit) {
             None => {

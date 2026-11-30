@@ -116,7 +116,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 pub(crate) fn staging_left() -> bool {
     static MOST: OnceLock<u64> = OnceLock::new();
     let most = *MOST.get_or_init(|| crate::memprofile::number_or("VICTORY_STAGING_MOST_MB", crate::memprofile::keeps().staging_most_mb).max(1)) * MIB;
-    staging_under(crate::texture::picked_staging_bytes(), most, crate::memwatch::now() == crate::memwatch::State::Edge)
+    staging_under(crate::texture::picked_staging_bytes(), most, crate::memprofile::edge())
 }
 
 /// Whether textures nobody waits for may have more staging than the `live`

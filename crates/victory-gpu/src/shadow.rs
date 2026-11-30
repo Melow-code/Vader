@@ -6698,7 +6698,7 @@ fn exact_pool_limit() -> u64 {
         let asked = std::env::var("VICTORY_EXACT_POOL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
-        exact_pool_limit_from(crate::memprofile::keeps().exact_pool_mb, asked)
+        exact_pool_limit_from(crate::memprofile::exact_pool_mb(crate::residency::limited_host_ram()), asked)
     })
 }
 

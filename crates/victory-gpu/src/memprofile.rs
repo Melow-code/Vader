@@ -331,7 +331,7 @@ pub(crate) fn exact_pool_mb(limited: bool) -> u64 {
 }
 
 fn exact_pool_as(asked: Asked, limited: bool, profile: u64) -> u64 {
-    profile
+    if asked == Asked::Off && limited { 256 } else { profile }
 }
 
 /// Whether the PC is at its edge, where the profile minds it.
@@ -340,7 +340,7 @@ pub(crate) fn edge() -> bool {
 }
 
 fn edge_counts(asked: Asked, state: crate::memwatch::State) -> bool {
-    state == crate::memwatch::State::Edge
+    asked != Asked::Off && state == crate::memwatch::State::Edge
 }
 
 /// A switch that is on or off as `name` says, else as the profile does: `0`
