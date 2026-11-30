@@ -800,30 +800,49 @@ fn a_barrier_some_wave_never_comes_to_comes_back() {
     run(&b, 64, &KS);
 }
 
+/// `n` compares, then `n` others, each ANDed with one of the first, all ORed; where that holds, a
+/// carry. Then, with `twice`, the same of that mask and one compare more.
+fn pairs(n: u8, twice: bool) -> Vec<I> {
+    let mut b = Vec::new();
+    for i in 0..n {
+        b.push(I::VAdd { d: 1 + i % 6, s: 12, b: 1 + i % 6 });
+        b.push(I::Cmp { gt: true, dst: 44 + 2 * i, s: 12, v: 1 + i % 6 });
+    }
+    for i in 0..n {
+        b.push(I::VAdd { d: 1 + i % 6, s: 13, b: 1 + i % 6 });
+        b.push(I::Cmp { gt: false, dst: 22, s: 13, v: 1 + i % 6 });
+        b.push(I::M2 { op: 0, d: 24, a: M::R(22), b: M::R(44 + 2 * i) });
+        b.push(I::M2 { op: 1, d: 20, a: M::R(20), b: M::R(24) });
+    }
+    b.push(I::Save { d: 30, m: 20 });
+    b.push(I::Br("s_cbranch_execz", 1));
+    b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
+    b.push(I::Label(1));
+    b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
+    if twice {
+        b.push(I::Cmp { gt: true, dst: 22, s: 12, v: 2 });
+        b.push(I::M2 { op: 1, d: 20, a: M::R(20), b: M::R(22) });
+        b.push(I::Save { d: 30, m: 20 });
+        b.push(I::Br("s_cbranch_execz", 2));
+        b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
+        b.push(I::Label(2));
+        b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
+    }
+    b.push(I::CiVcc { op: 0, d: 3, a: 1, b: 3 });
+    b
+}
+
 /// Programs that do not translate, or hardly: how long until that is known.
 /// None is handed to the card's driver that it would be busy with for minutes
-/// ("pairs 8" was: 531,060 bytes, more than 80 minutes of it).
+/// ("pairs 8" was: 531,060 bytes, more than 80 minutes): the tests of a large
+/// condition come in another order, and what the card computes is the
+/// console's all the same.
 #[test]
 fn a_program_nothing_takes_is_given_up_soon() {
-    for (what, n, takes) in [("pairs 5", 5u8, true), ("pairs 6", 6, true), ("pairs 7", 7, false), ("pairs 8", 8, false), ("pairs 12", 12, false), ("pairs 18", 18, false)] {
-        let mut b = Vec::new();
-        for i in 0..n {
-            b.push(I::VAdd { d: 1 + i % 6, s: 12, b: 1 + i % 6 });
-            b.push(I::Cmp { gt: true, dst: 44 + 2 * i, s: 12, v: 1 + i % 6 });
-        }
-        for i in 0..n {
-            b.push(I::VAdd { d: 1 + i % 6, s: 13, b: 1 + i % 6 });
-            b.push(I::Cmp { gt: false, dst: 22, s: 13, v: 1 + i % 6 });
-            b.push(I::M2 { op: 0, d: 24, a: M::R(22), b: M::R(44 + 2 * i) });
-            b.push(I::M2 { op: 1, d: 20, a: M::R(20), b: M::R(24) });
-        }
-        b.push(I::Save { d: 30, m: 20 });
-        b.push(I::Br("s_cbranch_execz", 1));
-        b.push(I::CiVcc { op: 0, d: 2, a: 1, b: 2 });
-        b.push(I::Label(1));
-        b.push(I::M2 { op: 1, d: EXEC, a: M::R(30), b: M::R(30) });
-        b.push(I::CiVcc { op: 0, d: 3, a: 1, b: 3 });
-        let nat = native(&b, 64);
+    for (n, takes) in [(5u8, true), (6, true), (7, true), (8, true), (12, false), (18, false)] {
+        let what = format!("pairs {n}");
+        let list = pairs(n, false);
+        let nat = native(&list, 64);
         let time = |f: fn(&NativeProgram) -> Result<HostShader, String>| {
             let t = std::time::Instant::now();
             let r = f(&nat).map(|s| s.dxil.len());
@@ -831,13 +850,47 @@ fn a_program_nothing_takes_is_given_up_soon() {
         };
         let made = alone(&nat);
         assert_eq!(made.is_ok(), takes, "{what}: {:?}", made.as_ref().err());
-        if let Ok(s) = made
-            && n == 5 // (6: the card's compiler is at it for 14 s)
-        {
-            card(&s, 64, &KS[..1]);
+        if let Ok(s) = made {
+            assert!(s.dxil.len() < 32 << 10, "{what}: {} bytes", s.dxil.len());
+            let t = std::time::Instant::now();
+            assert_eq!(first_wrong(&s, &list, 64, &KS), None, "{what}");
+            println!("REVIEW {what}: {} bytes, on the card in {:?}", s.dxil.len(), t.elapsed());
         }
         println!("REVIEW time {what}: before {:?} whole {:?} fold {:?}", time(before), time(whole), time(alone));
     }
+}
+
+/// Both sides of the bound (here the test's own) on a condition put in another
+/// order; below the size that is, there is none. A second condition over the
+/// first's parts is bounded by its own size, whatever of it was made before.
+#[test]
+fn a_condition_is_refused_past_the_bound_and_taken_at_it() {
+    let refused = |list: &[I], most: usize| {
+        let was = super::lower::TEST_MOST_IN_CONDITION.replace(most);
+        let made = alone(&native(list, 64));
+        super::lower::TEST_MOST_IN_CONDITION.set(was);
+        match made {
+            Ok(_) => false,
+            Err(e) if e.contains("too large for the host's compiler") => true,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let bound = |list: &[I]| {
+        // Refused at the one, taken at the other.
+        let (mut below, mut at) = (1, 64);
+        assert!(refused(list, below) && !refused(list, at));
+        while at - below > 1 {
+            let middle = (below + at) / 2;
+            if refused(list, middle) { below = middle } else { at = middle }
+        }
+        at
+    };
+    // (Each of the 14 tests once or twice: 16,575 as the program has them.)
+    let one = bound(&pairs(7, false));
+    assert!((14..48).contains(&one), "{one}");
+    let two = bound(&pairs(7, true));
+    assert!((one..one + 8).contains(&two), "{two} after {one}");
+    assert!(!refused(&pairs(3, false), 1));
 }
 
 /// What each form makes of each random program (its length and hash), to compare two commits.

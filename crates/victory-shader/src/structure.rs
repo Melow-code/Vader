@@ -135,6 +135,28 @@ impl Bools {
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
     }
 
+    /// The parts of `b` that are no constants, each behind those it names and
+    /// `b` last; `None` if there are more than `most`.
+    pub fn parts(&self, b: Bool, most: usize) -> Option<Vec<Bool>> {
+        let mut seen: HashSet<Bool, BuildHasherDefault<Fx>> = HashSet::default();
+        let (mut out, mut line) = (Vec::new(), vec![(b, false)]);
+        while let Some((b, below)) = line.pop() {
+            if below {
+                out.push(b);
+                continue;
+            }
+            let (v, lo, hi) = self.nodes[b.0 as usize];
+            if v == TERMINAL || !seen.insert(b) {
+                continue;
+            }
+            if seen.len() > most {
+                return None;
+            }
+            line.extend([(b, true), (lo, false), (hi, false)]);
+        }
+        Some(out)
+    }
+
     /// The atoms `b` depends on, in variable order.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
         let mut vars = self.vars(b);

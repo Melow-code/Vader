@@ -7,6 +7,7 @@
 //! program when something with an effect (an export, a branch) needs it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
@@ -346,8 +347,9 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
-    /// Instructions made for the condition being lowered ([`MOST_IN_CONDITION`]).
-    bools_made: usize,
+    /// Large conditions in another order ([`super::reorder`]): their tests and
+    /// diagram, or that they are too large.
+    reordered: HashMap<Bool, Option<Rc<Reordered>>>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -577,13 +579,57 @@ struct Look {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
-/// The most instructions one lane condition may become. The host's compiler
-/// takes such a chain of selects the worse the longer it is (RTX 3070, 610.88:
-/// 1,071 of them 1.2 s, 4,191 of them 13.6 s, 16,575 of them 319 s, 65,919 more than
-/// 80 minutes and 14 GB of memory, on the thread that makes the pipeline).
-/// Such a program is refused instead, as one whose conditions cannot be
+/// A lane condition of more nodes than this is put in another order first
+/// ([`super::reorder`]); smaller ones are lowered as they are.
+const REORDER_FROM: usize = 1024;
+
+/// The most nodes looked at and put in another order.
+const REORDER_MOST: usize = 1 << 18;
+
+/// The most instructions one lane condition may become, in the best order
+/// found. The host's compiler takes such a chain of selects the worse the
+/// longer it is (RTX 3070, 610.88, one thread of a VM: 1,071 of them 1.2 s,
+/// 4,191 of them 13.6 s, 16,575 of them 319 s, 65,919 more than 80 minutes, on
+/// the thread that makes the pipeline). Minutes are paid once, the pipeline is
+/// kept; past this the program is refused, as one whose conditions cannot be
 /// followed.
-const MOST_IN_CONDITION: usize = 8192;
+const MOST_IN_CONDITION: usize = 16_384;
+
+#[cfg(test)]
+thread_local! {
+    /// [`MOST_IN_CONDITION`], for what this thread translates.
+    pub(super) static TEST_MOST_IN_CONDITION: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_IN_CONDITION) };
+}
+
+fn most_in_condition() -> usize {
+    #[cfg(test)]
+    return TEST_MOST_IN_CONDITION.get();
+    #[cfg(not(test))]
+    MOST_IN_CONDITION
+}
+
+/// A condition's tests and, over them, its diagram ([`super::reorder::smaller`]).
+struct Reordered {
+    atoms: Vec<Atom>,
+    nodes: Vec<(u32, u32, u32)>,
+}
+
+/// `b` in another order, if it has at most [`REORDER_MOST`] nodes; `None` too if
+/// it is too large in that order still.
+fn reordered(bools: &crate::structure::Bools, b: Bool) -> Option<Reordered> {
+    let parts = bools.parts(b, REORDER_MOST)?;
+    let atoms = bools.support(b);
+    let places: HashMap<Atom, u32> = atoms.iter().enumerate().map(|(i, &a)| (a, i as u32)).collect();
+    let mut at: HashMap<Bool, u32> = HashMap::from([(Bool::FALSE, super::reorder::FALSE), (Bool::TRUE, super::reorder::TRUE)]);
+    let mut nodes = vec![(u32::MAX, 0, 0), (u32::MAX, 1, 1)];
+    for part in parts {
+        let (atom, lo, hi) = bools.node(part)?;
+        at.insert(part, nodes.len() as u32);
+        nodes.push((*places.get(&atom)?, *at.get(&lo)?, *at.get(&hi)?));
+    }
+    let nodes = super::reorder::smaller(&nodes);
+    (nodes.len() - 2 <= most_in_condition()).then_some(Reordered { atoms, nodes })
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -2585,7 +2631,7 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
-            bools_made: 0,
+            reordered: HashMap::new(),
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -5458,8 +5504,46 @@ impl<'a> Lower<'a> {
     // ---- lane booleans ----
 
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
-        self.bools_made = 0;
-        self.boolean_part(b, at)
+        if let Some(&v) = self.bools.get(&(at, b)) {
+            return Ok(v);
+        }
+        // (Asked of the condition itself: what is made of it here or inside
+        // another, and which parts were made before, change nothing.)
+        if self.x.st.bools.parts(b, REORDER_FROM).is_some() {
+            return self.boolean_part(b, at);
+        }
+        if !self.reordered.contains_key(&b) {
+            let found = reordered(&self.x.st.bools, b).map(Rc::new);
+            self.reordered.insert(b, found);
+        }
+        let found = self.reordered.get(&b).cloned().flatten();
+        let condition = found.ok_or("a lane condition too large for the host's compiler")?;
+        let mut made: Vec<V> = [false, true].map(|k| self.s.m.bool(k)).to_vec();
+        for &(test, lo, hi) in &condition.nodes[2..] {
+            let a = self.atom(condition.atoms[test as usize], at)?;
+            let parts = (lo, hi, made[lo as usize], made[hi as usize]);
+            made.push(self.chosen(at, a, parts));
+        }
+        let v = made[made.len() - 1];
+        self.bools.insert((at, b), v);
+        Ok(v)
+    }
+
+    /// At `at`: the second of two conditions where `a` holds, else the first
+    /// (each with its number, 0 and 1 the constants).
+    fn chosen(&mut self, at: usize, a: V, (lo, hi, l, h): (u32, u32, V, V)) -> V {
+        use super::reorder::{FALSE, TRUE};
+        let m = &mut self.s.m;
+        match (lo, hi) {
+            (FALSE, TRUE) => a,
+            (TRUE, FALSE) => {
+                let t = m.bool(true);
+                m.bin(at, Bin::Xor, a, t)
+            }
+            (FALSE, _) => m.bin(at, Bin::And, a, h),
+            (_, TRUE) => m.bin(at, Bin::Or, a, l),
+            _ => m.select(at, a, h, l),
+        }
     }
 
     fn boolean_part(&mut self, b: Bool, at: usize) -> Result<V, Why> {
@@ -5470,10 +5554,6 @@ impl<'a> Lower<'a> {
             return Ok(v);
         }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
-        self.bools_made += 1;
-        if self.bools_made > MOST_IN_CONDITION {
-            return Err("a lane condition too large for the host's compiler");
-        }
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
         let v = match (lo, hi) {
