@@ -15274,17 +15274,16 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Whether loop `h`'s count, with this iteration, compares with the
-    /// limit by `p` (see [`Self::count_iteration`]).
+    /// Whether loop `h`'s iterations before this one compare with the limit
+    /// by `p`. (Not with this one, as at a latch ([`Self::count_iteration`]):
+    /// the exit comes before the iteration's work in a loop tested at its top,
+    /// and one of 256, a meshlet's vertices, would lose the last.)
     fn limit_test(&mut self, h: usize, p: u8) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&h];
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(c, Bin::Add, phi, one);
-        self.s.m.tag(next, Tag::Counter);
         let limit = self.loop_cap();
         let limit = self.s.m.i32(limit);
-        let t = self.s.m.cmp(c, p, next, limit);
+        let t = self.s.m.cmp(c, p, phi, limit);
         self.s.m.tag(t, Tag::Counter);
         t
     }
