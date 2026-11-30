@@ -1140,3 +1140,102 @@ fn many_conditions_put_in_order_do_not_use_up_the_budget() {
     let (n, was, is) = super::lower::REORDERED.get();
     assert!(n >= 10 && was > 60_000 && is < 64, "{n}: {was} to {is}");
 }
+
+type Form = fn(&NativeProgram) -> Result<HostShader, String>;
+
+/// `f`'s shader and the module it wrote. `from`: with conditions put in another order from that
+/// many nodes on (0: every one; `usize::MAX`: none), where it is not the lowering's own bound.
+fn written(n: &NativeProgram, f: Form, from: Option<usize>) -> Result<(HostShader, super::bitcode::Module), String> {
+    let was = super::lower::TEST_REORDER_FROM.get();
+    super::lower::TEST_REORDER_FROM.set(from.unwrap_or(was));
+    let (s, mut modules) = super::bitcode::lanes::written(|| f(n));
+    super::lower::TEST_REORDER_FROM.set(was);
+    // (the last one written is the one that was taken)
+    Ok((s?, modules.pop().ok_or("no module")?))
+}
+
+/// The module on the CPU for one set ([`super::bitcode::Module::run_lanes`]), in host waves of 32
+/// as [`through`] translates for. `memory`: what the shared memory holds at the start.
+fn on_cpu(s: &HostShader, m: &super::bitcode::Module, threads: u32, k: &[u32; 4], memory: Option<u32>) -> Result<super::bitcode::lanes::Ran, String> {
+    let mut ud = vec![0u32; s.user_data_dwords().max(1) as usize];
+    for u in s.user_data.iter().filter(|u| u.root == RootType::Constants) {
+        ud[u.index as usize] = k[u.dword as usize];
+    }
+    // (a folded program has half the console's threads)
+    let group = m.group_threads().ok_or("no group size")?;
+    let order: Vec<u32> = (0..group.div_ceil(32)).collect();
+    m.run_lanes(&super::bitcode::lanes::Run { threads: group, wave: 32, constants: &ud, out: threads as usize * OUT, memory, order: &order })
+}
+
+/// [`first_wrong`] on the CPU, which every machine has: no shared memory read that nothing
+/// wrote, and every thread's values the console's.
+fn first_wrong_on_cpu(s: &HostShader, m: &super::bitcode::Module, list: &[I], threads: u32, ks: &[[u32; 4]]) -> Option<String> {
+    ks.iter().find_map(|k| match on_cpu(s, m, threads, k, None) {
+        Ok(ran) => wrong_output(list, threads, std::slice::from_ref(k), &[ran.out]),
+        Err(e) => Some(format!("{k:?}: {e}")),
+    })
+}
+
+/// Why a program translated without the fold is not compared with the console: a branch the
+/// console's wave takes together, on SCC of a mask operation, is each lane's own there. Here
+/// `s22 = s20 & ~s24` has the bits of lanes 3 to 19, so SCC is set and the console adds `s13` to
+/// `v6` in all 64 lanes; the translation's one conditional branch is on the lane's own bit
+/// (`thread >= k0 | thread < k2`: no wave operation asks the other lanes), so the 47 lanes without
+/// the bit skip the add. No condition is large here and none is put in another order.
+///
+/// (Known, see [`random_carries_masks_and_partial_writes_are_the_consoles`]. Once this form takes
+/// such a branch as the wave does, this test is to say so.)
+#[test]
+fn a_branch_on_the_scc_of_a_mask_operation_is_each_lanes_own_without_the_fold() {
+    use super::bitcode::{V, lanes::X};
+    let list = [I::M2 { op: 3, d: 22, a: M::R(20), b: M::R(24) }, I::Br("s_cbranch_scc0", 3), I::VAdd { d: 6, s: 13, b: 6 }, I::Label(3)];
+    let (n, k) = (native(&list, 64), [20, 40, 3, 50]);
+    let want = reference(&list, 64, &k).expect("ends");
+    let lane = |out: &[u32], t: usize| out[t * OUT..t * OUT + 11].to_vec();
+    // The fold: the console's.
+    let (s, m) = written(&n, alone, None).unwrap();
+    assert_eq!(on_cpu(&s, &m, 64, &k, None).unwrap().out, want);
+    // Without it:
+    super::lower::REORDERED.set((0, 0, 0));
+    let (s, m) = written(&n, whole, None).unwrap();
+    assert_eq!(super::lower::REORDERED.get().0, 0, "no condition in another order");
+    assert_eq!(m.group_threads(), Some(64), "not folded");
+    let ran = on_cpu(&s, &m, 64, &k, None).unwrap();
+    let [(_, V::Inst(skip))] = m.branches()[..] else { panic!("one branch") };
+    let skips: Vec<usize> = (0..64).filter(|&t| ran.values[t][skip as usize] == Some(X::S(1))).collect();
+    assert_eq!(skips, (0..3).chain(20..64).collect::<Vec<_>>(), "the lanes without their bit");
+    let wrong: Vec<usize> = (0..64).filter(|&t| lane(&ran.out, t) != lane(&want, t)).collect();
+    assert_eq!(wrong, skips, "and no other lane is wrong");
+    for t in wrong {
+        let (mut got, want) = (lane(&ran.out, t), lane(&want, t));
+        got[5] += k[1];
+        assert_eq!(got, want, "thread {t}: `v6` without `s13`, nothing else");
+    }
+}
+
+/// Open. A group of 96 threads is a console wave of 64 lanes and one of 32. The lanes of the
+/// second exchange their mask's dwords like any wave's two halves, but it has no upper half: the
+/// dword read for it is one nothing wrote (`exchange_halves` gives 0 for it only in a group of
+/// 32 threads or fewer). `s13 & s21` is then whatever the card's shared memory held.
+#[test]
+#[ignore = "open: fails, a console wave of 32 lanes or fewer in a larger group reads shared memory nothing wrote"]
+fn a_console_wave_without_an_upper_half_reads_what_was_written() {
+    let list = [I::And32 { d: 13, a: 13, b: 21 }];
+    let (n, k) = (native(&list, 96), [20, 40, 3, 50]);
+    let (s, m) = written(&n, whole, None).unwrap();
+    assert_eq!(m.group_threads(), Some(96), "not folded");
+    assert_eq!(first_wrong_on_cpu(&s, &m, &list, 96, &[k]), None);
+    let out = |memory| on_cpu(&s, &m, 96, &k, Some(memory)).unwrap().out;
+    assert!(out(0) == out(u32::MAX), "what the shared memory held shows in the result");
+}
+
+/// A written module as text: `REVIEW_FOLD_MODULE=large:35:whole` (or `random:`, `:alone`).
+#[test]
+fn show_module() {
+    let Ok(x) = std::env::var("REVIEW_FOLD_MODULE") else { return };
+    let part: Vec<&str> = x.split(':').collect();
+    let seed = part[1].parse().unwrap();
+    let (list, threads, _) = if part[0] == "large" { large(seed) } else { program(seed) };
+    let (s, m) = written(&native(&list, threads), if part[2] == "alone" { alone } else { whole }, None).unwrap();
+    println!("MODULE {x}: {threads} threads, {:?} in a group, {} bytes\n{}", m.group_threads(), s.dxil.len(), m.text());
+}

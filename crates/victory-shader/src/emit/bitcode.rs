@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 
 pub mod census;
+#[cfg(test)]
+pub(crate) mod lanes;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,6 +51,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -196,6 +199,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -207,13 +211,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -694,6 +699,12 @@ impl Module {
         // Serialization is the last boundary before DXIL reaches the host
         // compiler, so hand-built modules cannot bypass the workaround.
         self.lower_bool_selects(true);
+        #[cfg(test)]
+        lanes::WRITTEN.with_borrow_mut(|kept| {
+            if let Some(kept) = kept {
+                kept.push(self.clone());
+            }
+        });
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);

@@ -609,6 +609,19 @@ thread_local! {
     pub(super) static TEST_MOST_IN_CONDITION: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_IN_CONDITION) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`REORDER_FROM`], for what this thread translates.
+    pub(super) static TEST_REORDER_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(REORDER_FROM) };
+}
+
+fn reorder_from() -> usize {
+    #[cfg(test)]
+    return TEST_REORDER_FROM.get();
+    #[cfg(not(test))]
+    REORDER_FROM
+}
+
 fn most_in_condition() -> usize {
     #[cfg(test)]
     return TEST_MOST_IN_CONDITION.get();
@@ -5531,7 +5544,7 @@ impl<'a> Lower<'a> {
         }
         // (Asked of the condition itself: what is made of it here or inside
         // another, and which parts were made before, change nothing.)
-        if self.x.st.bools.parts(b, REORDER_FROM).is_some() {
+        if self.x.st.bools.parts(b, reorder_from()).is_some() {
             return self.boolean_part(b, at);
         }
         if !self.reordered.contains_key(&b) {
