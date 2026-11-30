@@ -50,6 +50,13 @@ use super::{
     successors,
 };
 
+#[cfg(test)]
+thread_local! {
+    // Some enables the lane-index regression and counts its injected selects.
+    pub(crate) static FOLDABLE_SELECT_ARMS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities and algebraic/bitwise/compare/select rules removed.
@@ -455,14 +462,17 @@ impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
         if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
+            let fold_constant_selects = passes & FOLD != 0;
+            #[cfg(test)]
+            let fold_constant_selects = fold_constant_selects && FOLDABLE_SELECT_ARMS.get().is_none();
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             for _ in 0..4 {
                 let mut changed = false;
-                if passes & FOLD != 0 {
-                    changed |= self.bool_selects();
+                if fold_constant_selects {
+                    changed |= self.lower_bool_selects(false);
                 }
                 if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
                     changed |= self.merge(passes);
@@ -483,19 +493,13 @@ impl Module {
         }
     }
 
-    /// Writes every `select` of booleans with a constant arm as the `and` or `or` it is, with a
-    /// `not` where the condition stands for the other arm. Not an optimisation: NVIDIA's compiler
-    /// (driver 621.40 on an RTX 2080 Ti) gives wrong values for `select c, x, true` and
-    /// `select c, false, x` among other boolean operations, also as integers compared with 0.
-    /// dxc's optimised code has none of them (`-O3` writes the `and` and `or`, `-O0` the select), so
-    /// games hardly show the driver the form. Returns whether there was one.
+    /// NVIDIA 621.40 on the RTX 2080 Ti miscompiles some i1 selects with constant arms.
+    /// The driver can infer a constant from an SSA value (e.g. lane index < 1000), so
+    /// use gates for every i1 select before writing, including with optimisation off.
     ///
-    /// Not every such select is wrong (dxc's `-O0` program with one is right on that card), and
-    /// the constant need not be written: with `lane index < 1000` for `true`, which the driver can
-    /// prove, the 30 programs are as wrong as before; with a value it cannot prove
-    /// (`(lane * lane + lane) & 1 == 0`) all are right, as are their 659 selects of three values.
-    /// So an arm we do not know constant and the driver does is still open.
-    pub(crate) fn bool_selects(&mut self) -> bool {
+    /// During optimisation, lower only the cheap exact forms so other passes can still use
+    /// general selects.
+    pub(crate) fn lower_bool_selects(&mut self, all: bool) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let mut nots: HashMap<V, V> = HashMap::new();
@@ -503,31 +507,69 @@ impl Module {
                 if let Op::Select(c, t, f) = self.insts[i as usize].op
                     && self.int_bits(self.insts[i as usize].ty) == Some(1)
                 {
+                    // These are exact even when the value is undef. Do this
+                    // before the literal-arm forms: it also keeps the
+                    // no-optimisation path from paying for a select whose
+                    // arms already agree.
+                    if t == f {
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, t, f);
+                        changed = true;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
+                    if let Some((_, k)) = self.int_k(c) {
+                        let x = if k != 0 { t } else { f };
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, x, x);
+                        changed = true;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
                     let arm = |v| self.int_k(v).map(|(_, k)| k != 0);
-                    let (op, not, x) = match (arm(t), arm(f)) {
-                        (Some(true), _) => (Bin::Or, false, f),
-                        (_, Some(false)) => (Bin::And, false, t),
-                        (Some(false), _) => (Bin::And, true, f),
-                        (_, Some(true)) => (Bin::Or, true, t),
+                    if let (Some(t), Some(f)) = (arm(t), arm(f))
+                        && t != f
+                    {
+                        // A two-literal select is c or !c. XOR with the
+                        // selected literal keeps that at one instruction,
+                        // including when c is undef.
+                        let x = self.bool(!t);
+                        self.insts[i as usize].op = Op::Bin(Bin::Xor, c, x);
+                        changed = true;
+                        self.blocks[b].body.push(i);
+                        continue;
+                    }
+                    let literal = match (arm(t), arm(f)) {
+                        (Some(true), _) => Some((Bin::Or, false, f)),
+                        (_, Some(false)) => Some((Bin::And, false, t)),
+                        (Some(false), _) => Some((Bin::And, true, f)),
+                        (_, Some(true)) => Some((Bin::Or, true, t)),
+                        (None, None) if all => None,
                         (None, None) => {
                             self.blocks[b].body.push(i);
                             continue;
                         }
                     };
-                    let c = if !not {
+                    let ty = self.insts[i as usize].ty;
+                    let condition = if matches!(literal, Some((_, false, _))) {
                         c
-                    } else if let Some(&n) = nots.get(&c) {
-                        n
+                    } else if let Some(&not) = nots.get(&c) {
+                        not
                     } else {
-                        // (not `push`: a block that meets closed leads on to another)
-                        let n = self.insts.len() as u32;
-                        let (ty, yes) = (self.type_of(c), self.bool(true));
-                        self.insts.push(Inst { ty, op: Op::Bin(Bin::Xor, c, yes) });
-                        self.blocks[b].body.push(n);
-                        nots.insert(c, V::Inst(n));
-                        V::Inst(n)
+                        let yes = self.bool(true);
+                        let not = self.insert_bool_bin(b, ty, Bin::Xor, c, yes);
+                        nots.insert(c, not);
+                        not
                     };
-                    self.insts[i as usize].op = Op::Bin(op, c, x);
+                    self.insts[i as usize].op = if let Some((op, _, x)) = literal {
+                        Op::Bin(op, condition, x)
+                    } else {
+                        // t & (c | f) | (!c & f) includes the consensus term t & f.
+                        // LLVM 3.7's undef can give c and !c independent values.
+                        // When the arms agree, the result is still their shared value.
+                        let c_or_f = self.insert_bool_bin(b, ty, Bin::Or, c, f);
+                        let take_true = self.insert_bool_bin(b, ty, Bin::And, t, c_or_f);
+                        let take_false = self.insert_bool_bin(b, ty, Bin::And, condition, f);
+                        Op::Bin(Bin::Or, take_true, take_false)
+                    };
                     changed = true;
                 }
                 self.blocks[b].body.push(i);
@@ -536,16 +578,73 @@ impl Module {
         changed
     }
 
-    /// Boolean selects with a constant arm, which [`Module::bool_selects`] leaves none of.
+    fn insert_bool_bin(&mut self, block: usize, ty: Ty, op: Bin, a: V, b: V) -> V {
+        // Keep the gates in the select's original block, bypassing lowering's redirects.
+        let id = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op: Op::Bin(op, a, b) });
+        self.blocks[block].body.push(id);
+        V::Inst(id)
+    }
+
+    /// Reproduce the review's runtime arms in the final module, immediately before lowering.
     #[cfg(test)]
-    pub(crate) fn constant_arm_selects(&self) -> usize {
-        let one = |&&i: &&u32| match self.insts[i as usize].op {
-            Op::Select(_, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
-                self.int_k(t).is_some() || self.int_k(f).is_some()
-            }
-            _ => false,
+    pub(crate) fn disguise_bool_select_arms(&mut self) -> usize {
+        let Some(lane) = self
+            .funcs
+            .iter()
+            .position(|f| f.name == "dx.op.waveGetLaneIndex")
+        else {
+            return 0;
         };
-        self.blocks.iter().flat_map(|b| &b.body).filter(one).count()
+        let i1 = self.int(1);
+        let targets: Vec<_> = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&id| {
+                let Inst {
+                    ty,
+                    op: Op::Select(c, t, f),
+                } = self.insts[id as usize]
+                else {
+                    return None;
+                };
+                (ty == i1 && (self.int_k(t).is_some() || self.int_k(f).is_some()))
+                    .then_some((id, c, t, f))
+            })
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        let i32 = self.int(32);
+        let (opcode, limit) = (self.i32(111), self.i32(1000));
+        let start = self.insts.len() as u32;
+        let index = V::Inst(start);
+        let (yes, no) = (V::Inst(start + 1), V::Inst(start + 2));
+        self.insts.extend([
+            Inst {
+                ty: i32,
+                op: Op::Call(lane as u32, vec![opcode]),
+            },
+            Inst {
+                ty: i1,
+                op: Op::Cmp(pred::IULT, index, limit),
+            },
+            Inst {
+                ty: i1,
+                op: Op::Cmp(pred::IUGT, index, limit),
+            },
+        ]);
+        self.blocks[0].body.splice(0..0, start..start + 3);
+        for &(id, c, t, f) in &targets {
+            let replace = |v| match self.int_k(v) {
+                Some((_, 0)) => no,
+                Some(_) => yes,
+                None => v,
+            };
+            self.insts[id as usize].op = Op::Select(c, replace(t), replace(f));
+        }
+        targets.len()
     }
 
     /// Per function: what a call of it does.
@@ -3926,16 +4025,10 @@ mod tests {
         assert!(removed > 4000, "{removed} instructions removed");
     }
 
-    /// Boolean selects with a constant arm, which [`Module::bool_selects`] leaves none of.
-    fn constant_arms(m: &Module) -> usize {
-        m.constant_arm_selects()
-    }
-
-    /// Each form, and the same one twice: `and` and `or`, of the same value for every condition
-    /// and arm, whichever passes run; one `not` for a condition, and none without such a select.
+    /// Check all eight inputs for dynamic, literal and nested selects, with and without folding.
     #[test]
-    fn a_boolean_select_with_a_constant_arm_is_an_and_or_an_or() {
-        let program = |consts: bool| {
+    fn boolean_select_lowering_matches_the_truth_table() {
+        let program = |with_bool_selects: bool| {
             let Kit { mut m, b, reads, writes, .. } = kit();
             let i32t = m.int(32);
             let k0 = m.i32(0);
@@ -3945,8 +4038,12 @@ mod tests {
                 m.cmp(b, pred::IUGT, x, k0)
             };
             let (c, x, y) = (reg(&mut m, 1), reg(&mut m, 2), reg(&mut m, 3));
-            let mut seen = vec![m.select(b, c, x, y)];
-            if consts {
+            let k1 = m.i32(1);
+            let wide = m.select(b, c, k0, k1);
+            m.call(b, writes, vec![k0, wide]);
+            let mut seen = Vec::new();
+            if with_bool_selects {
+                seen.push(m.select(b, c, x, y));
                 let (yes, no) = (m.bool(true), m.bool(false));
                 // (as the 2080 Ti gets wrong: an arm of another select)
                 for (t, f) in [(x, yes), (no, x), (yes, x), (x, no), (no, y), (y, yes)] {
@@ -3956,7 +4053,7 @@ mod tests {
                 }
             }
             for (n, v) in seen.into_iter().enumerate() {
-                let at = m.i32(n as u32);
+                let at = m.i32(n as u32 + 1);
                 let v = m.cast(b, Cast::ZExt, v, i32t);
                 m.call(b, writes, vec![at, v]);
             }
@@ -3965,27 +4062,123 @@ mod tests {
         };
         let inputs: Vec<Vec<u32>> = (0..8u32).map(|n| vec![0, n & 1, n >> 1 & 1, n >> 2, 0, 0, 0]).collect();
         let want: Vec<_> = inputs.iter().map(|i| run(&program(true), i)).collect();
-        assert_eq!(constant_arms(&program(true)), 6);
         let mut m = program(true);
-        assert!(m.bool_selects());
-        assert!(!m.bool_selects());
+        assert!(m.lower_bool_selects(false));
+        assert!(!m.lower_bool_selects(false));
         let nots = m.insts.iter().filter(|i| matches!(i.op, Op::Bin(Bin::Xor, ..))).count();
         assert_eq!(nots, 1);
-        m.write();
-        assert_eq!(inputs.iter().map(|i| run(&m, i)).collect::<Vec<_>>(), want);
-        for passes in [DEAD, FOLD, FOLD | REUSE | DEAD, DEFAULT, ALL] {
+        assert!(m.lower_bool_selects(true));
+        assert!(!m.lower_bool_selects(true));
+        for passes in [0, DEAD, FOLD, FOLD | REUSE | DEAD, DEFAULT, ALL] {
             let mut m = program(true);
             m.optimise(passes);
-            assert!(passes & FOLD == 0 || constant_arms(&m) == 0, "passes {passes}");
-            m.bool_selects();
-            assert_eq!(constant_arms(&m), 0, "passes {passes}");
+            super::super::BOOL_SELECTS_WRITTEN.set(0);
             m.write();
+            assert_eq!(super::super::BOOL_SELECTS_WRITTEN.get(), 0, "passes {passes}");
             assert_eq!(inputs.iter().map(|i| run(&m, i)).collect::<Vec<_>>(), want, "passes {passes}");
         }
-        // without one, not a byte more
+        // The lowering leaves an i32 select byte-for-byte identical.
         let mut m = program(false);
-        assert!(!m.bool_selects());
-        assert!(m.write() == program(false).write());
+        assert!(!m.lower_bool_selects(true));
+        assert_eq!(m.write(), program(false).write());
+    }
+
+    #[test]
+    fn boolean_select_writer_covers_hand_built_modules_and_is_deterministic() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let c = m.cmp(b, pred::NE, zero, one);
+        let x = m.cmp(b, pred::NE, zero, zero);
+        let y = m.cmp(b, pred::EQ, zero, zero);
+        let same = m.select(b, c, x, x);
+        let yes = m.bool(true);
+        let no = m.bool(false);
+        let literal_flip = m.select(b, c, no, yes);
+        let constant_condition = m.select(b, yes, x, y);
+        let wide = m.select(b, c, zero, one);
+        m.call(b, writes, vec![same, literal_flip, constant_condition, wide]);
+        m.terminate(b, Term::Ret);
+
+        super::super::BOOL_SELECTS_WRITTEN.set(0);
+        let first = m.write();
+        assert_eq!(super::super::BOOL_SELECTS_WRITTEN.get(), 0);
+        let V::Inst(same) = same else { unreachable!() };
+        let V::Inst(constant_condition) = constant_condition else {
+            unreachable!()
+        };
+        let V::Inst(literal_flip) = literal_flip else {
+            unreachable!()
+        };
+        let V::Inst(wide) = wide else { unreachable!() };
+        assert!(m
+            .insts
+            .iter()
+            .all(|inst| !matches!(inst.op, Op::Select(..)) || m.int_bits(inst.ty) != Some(1)));
+        assert!(matches!(m.insts[same as usize].op, Op::Bin(Bin::Or, a, b) if a == x && b == x));
+        assert!(matches!(
+            m.insts[constant_condition as usize].op,
+            Op::Bin(Bin::Or, a, b) if a == x && b == x
+        ));
+        assert!(matches!(
+            m.insts[literal_flip as usize].op,
+            Op::Bin(Bin::Xor, a, b) if a == c && b == yes
+        ));
+        assert!(matches!(m.insts[wide as usize].op, Op::Select(..)));
+        assert_eq!(first, m.write());
+    }
+
+    #[test]
+    fn boolean_select_lowering_preserves_defined_results_with_undef_inputs() {
+        // Evaluate each use independently, as LLVM 3.7 permits for undef.
+        fn eval(m: &Module, v: V, inputs: &[(V, Option<bool>)]) -> Option<bool> {
+            if let Some((_, value)) = inputs.iter().find(|(input, _)| *input == v) {
+                return *value;
+            }
+            if let Some((_, k)) = m.int_k(v) {
+                return Some(k != 0);
+            }
+            let V::Inst(id) = v else { unreachable!() };
+            let Op::Bin(op, a, b) = m.insts[id as usize].op else {
+                unreachable!()
+            };
+            match (op, eval(m, a, inputs), eval(m, b, inputs)) {
+                (Bin::And, Some(false), _) | (Bin::And, _, Some(false)) => Some(false),
+                (Bin::Or, Some(true), _) | (Bin::Or, _, Some(true)) => Some(true),
+                (Bin::Xor, Some(a), Some(b)) => Some(a ^ b),
+                (Bin::And | Bin::Or, Some(a), Some(b)) if a == b => Some(a),
+                (Bin::And | Bin::Or | Bin::Xor, _, _) => None,
+                _ => unreachable!(),
+            }
+        }
+
+        let Kit { mut m, b, .. } = kit();
+        let zero = m.i32(0);
+        let (c, t, f) = (
+            m.cmp(b, pred::NE, zero, zero),
+            m.cmp(b, pred::NE, zero, zero),
+            m.cmp(b, pred::NE, zero, zero),
+        );
+        let result = m.select(b, c, t, f);
+        m.lower_bool_selects(true);
+        let values = [None, Some(false), Some(true)];
+        for cond in values {
+            for yes in values {
+                for no in values {
+                    let want = match cond {
+                        Some(true) => yes,
+                        Some(false) => no,
+                        None if yes == no => yes,
+                        None => None,
+                    };
+                    assert_eq!(
+                        eval(&m, result, &[(c, cond), (t, yes), (f, no)]),
+                        want,
+                        "{cond:?} {yes:?} {no:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

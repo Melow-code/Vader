@@ -558,7 +558,11 @@ fn card(_: &HostShader, _: u32, _: &[[u32; 4]]) -> Option<Vec<Vec<u32>>> {
 
 fn first_wrong(s: &HostShader, list: &[I], threads: u32, ks: &[[u32; 4]]) -> Option<String> {
     let got = card(s, threads, ks)?;
-    ks.iter().zip(&got).find_map(|(k, g)| {
+    wrong_output(list, threads, ks, &got)
+}
+
+fn wrong_output(list: &[I], threads: u32, ks: &[[u32; 4]], got: &[Vec<u32>]) -> Option<String> {
+    ks.iter().zip(got).find_map(|(k, g)| {
         let want = reference(list, threads, k).expect("ends");
         (0..threads as usize).find_map(|t| {
             let at = t * OUT;
