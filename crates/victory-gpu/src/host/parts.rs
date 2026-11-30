@@ -364,6 +364,24 @@ pub(super) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    fn prepare_submission<T>(
+        submitted: &Mutex<u64>,
+        prepare: impl FnOnce() -> T,
+    ) -> (std::sync::MutexGuard<'_, u64>, T) {
+        // The ring's invariant check must not see slots reserved by an unsent submission.
+        let submitted = submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let prepared = prepare();
+        (submitted, prepared)
+    }
+
+    #[test]
+    fn stamp_slots_are_prepared_under_the_submission_lock() {
+        let submitted = Mutex::new(0);
+        let (_guard, ()) = prepare_submission(&submitted, || {
+            assert!(matches!(submitted.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        });
+    }
+
     /// What a list is in these tests: a name.
     fn run(lists: &[&str], mut firsts: Vec<usize>, compare: bool, parts: &[Part]) -> (String, Vec<usize>) {
         let out = among(lists.iter().map(|l| l.to_string()).collect(), &mut firsts, compare, parts, |p| format!("{p:?}"));
@@ -477,7 +495,7 @@ mod tests {
                 // SAFETY: a plain query.
                 ring.read(unsafe { host.fence.GetCompletedValue() }, rig);
                 let flying: std::collections::HashSet<u32> = ring.flying.iter().flat_map(|f| f.1.iter().map(|s| s.1)).collect();
-                assert_eq!(flying.len(), ring.taken as usize, "a stamp given twice");
+                assert_eq!(flying.len(), ring.taken as usize, "reserved slots must match unique in-flight slots");
                 (ring.taken + 304 <= RING).then(|| Submission { rig, stamps: Vec::new() })
             }) else {
                 missed += 1;
@@ -523,9 +541,11 @@ mod tests {
             return;
         };
         for _ in 0..3 {
-            let mut sub = Submission { rig, stamps: Vec::new() };
-            let lists = [Part::Begin, Part::Up, Part::List(1, 0)].map(|p| Some(sub.stamp(p)));
-            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut submitted, (sub, lists)) = prepare_submission(&host.submitted, || {
+                let mut sub = Submission { rig, stamps: Vec::new() };
+                let lists = [Part::Begin, Part::Up, Part::List(1, 0)].map(|p| Some(sub.stamp(p)));
+                (sub, lists)
+            });
             *submitted += 1;
             // SAFETY: closed lists; the fence and event are the host's, under its lock.
             unsafe {
@@ -535,13 +555,14 @@ mod tests {
                 WaitForSingleObject(host.event, INFINITE);
             }
             sub.sent(*submitted);
+            let mut ring = RING_OF.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = ring.as_mut().unwrap();
+            let before = ring.sums.indirect.0;
+            // SAFETY: a plain query.
+            ring.read(unsafe { host.fence.GetCompletedValue() }, rig);
+            assert!(ring.flying.is_empty() && ring.taken == 0);
+            assert!(ring.last > 0 && ring.sums.indirect.0 > before);
         }
-        let mut ring = RING_OF.lock().unwrap_or_else(|e| e.into_inner());
-        let ring = ring.as_mut().unwrap();
-        // SAFETY: a plain query.
-        ring.read(unsafe { host.fence.GetCompletedValue() }, rig);
-        assert!(ring.flying.is_empty() && ring.taken == 0);
-        assert!(ring.last > 0 && ring.sums.indirect.0 >= 3);
     }
 
     /// What a shader's reads cost the card from its own memory and from the
@@ -596,10 +617,12 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
                     list.list.SetComputeRootUnorderedAccessView(2, sum.GetGPUVirtualAddress());
                     list.list.Dispatch(4096, 1, 1);
                     list.close();
-                    let mut sub = Submission { rig, stamps: Vec::new() };
-                    let begin = Some(sub.stamp(Part::Begin));
-                    let lists = [begin, list.list.cast().ok(), Some(sub.stamp(Part::List(1, 0)))];
-                    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mut submitted, (sub, lists)) = prepare_submission(&host.submitted, || {
+                        let mut sub = Submission { rig, stamps: Vec::new() };
+                        let begin = Some(sub.stamp(Part::Begin));
+                        let lists = [begin, list.list.cast().ok(), Some(sub.stamp(Part::List(1, 0)))];
+                        (sub, lists)
+                    });
                     *submitted += 1;
                     host.queue.ExecuteCommandLists(&lists);
                     host.queue.Signal(&host.fence, *submitted).unwrap();
@@ -608,8 +631,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
                     let at = |i: usize| std::ptr::read_volatile((rig.back as *const u64).add(sub.stamps[i].1 as usize));
                     let ms = (at(1) - at(0)) as f64 * 1e3 / rig.frequency as f64;
                     println!("128 MB out of {what} memory: {ms:.2} ms, {:.1} GB/s", 0.134_217_728 / (ms / 1e3));
-                    // (Stamps not told of by `sent`: given back by hand.)
-                    RING_OF.lock().unwrap().as_mut().unwrap().taken -= 2;
+                    sub.sent(*submitted);
+                    let mut ring = RING_OF.lock().unwrap_or_else(|e| e.into_inner());
+                    ring.as_mut().unwrap().read(host.fence.GetCompletedValue(), rig);
                 }
             }
         }
