@@ -2773,12 +2773,17 @@ pub(crate) fn drop_spare_chunks() {
 /// Drops spare scratch chunks kept idle when host memory is pressured (down
 /// to [`SPARE_MOST`] with [`keeps_under_pressure`]).
 fn trim_spare_chunks() {
+    trim_spare(!keeps_under_pressure());
+}
+
+/// [`trim_spare_chunks`]: all of them, or down to [`SPARE_MOST`].
+fn trim_spare(all: bool) {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
         }
-        if !keeps_under_pressure() {
+        if all {
             spare.bytes = 0;
             spare.low = 0;
             std::mem::take(&mut spare.kept)

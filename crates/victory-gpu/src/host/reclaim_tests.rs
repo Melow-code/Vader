@@ -35,3 +35,21 @@ fn a_landed_list_gives_its_scratch_to_the_next() {
     assert_eq!(list.scratch_kept(), SCRATCH_FIRST);
     list.close();
 }
+
+/// A chunk given back at the landing and trimmed at once is not freed before
+/// the bury lag, which it waited out with its list until then.
+#[test]
+fn a_chunk_trimmed_right_after_the_landing_waits_out_the_lag() {
+    let Some(list) = host().and_then(|h| h.new_list().ok()) else {
+        return; // no host GPU
+    };
+    if bury_lag() == 0 || !scratch_pool() || !scratch_at_landing() {
+        return;
+    }
+    let (buffer, ..) = list.scratch_held(64).expect("scratch");
+    list.close();
+    list.release_scratch();
+    assert_eq!(list.scratch_kept(), 0);
+    trim_spare(true);
+    assert!(references(&buffer) > 1, "freed at once");
+}
