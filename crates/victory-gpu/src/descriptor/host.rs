@@ -717,6 +717,10 @@ impl PendingListFlip {
 
 static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
+/// Flips whose list went without being sent: their slots are queued again by
+/// the next pass ([`HostHeap::texture_slots_unsent`]). Most of them had left
+/// the queue with their upload, and nothing else asked for them.
+static UNSENT_FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn take_pending_list_flip(id: u64) -> Option<Flip> {
@@ -734,6 +738,7 @@ fn take_pending_from(pending: &mut Vec<PendingListFlip>, id: u64) -> Option<Flip
     Some(entry.flip)
 }
 
+#[cfg(test)]
 fn remove_pending_list_flip(id: u64) {
     let _ = take_pending_list_flip(id);
 }
@@ -3786,7 +3791,13 @@ impl HostHeap {
         }
         impl Drop for PendingGuard {
             fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
+                // (Still there: the list is never sent.)
+                if let Some(flip) = take_pending_list_flip(self.0) {
+                    let mut unsent = UNSENT_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+                    if unsent.len() < 1 << 16 {
+                        unsent.push(flip);
+                    }
+                }
             }
         }
         let guard = PendingGuard(id);
@@ -3906,9 +3917,30 @@ impl HostHeap {
         published
     }
 
+    /// Queues the slots again whose flip went with a list that was never sent.
+    fn texture_slots_unsent(&self) {
+        let own = std::ptr::from_ref(self) as usize;
+        let mine: Vec<Flip> = {
+            let mut unsent = UNSENT_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            if unsent.is_empty() {
+                return;
+            }
+            let (mine, others) = unsent.drain(..).partition(|f| f.heap == own);
+            *unsent = others;
+            mine
+        };
+        for f in mine {
+            if f.key != 0 && record_key(f.handle) == f.key && self.made.get(f.index) != Some(f.key) {
+                LATE[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.texture_slot_read_again(f.index);
+            }
+        }
+    }
+
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
+        self.texture_slots_unsent();
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
         let ready: Vec<Flip> = {
