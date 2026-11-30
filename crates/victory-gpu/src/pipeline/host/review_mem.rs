@@ -31,9 +31,10 @@ fn compiled(src: &str, profile: &str) -> Option<Vec<u8>> {
 fn translated(stage: victory_shader::HwStage, dxil: Vec<u8>) -> Translated {
     Translated {
         mesh_requires_link: false,
+        dxil: dxil.into(),
         host: victory_shader::emit::HostShader {
             stage,
-            dxil,
+            dxil: vec![],
             user_data: vec![],
             samplers: vec![],
             static_samplers: vec![],
@@ -56,7 +57,7 @@ fn program(stage: &'static str, dxil: Vec<u8>, as_: victory_shader::HwStage) -> 
     Arc::new(Shader {
         stage,
         hash: "0123456789abcdef".into(),
-        container: vec![1, 2, 3],
+        container: vec![1, 2, 3].into(),
         late: OnceLock::new(),
         is_late: false,
         ambient: None,
@@ -71,7 +72,7 @@ fn program(stage: &'static str, dxil: Vec<u8>, as_: victory_shader::HwStage) -> 
 fn pixel_of(shaders: &[Arc<Shader>], g: &GraphicsState) -> (bool, bool, Vec<u8>) {
     let p = HostPipeline::new(shaders, Some(g)).expect("a pipeline");
     let ps = &p.stages[1].shader;
-    (ps.masked, ps.is_late, p.stages[1].translated().host.dxil.clone())
+    (ps.masked, ps.is_late, p.stages[1].translated().dxil.to_vec())
 }
 
 #[test]

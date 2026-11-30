@@ -4092,6 +4092,12 @@ impl HostHeap {
             .collect()
     }
 
+    /// The lock slot `index` is made under.
+    #[cfg(test)]
+    pub(crate) fn test_hold_slot(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
+        self.made.lock(index)
+    }
+
     /// Title slot `index`, parked (`crate::feedback`), was found read by a
     /// shader: queued as a title write now is.
     pub(crate) fn texture_slot_read_again(&self, index: u32) {

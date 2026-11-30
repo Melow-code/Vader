@@ -415,6 +415,112 @@ fn what_is_streamed_in_before_the_old_copy_goes_is_shown_unread() {
     assert!(ok, "{text}");
 }
 
+/// A thread that makes a slot holds that slot's lock and takes the textures'
+/// table's (a view of a placed texture not seen before): eviction of what the
+/// slot shows takes the two apart, or both wait for good.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn order_child() {
+    if !here() {
+        return;
+    }
+    let mut rig = Rig { heaps: Vec::new(), read: vec![1], bake: false };
+    let h = rig.heap();
+    let (a, b) = (Texture::new(1), Texture::new(2));
+    rig.write(h, 1, &a, 0);
+    rig.write(h, 2, &b, 0);
+    rig.until("the first uploads", 400, || rig.shows(h, 1) && rig.shows(h, 2));
+    rig.idle();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if finished.recv_timeout(std::time::Duration::from_secs(20)).is_err() {
+            eprintln!("REVIEW: eviction and the making of a slot wait for each other");
+            std::process::exit(3);
+        }
+    });
+    let fresh = Texture::new(3);
+    let at = fresh.at as u64;
+    let held = descriptor::heap(h).host().unwrap().test_hold_slot(2);
+    std::thread::scope(|s| {
+        let evicting = s.spawn(|| slot_evict(Some([100 << 30, 99 << 30, 0, 0]), 1000, 2, 0));
+        // It is at the slot's lock by then.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!evicting.is_finished(), "the slot's lock is held");
+        assert!(texture_at(at, &TEXTURE).is_some());
+        drop(held);
+        assert_eq!(evicting.join().unwrap().0, 1);
+    });
+    assert!(a.has_copy() && !b.has_copy());
+    done.send(()).unwrap();
+    alive();
+}
+
+#[test]
+fn eviction_holds_no_table_at_a_slots_lock() {
+    let (ok, text) = child("resource::review_mem::order_child", &SWITCHES);
+    assert!(ok, "{text}");
+}
+
+/// With a bound of 1 MiB on the staging of textures nobody waits for: the
+/// staging of textures draws read through a table all the time does not count
+/// (it never goes, and the pass would stop for the run), and what the pass has
+/// no staging for yet is not made at all.
+#[test]
+#[ignore = "run by its parent, in a process of its own"]
+fn staging_child() {
+    if !here() {
+        return;
+    }
+    const MANY: usize = 31;
+    let mut rig = Rig { heaps: Vec::new(), read: vec![1], bake: false };
+    let h = rig.heap();
+    let host = crate::host::host().unwrap();
+    let tabled: Vec<Texture> = (0..16).map(Texture::new).collect();
+    let draws = || {
+        let list = host.new_list().unwrap();
+        for t in &tabled {
+            let copy = host_copy(t.this()).unwrap();
+            crate::texture::upload(&list, t.this(), &copy.texture);
+        }
+        list.close();
+        host.execute(&[&list]);
+    };
+    draws();
+    let live = crate::texture::live_staging_bytes();
+    assert!(live > 1 << 20, "{live}");
+    let many: Vec<Texture> = (0..MANY).map(|i| Texture::new(100 + i)).collect();
+    for (i, t) in many.iter().enumerate() {
+        rig.write(h, i as u32 + 1, t, 0);
+    }
+    let shown = || (0..MANY).filter(|&i| rig.shows(h, i as u32 + 1)).count();
+    let (mut first, mut frames) = (0, 0);
+    for _ in 0..400 {
+        draws();
+        rig.frame();
+        frames += 1;
+        let made = many.iter().filter(|t| t.has_copy()).count();
+        if first == 0 {
+            first = made;
+        }
+        if shown() == MANY {
+            break;
+        }
+    }
+    eprintln!("REVIEW {live} bytes read through tables; {first} made in the first frame, {} of {MANY} shown after {frames} frames", shown());
+    assert!((1..MANY / 2 + 1).contains(&first), "{first}");
+    assert_eq!(shown(), MANY);
+    assert!(many.iter().all(Texture::on_the_card));
+    alive();
+}
+
+#[test]
+fn staging_of_tables_stops_no_picked_texture() {
+    let mut set = SWITCHES.to_vec();
+    set.extend([("VICTORY_STAGING_MOST_MB", "1"), ("VICTORY_TEXTURE_POOL", "0")]);
+    let (ok, text) = child("resource::review_mem::staging_child", &set);
+    assert!(ok, "{text}");
+}
+
 /// A parked slot written again is looked at as one uploaded is: the looks
 /// grow apart and end, they do not start over at each one.
 #[test]

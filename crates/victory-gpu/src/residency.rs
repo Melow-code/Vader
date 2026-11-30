@@ -8,16 +8,28 @@ const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn memory_status() -> Option<MEMORYSTATUSEX> {
+/// The PC's memory as Windows has it.
+pub(crate) fn real_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// The PC's memory as the profile has it: this PC's, or a smaller one's it
+/// stands in for ([`crate::memprofile`]), with the room `VICTORY_HOST_ROOM_MB`
+/// leaves.
+pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
+    let mut status = real_status()?;
+    status.ullAvailPhys = crate::memprofile::free_ram(status.ullAvailPhys).min(room_cap());
+    status.ullTotalPhys = crate::memprofile::total_ram();
+    Some(status)
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -51,8 +63,14 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+fn sample_physical(now: u64) -> u64 {
+    sample_commit(now);
+    AVAILABLE_PHYSICAL.load(Ordering::Relaxed)
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -90,9 +108,27 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
+/// Whether the pass over textures nobody waits for may make the next one:
+/// asked before anything of it is made. (Asked as its staging was, the host
+/// copy stood already, holding whatever lay in its place before, and the
+/// slots of a texture object show a copy as soon as it stands.) By the
+/// staging the pass has in the air alone, so that it goes on once that is up.
+pub(crate) fn staging_left() -> bool {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    let most = *MOST.get_or_init(|| crate::memprofile::number_or("VICTORY_STAGING_MOST_MB", crate::memprofile::keeps().staging_most_mb).max(1)) * MIB;
+    staging_under(crate::texture::picked_staging_bytes(), most, crate::memwatch::now() == crate::memwatch::State::Edge)
+}
+
+/// Whether textures nobody waits for may have more staging than the `live`
+/// bytes there are: up to `most`, and to 64 MiB of it with the PC at its
+/// `edge` (so that they go on, a few at a time, as staging comes free).
+fn staging_under(live: u64, most: u64, edge: bool) -> bool {
+    live < if edge { most.min(64 * MIB) } else { most }
+}
+
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| (1..=32 * GIB).contains(&crate::memprofile::total_ram()))
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -209,6 +245,14 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// Physical memory under which uploads nobody waits for are rationed
+/// ([`crate::memprofile::Keeps::physical_floor_mb`]): the PC pages then, and
+/// what is uploaded faster than it is drawn makes it page more.
+pub(crate) fn physical_short() -> bool {
+    let floor = crate::memprofile::keeps().physical_floor_mb << 20;
+    sample_physical(crate::host::coarse_ms()) < floor
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
 pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
@@ -238,6 +282,13 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    #[test]
+    fn staging_of_textures_nobody_waits_for_is_bounded_and_never_shut() {
+        let most = 384 * MIB;
+        assert!(staging_under(0, most, true) && staging_under(63 * MIB, most, true) && staging_under(383 * MIB, most, false));
+        assert!(!staging_under(64 * MIB, most, true) && !staging_under(384 * MIB, most, false));
     }
 
     #[test]

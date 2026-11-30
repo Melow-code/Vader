@@ -24,6 +24,7 @@ mod ambient;
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+mod cold;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -105,6 +106,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+pub mod memprofile;
+pub mod memwatch;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -112,6 +115,7 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+pub mod targets_book;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;

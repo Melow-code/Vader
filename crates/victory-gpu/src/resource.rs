@@ -2111,11 +2111,65 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
             let line = room_line(budget).saturating_sub(face_headroom_bytes());
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < line
+            let credited = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept()
+                < line;
+            // The card's memory in use as the system counts it, with what
+            // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
+            // `=0` as before). Ported from readmet3xt-lab/foxhound commit
+            // 4349ab56 (GPL-3.0-or-later). The room above takes that free space
+            // for room, which it is only for a texture that fits a hole: when
+            // fragmented holes let `used - free_in_blocks` stay below `line`
+            // even though process usage is within 256 MiB of `budget` (or over
+            // it), new heap allocations push card memory into system RAM and
+            // risk TDRs.
+            if real_budget_blocks(credited, budget, used) {
+                let n = ROOM_REAL[0].fetch_add(1, Relaxed) + 1;
+                let on = crate::toggled!("VICTORY_ROOM_REAL");
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                return room_allowed(credited, budget, used, on);
+            }
+            credited
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// How near its budget the card's memory in use may come before
+/// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
+#[cfg(any(windows, test))]
+const REAL_MARGIN: u64 = 256 << 20;
+
+/// Since the start: askings of [`room`] that found room by the free space in
+/// texture blocks alone, with the card's memory in use at its budget.
+#[cfg(windows)]
+static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 1];
+
+/// Whether `credited` found room only by subtracting fragmented free space in
+/// texture blocks while process VRAM usage is within [`REAL_MARGIN`] of
+/// `budget` (inclusive) or over it.
+///
+/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+#[cfg(any(windows, test))]
+fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
+    credited && used >= budget.saturating_sub(REAL_MARGIN)
+}
+
+/// Applies the `VICTORY_ROOM_REAL` guard decision when `guard_on` is enabled.
+#[cfg(any(windows, test))]
+fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool {
+    credited && !(guard_on && real_budget_blocks(credited, budget, used))
 }
 
 /// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512), the bounded
@@ -2334,8 +2388,10 @@ pub(crate) fn first_upload_reasons() -> [u64; 6] {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (0: none; unset, what the
+/// targets of an earlier run like this one held, else 3,072 or the memory
+/// profile's share of the card, `crate::targets_book`) less what such copies
+/// hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -2363,13 +2419,21 @@ pub(crate) fn first_upload_reasons() -> [u64; 6] {
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static MOST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let (most, world) = match asked {
+        Some(most) => (most, most / 4),
+        None => crate::targets_book::kept_for(
+            crate::targets_book::known(),
+            crate::memprofile::card_bytes(),
+            crate::memprofile::keeps().targets_percent,
+        ),
+    };
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -2384,8 +2448,7 @@ pub(crate) fn targets_room_kept() -> u64 {
         .saturating_add(crate::alias_rt::allocated_bytes());
     // The most the targets have held this run: what the room is sized by
     // (`targets_kept_from_peak`) if asked.
-    static PEAK: AtomicU64 = AtomicU64::new(0);
-    let peak = PEAK.fetch_max(targets, Relaxed).max(targets);
+    let peak = TARGETS_PEAK[0].fetch_max(targets, Relaxed).max(targets);
     // The targets' bytes at their last change of 64 MiB or more, and when
     // they last grew by that much.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2394,9 +2457,26 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
+    TARGETS_PEAK[1].store(since, Relaxed);
     static RULE: std::sync::OnceLock<TargetsRule> = std::sync::OnceLock::new();
     let rule = *RULE.get_or_init(|| TargetsRule::asked(|name| std::env::var(name).ok()));
+    if rule == TargetsRule::Quarter {
+        return targets_kept_from(most, world, targets, now.saturating_sub(since), settle);
+    }
     rule.kept(most, targets, peak, now.saturating_sub(since), settle)
+}
+
+/// The most the targets have held this run, as [`targets_room_kept`] saw
+/// them, and when they last grew by 64 MiB.
+#[cfg(windows)]
+static TARGETS_PEAK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The most the targets have held this run, and how long they have stood
+/// still, in milliseconds.
+#[cfg(windows)]
+pub(crate) fn targets_peak() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (TARGETS_PEAK[0].load(Relaxed), crate::host::now_ms().saturating_sub(TARGETS_PEAK[1].load(Relaxed)))
 }
 
 /// When [`targets_room_kept`] gives the targets' reserve back.
@@ -2553,7 +2633,15 @@ pub(crate) fn places_open(memory: Option<[u64; 4]>) -> bool {
     let Some([budget, used, ..]) = memory else { return false };
     let weighed =
         used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    places_below(budget, weighed, room_line(budget))
+    let credited = weighed < room_line(budget).saturating_sub(face_headroom_bytes());
+    places_below(budget, weighed, room_line(budget)) && places_worth(crate::pool::places::worth(), credited, budget, used)
+}
+
+/// Whether the holes are `worth` looking into, or the `credited` room is all
+/// in them: refused by [`real_budget_blocks`] alone, a texture has no other way.
+#[cfg(any(windows, test))]
+fn places_worth(worth: bool, credited: bool, budget: u64, used: u64) -> bool {
+    worth || real_budget_blocks(credited, budget, used)
 }
 
 #[cfg(any(windows, test))]
@@ -3261,7 +3349,8 @@ const FAST_BACK_MS: u64 = 2_000;
 #[cfg(windows)]
 const PROTECT_MS: u64 = 60_000;
 
-/// `VICTORY_SLOT_EVICT=1` (off by default): under pressure, idle host
+/// `VICTORY_SLOT_EVICT` (1 or 0; else as the memory profile says: on with a
+/// card of under 9 GiB): under pressure, idle host
 /// copies of textures the title fills are let go although title slots a
 /// draw reads through a table show them. Two lines: eviction starts above
 /// `VICTORY_SLOT_EVICT_PERCENT` of the card's budget (85, 50 to 97) and
@@ -3274,7 +3363,7 @@ fn slot_evict_settings() -> Option<(u64, u64, u64)> {
     static S: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        (std::env::var("VICTORY_SLOT_EVICT").is_ok_and(|v| v == "1")).then(|| {
+        crate::memprofile::on_or("VICTORY_SLOT_EVICT", crate::memprofile::keeps().slot_evict).then(|| {
             let high = num("VICTORY_SLOT_EVICT_PERCENT").unwrap_or(85).clamp(50, 97);
             let low = num("VICTORY_SLOT_EVICT_LOW_PERCENT").unwrap_or(high.saturating_sub(10)).clamp(40, high - 1);
             (high, low, num("VICTORY_SLOT_EVICT_MB").unwrap_or(256).clamp(16, 2048) << 20)
@@ -3355,6 +3444,50 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
     out
 }
 
+/// [`oldest_covering`], of the oldest that cover four times `need`, those
+/// whose going leaves the least in their block (`blocks`: each copy's, if it
+/// lies in one; `held`: the bytes in each block). A block with nothing in it
+/// any more is memory the card has back; holes all over the blocks are not.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sparsest_covering(
+    copies: Vec<(usize, u64, u64)>,
+    blocks: &std::collections::HashMap<usize, usize>,
+    held: &[u64],
+    need: u64,
+) -> Vec<usize> {
+    let bytes_of: std::collections::HashMap<usize, u64> = copies.iter().map(|&(at, _, bytes)| (at, bytes)).collect();
+    let mut left: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let old = oldest_covering(copies.clone(), need.saturating_mul(4));
+    for at in &old {
+        if let Some(&block) = blocks.get(at) {
+            let left = left.entry(block).or_insert_with(|| held.get(block).copied().unwrap_or(0));
+            *left = left.saturating_sub(bytes_of[at]);
+        }
+    }
+    let used: std::collections::HashMap<usize, u64> = copies.iter().map(|&(at, used, _)| (at, used)).collect();
+    let mut old: Vec<(u64, usize, u64, usize)> = old
+        .into_iter()
+        .map(|at| match blocks.get(&at) {
+            Some(block) => (left[block], block + 1, used[&at], at),
+            // (An allocation of its own is all the card's again, by itself.)
+            None => (0, 0, used[&at], at),
+        })
+        .collect();
+    old.sort_unstable();
+    let mut sum = 0u64;
+    let mut out: Vec<usize> = old
+        .into_iter()
+        .take_while(|&(.., at)| {
+            let more = sum < need;
+            sum += bytes_of[&at];
+            more
+        })
+        .map(|(.., at)| at)
+        .collect();
+    out.sort_unstable();
+    out
+}
+
 /// With [`slot_evict_settings`], under pressure: lets go of idle host
 /// copies of textures the title fills that only title slots hold, the ones
 /// a draw reads through a table (`crate::descriptor::evictable_slots`).
@@ -3379,7 +3512,13 @@ fn oldest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> 
 ///
 /// shortcut: as the sweep's, a thread that took a view of the copy and has
 /// not yet recorded its use is protected by the idle time alone.
-/// Called by the sweep with the table of textures let go; holds it itself.
+///
+/// Called by the sweep with the table of textures let go; holds it itself,
+/// but not while it takes the locks of slots: a thread making a slot
+/// ([`crate::descriptor::host`]'s `mirror`) holds that slot's and takes the
+/// table's when the view names a placed texture not seen before. (The two in
+/// turn: after Eduardo Oliveira's fix in VIctory-NVIDIA, 739f8339.) So a
+/// texture is looked for in the table again before it is touched.
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3440,9 +3579,11 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    // Held to the end: a texture leaves the table before it is freed, under
-    // this lock (`Drop for Resource`).
+    // A texture leaves the table before it is freed, under this lock (`Drop
+    // for Resource`).
     let all = textures();
+    let tight = crate::pool::tight() && need != u64::MAX;
+    let mut blocks = std::collections::HashMap::new();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
     // Last asked for the marks' whole idle time ago: one made since may not
@@ -3467,12 +3608,16 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             && std::sync::Arc::strong_count(host) == 1
         {
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
+            if tight && let Some(block) = crate::pool::block_of(&host.texture) {
+                blocks.insert(at, block);
+            }
             if marked.is_some() && crate::host::long_ago(stamp, crate::feedback::idle_ms(), frames) {
                 old.insert(at);
             }
             raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
         }
     }
+    drop(all);
     if copies.is_empty() {
         return (0, 0);
     }
@@ -3495,15 +3640,19 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
-        // SAFETY: as above (the table is held).
-        let r = unsafe { &*(at as *const Resource) };
+    let chosen =
+        if tight { sparsest_covering(copies, &blocks, &crate::pool::blocks_held(), need) } else { oldest_covering(copies, need) };
+    for at in chosen {
         let reset = crate::descriptor::evict_slots(at, &slots[&at]);
         SLOT_EVICT[2].fetch_add(reset, Relaxed);
         // (Its slots the queue comes to are parked too, while its memory
         // holds what it does now.)
         let unread = slots[&at].iter().any(|s| s.2);
-        let gone = {
+        let all = textures();
+        let there = all.contains(&at);
+        let gone = there.then(|| {
+            // SAFETY: in the table, which is held.
+            let r = unsafe { &*(at as *const Resource) };
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, frames) && std::sync::Arc::strong_count(host) == 1
@@ -3523,14 +3672,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                     *r.host.unread_evicted.lock().unwrap_or_else(|e| e.into_inner()) =
                         uploaded.map(|(first, print)| crate::feedback_marks::LetGo { frame, first, print });
                 }
+                r.host.gone.store(true, Relaxed);
                 gone
             } else {
                 None
             }
-        };
-        match gone {
+        });
+        drop(all);
+        match gone.flatten() {
             Some((host, _)) => {
-                r.host.gone.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 SLOT_EVICT[0].fetch_add(1, Relaxed);
@@ -3540,14 +3690,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
                 crate::host::retire(host);
             }
             None => {
-                // Used meanwhile: its slots are made again before the next
+                // Used meanwhile (or freed: what its slots' records name now
+                // is made): its slots are made again before the next
                 // submission.
                 SLOT_EVICT[6].fetch_add(1, Relaxed);
                 crate::descriptor::texture_made(at);
             }
         }
     }
-    drop(all);
     if n > 0 {
         crate::host::trail(|| format!("sweep: {n} host copies let go with their slots under pressure ({} KiB)", bytes >> 10));
     }
@@ -5056,6 +5206,25 @@ mod tests {
         assert_eq!(oldest_covering(copies.clone(), 10), vec![0x100]);
         assert_eq!(oldest_covering(copies.clone(), 0), Vec::<usize>::new());
         assert_eq!(oldest_covering(copies, 1000), vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    /// Of the oldest, those go whose block has the least left; never a copy
+    /// younger than the oldest that cover four times the need.
+    #[test]
+    fn copies_in_the_emptiest_blocks_go_first() {
+        // (Address, last use, bytes.) Block 0 is full of others, block 1 holds
+        // these two alone, block 2 a little more.
+        let copies = vec![(1, 10, 8), (2, 11, 8), (3, 12, 8), (4, 13, 8), (5, 14, 8), (6, 99, 8)];
+        let blocks = [(1, 0), (2, 1), (3, 0), (4, 1), (5, 2), (6, 3)].into();
+        let held = [60, 16, 20, 8];
+        assert_eq!(sparsest_covering(copies.clone(), &blocks, &held, 9), vec![2, 4]);
+        // The youngest, alone in its block, is not among the oldest 32 bytes.
+        assert_eq!(sparsest_covering(copies.clone(), &blocks, &held, 8), vec![2]);
+        // All of them, and an allocation of its own first.
+        assert_eq!(sparsest_covering(copies.clone(), &blocks, &held, 1000).len(), 6);
+        let own = std::collections::HashMap::from([(1, 0), (2, 1), (4, 1), (5, 2)]);
+        assert_eq!(sparsest_covering(copies.clone(), &own, &held, 8), vec![3]);
+        assert_eq!(sparsest_covering(copies, &own, &held, 0), Vec::<usize>::new());
     }
 
     /// A slot's table stamp is the frame plus one in 31 bits: "seen since
@@ -7249,6 +7418,46 @@ float4 lit() : SV_Target { return 1.0; }
         resource_release(newer);
         resource_release(older);
         assert!(TARGET_TEXTURES[1].load(Relaxed) >= released + 2);
+    }
+
+    /// A card of 24 GB at its budget with 950 MB in holes, under the line of
+    /// 1,024 from where holes are looked into: what the real budget refuses
+    /// alone goes there.
+    #[test]
+    fn what_the_real_budget_refuses_has_the_holes_left() {
+        const MIB: u64 = 1 << 20;
+        let (budget, used) = (23_000 * MIB, 22_800 * MIB);
+        assert!(!super::room_allowed(true, budget, used, true));
+        assert!(super::places_worth(false, true, budget, used));
+        assert!(!super::places_worth(false, false, budget, used));
+        assert!(!super::places_worth(false, true, budget, budget - 2_000 * MIB));
+        assert!(super::places_worth(true, false, budget, used));
+    }
+
+    #[test]
+    fn real_budget_blocks_near_or_over_vram_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11_013 * MIB;
+        let just_under = budget - super::REAL_MARGIN - 1;
+        let at_margin = budget - super::REAL_MARGIN;
+        // Normal headroom (> 256 MiB below budget): allowed whether guard is on or off.
+        assert!(!super::real_budget_blocks(true, budget, just_under));
+        assert!(!super::real_budget_blocks(true, budget, 9_500 * MIB));
+        assert!(super::room_allowed(true, budget, just_under, true));
+        assert!(super::room_allowed(true, budget, just_under, false));
+        // Inclusive 256 MiB boundary and over-budget: blocked when enabled, allowed with =0.
+        assert!(super::real_budget_blocks(true, budget, at_margin));
+        assert!(!super::room_allowed(true, budget, at_margin, true));
+        assert!(super::room_allowed(true, budget, at_margin, false));
+        assert!(super::real_budget_blocks(true, budget, 11_350 * MIB));
+        assert!(!super::room_allowed(true, budget, 11_350 * MIB, true));
+        assert!(super::room_allowed(true, budget, 11_350 * MIB, false));
+        // Already refused by `credited == false`: refused regardless of `VICTORY_ROOM_REAL`.
+        assert!(!super::real_budget_blocks(false, budget, 11_350 * MIB));
+        assert!(!super::room_allowed(false, budget, 11_350 * MIB, false));
+        // Extreme u64::MAX and 0 boundaries must not overflow or underflow.
+        assert!(super::real_budget_blocks(true, u64::MAX, u64::MAX - 1));
+        assert!(super::real_budget_blocks(true, 0, 0));
     }
 }
 
