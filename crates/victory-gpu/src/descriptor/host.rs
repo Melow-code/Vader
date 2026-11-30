@@ -8351,6 +8351,38 @@ mod tests {
         assert_eq!(served(), [0u32; 0], "another record");
     }
 
+    /// A flip a bake holds while its list goes is no list's any more when it is
+    /// given back: its slot is queued again.
+    #[test]
+    fn a_flip_given_back_after_its_list_went_is_queued_again() {
+        let (Some(host), Some(heap)) = (host(), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5], desc[11]) = (98, 4, 5768, 1, 0x7fe9);
+        let mut record = Box::new([0u64; 4]);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        super::super::record(record.as_mut_ptr() as u64, view);
+        let handle = record.as_ptr() as u64;
+        let hold = || {
+            let list = host.new_list().unwrap();
+            heap.texture_slot_flip(&list, 1, handle);
+            (list, heap.take_pending_list_flips().pop().expect("a flip"))
+        };
+        // Given back in time: the list's still.
+        let (list, item) = hold();
+        heap.restore_pending_list_flip(item);
+        assert!(heap.texture_slot_flips(1, handle));
+        let item = heap.take_pending_list_flips().pop().unwrap();
+        list.close();
+        drop(list);
+        heap.restore_pending_list_flip(item);
+        assert!(!heap.texture_slot_flips(1, handle), "nothing would ever show it");
+        assert!(!heap.needs_gpu_settle_for_bake());
+        heap.texture_slots_flip();
+        assert_eq!(heap.texture_slots_due(u64::MAX, 8).0.into_iter().map(|d| d.0).collect::<Vec<_>>(), [1]);
+    }
+
     /// A slot whose texture waits for room shows no other texture of that
     /// description meanwhile, unless that is the same one moved.
     #[test]
