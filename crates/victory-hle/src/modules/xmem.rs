@@ -1755,7 +1755,7 @@ fn alias_runs() -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     if victory_gpu::pagecount::on() {
-        count_pages();
+        say_page_counts();
         victory_gpu::pagecount::copied(ranges);
     }
     lift_thread();
@@ -1799,7 +1799,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 
 /// Says how the title's pages lie each ten seconds (`VICTORY_PAGE_COUNT=1`,
 /// `victory_gpu::pagecount`), from a thread of its own.
-fn count_pages() {
+fn say_page_counts() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let started = std::thread::Builder::new().name("victory-page-count".into()).spawn(|| {
