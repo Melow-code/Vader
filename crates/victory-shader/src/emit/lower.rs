@@ -640,13 +640,16 @@ fn reordered(bools: &crate::structure::Bools, b: Bool, budget: &mut u64) -> Opti
     let given = super::reorder::BUDGET.min(*budget);
     let mut left = given;
     let nodes = super::reorder::smaller(&nodes, most_in_condition(), &mut left);
-    *budget -= given - left;
     #[cfg(test)]
     REORDERED.set({
         let (n, a, b) = REORDERED.get();
         (n + 1, a.max(was), b.max(nodes.len()))
     });
-    (nodes.len() - 2 <= most_in_condition()).then_some(Reordered { atoms, nodes })
+    if nodes.len() - 2 > most_in_condition() {
+        *budget -= given - left;
+        return None;
+    }
+    Some(Reordered { atoms, nodes })
 }
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar

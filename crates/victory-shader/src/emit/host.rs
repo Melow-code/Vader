@@ -1730,6 +1730,8 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            // (A removed device completes every fence: a hang is not a short run.)
+            dev.GetDeviceRemovedReason().map_err(|e| format!("device removed: {}", err(e)))?;
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1759,7 +1761,8 @@ impl Host {
             let [before, behind] = *p.cast::<[u64; 2]>();
             ticks.Unmap(0, None);
             let a_second = queue.GetTimestampFrequency().map_err(err)?.max(1);
-            let took = std::time::Duration::from_secs_f64(behind.saturating_sub(before) as f64 / a_second as f64);
+            let ticks = behind.checked_sub(before).filter(|_| before != 0).ok_or("no times from the card")?;
+            let took = std::time::Duration::from_secs_f64(ticks as f64 / a_second as f64);
             Ok((out, took))
         }
     }
