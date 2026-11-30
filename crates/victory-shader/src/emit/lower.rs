@@ -350,6 +350,8 @@ struct Lower<'a> {
     /// Large conditions in another order ([`super::reorder`]): their tests and
     /// diagram, or that they are too large.
     reordered: HashMap<Bool, Option<Rc<Reordered>>>,
+    /// What may still be looked at for more of them ([`super::reorder::BUDGET_IN_ALL`]).
+    sift_budget: u64,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -622,7 +624,7 @@ struct Reordered {
 
 /// `b` in another order, if it has at most [`REORDER_MOST`] nodes; `None` too if
 /// it is too large in that order still.
-fn reordered(bools: &crate::structure::Bools, b: Bool) -> Option<Reordered> {
+fn reordered(bools: &crate::structure::Bools, b: Bool, budget: &mut u64) -> Option<Reordered> {
     let parts = bools.parts(b, REORDER_MOST)?;
     let atoms = bools.support(b);
     let places: HashMap<Atom, u32> = atoms.iter().enumerate().map(|(i, &a)| (a, i as u32)).collect();
@@ -635,7 +637,10 @@ fn reordered(bools: &crate::structure::Bools, b: Bool) -> Option<Reordered> {
     }
     #[cfg(test)]
     let was = nodes.len();
-    let nodes = super::reorder::smaller(&nodes);
+    let given = super::reorder::BUDGET.min(*budget);
+    let mut left = given;
+    let nodes = super::reorder::smaller(&nodes, most_in_condition(), &mut left);
+    *budget -= given - left;
     #[cfg(test)]
     REORDERED.set({
         let (n, a, b) = REORDERED.get();
@@ -2645,6 +2650,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             reordered: HashMap::new(),
+            sift_budget: super::reorder::BUDGET_IN_ALL,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -5526,7 +5532,7 @@ impl<'a> Lower<'a> {
             return self.boolean_part(b, at);
         }
         if !self.reordered.contains_key(&b) {
-            let found = reordered(&self.x.st.bools, b).map(Rc::new);
+            let found = reordered(&self.x.st.bools, b, &mut self.sift_budget).map(Rc::new);
             self.reordered.insert(b, found);
         }
         let found = self.reordered.get(&b).cloned().flatten();

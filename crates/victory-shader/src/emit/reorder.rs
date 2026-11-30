@@ -3,16 +3,27 @@
 //! `structure` keeps conditions as decision diagrams over tests in the order
 //! the program makes them, and the lowering makes one instruction of a node.
 //! How many nodes a condition has hangs on that order: `a1 & b1 | a2 & b2 | ..`
-//! of eight pairs has 65,919 of them with all `a`s first and 16 with each `a`
-//! beside its `b`. A condition that came out large is put in a better order
+//! of eight pairs has 510 of them with all `a`s first and 16 with each `a` beside its `b`,
+//! and the 65,919 of a program that ANDs and ORs eight such into EXEC come to
+//! some thirty. A condition that came out large is put in a better order
 //! by sifting (Rudell 1993): each test is moved through the order, by swaps
 //! of neighbours, and left where the diagram is smallest.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+use crate::structure::Fx;
 
 /// The constants, as nodes.
 pub(super) const FALSE: u32 = 0;
 pub(super) const TRUE: u32 = 1;
+
+/// How many nodes are looked at for one large condition (1 to 2 s of it; eight
+/// pairs in a program, 65,919 nodes, take 5 million).
+pub(super) const BUDGET: u64 = 1 << 23;
+
+/// And for all of one lowering.
+pub(super) const BUDGET_IN_ALL: u64 = 4 * BUDGET;
 
 /// Not a test: the constants, and nodes given back.
 const NONE: u32 = u32::MAX;
@@ -29,7 +40,7 @@ struct Node {
 /// A diagram being sifted.
 struct Diagram {
     nodes: Vec<Node>,
-    unique: HashMap<(u32, u32, u32), u32>,
+    unique: HashMap<(u32, u32, u32), u32, BuildHasherDefault<Fx>>,
     free: Vec<u32>,
     /// Nodes by test (some given back or another test's by now).
     of: Vec<Vec<u32>>,
@@ -37,6 +48,8 @@ struct Diagram {
     order: Vec<u32>,
     root: u32,
     live: usize,
+    /// Nodes that may still be looked at.
+    budget: u64,
 }
 
 impl Diagram {
@@ -48,6 +61,7 @@ impl Diagram {
     fn unnamed(&mut self, n: u32) {
         let mut line = vec![n];
         while let Some(n) = line.pop() {
+            self.budget = self.budget.saturating_sub(1);
             let node = &mut self.nodes[n as usize];
             node.refs -= 1;
             if node.refs > 0 || node.var == NONE {
@@ -64,6 +78,7 @@ impl Diagram {
 
     /// The node of that content, with a name more.
     fn make(&mut self, var: u32, lo: u32, hi: u32) -> u32 {
+        self.budget = self.budget.saturating_sub(1);
         if lo == hi {
             self.named(lo);
             return lo;
@@ -102,6 +117,7 @@ impl Diagram {
         let (x, y) = (self.order[at], self.order[at + 1]);
         self.order.swap(at, at + 1);
         for n in std::mem::take(&mut self.of[x as usize]) {
+            self.budget = self.budget.saturating_sub(1);
             let Node { var, lo, hi, .. } = self.nodes[n as usize];
             if var != x {
                 continue;
@@ -123,22 +139,27 @@ impl Diagram {
         }
     }
 
-    /// Each test to the place where the diagram is smallest.
+    /// Each test to the place where the diagram is smallest, as long as there
+    /// is budget for looking (a test on its way is brought to the best place
+    /// found, which costs at most what the way there did).
     fn sift(&mut self) {
         for var in 0..self.order.len() as u32 {
+            if self.budget == 0 {
+                return;
+            }
             let last = self.order.len() - 1;
             let mut at = self.order.iter().position(|&v| v == var).unwrap_or(0);
             let (mut best, mut best_at) = (self.live, at);
             // (Not on through orders far worse than the best.)
             let most = 2 * best + 16;
-            while at < last && self.live <= most {
+            while at < last && self.live <= most && self.budget > 0 {
                 self.swap(at);
                 at += 1;
                 if self.live < best {
                     (best, best_at) = (self.live, at);
                 }
             }
-            while at > 0 && (at > best_at || self.live <= most) {
+            while at > 0 && (at > best_at || self.live <= most && self.budget > 0) {
                 at -= 1;
                 self.swap(at);
                 if self.live < best {
@@ -157,17 +178,24 @@ impl Diagram {
 /// constants, each behind those it names; tests numbered from the top down)
 /// with root the last, as another diagram of the same condition, in the same
 /// form, its nodes as few as sifting makes them.
-pub(super) fn smaller(nodes: &[(u32, u32, u32)]) -> Vec<(u32, u32, u32)> {
+///
+/// `budget`: how many nodes may be looked at for it, less what were (counted,
+/// not timed: the same condition comes out the same on every machine). A
+/// condition no order helps costs a pass over all its nodes for every place of
+/// every test. One that is far past `most` after a round over all its tests is
+/// left at that.
+pub(super) fn smaller(nodes: &[(u32, u32, u32)], most: usize, budget: &mut u64) -> Vec<(u32, u32, u32)> {
     let tests = nodes[2..].iter().map(|n| n.0 + 1).max().unwrap_or(0);
     let constant = Node { var: NONE, lo: FALSE, hi: FALSE, refs: 1 };
     let mut d = Diagram {
         nodes: vec![constant; 2],
-        unique: HashMap::new(),
+        unique: HashMap::default(),
         free: Vec::new(),
         of: vec![Vec::new(); tests as usize],
         order: (0..tests).collect(),
         root: nodes.len() as u32 - 1,
         live: 0,
+        budget: *budget,
     };
     for &(var, lo, hi) in &nodes[2..] {
         d.make(var, lo, hi);
@@ -179,10 +207,11 @@ pub(super) fn smaller(nodes: &[(u32, u32, u32)]) -> Vec<(u32, u32, u32)> {
     for _ in 0..4 {
         let before = d.live;
         d.sift();
-        if d.live * 100 > before * 95 {
+        if d.live * 100 > before * 95 || d.live > 4 * most || d.budget == 0 {
             break;
         }
     }
+    *budget = d.budget;
     // Each behind those it names.
     let mut out = vec![nodes[0], nodes[1]];
     let mut placed: HashMap<u32, u32> = HashMap::from([(FALSE, FALSE), (TRUE, TRUE)]);
@@ -249,7 +278,7 @@ mod tests {
         if was.len() == 2 {
             return (0, 0); // a constant
         }
-        let is = smaller(&was);
+        let is = smaller(&was, 16_384, &mut BUDGET.clone());
         for set in 0..1u32 << tests {
             assert_eq!(holds(&is, set), f(set), "{set:b}");
         }
@@ -267,6 +296,40 @@ mod tests {
             assert!(was as u32 >= 1 << n, "{was}");
             assert_eq!(is as u32, 2 * n, "each test once");
         }
+    }
+
+    /// Both sides of the budget: with what it takes the pairs come side by
+    /// side, with far less not; with none the condition is as it was. Whatever
+    /// the budget, it is the same condition, the same every time, and what is
+    /// looked at is the budget and the way back at most.
+    #[test]
+    fn a_condition_is_sifted_as_far_as_the_budget_goes() {
+        let f = |set: u32| set & set >> 8 & 0xFF != 0;
+        let was = diagram(16, &f);
+        let sifted = |budget: u64| {
+            let mut left = budget;
+            let is = smaller(&was, 16_384, &mut left);
+            let mut again = budget;
+            assert_eq!((&is, left), (&smaller(&was, 16_384, &mut again), again));
+            for set in 0..1u32 << 16 {
+                assert_eq!(holds(&is, set), f(set), "{budget}: {set:b}");
+            }
+            (is.len() - 2, budget - left)
+        };
+        let (least, takes) = sifted(BUDGET);
+        assert_eq!(least, 16);
+        assert!(takes < BUDGET / 64, "{takes}");
+        assert_eq!(sifted(takes), (16, takes), "with exactly that");
+        assert_eq!(sifted(0).0, was.len() - 2, "with none");
+        let (some, all) = sifted(takes / 8);
+        assert!(some > 16 && all == takes / 8, "{some} with an eighth of it");
+        // (Far past the bound after a round: left at that, though there is budget.)
+        let round = |most: usize| {
+            let mut left = BUDGET;
+            smaller(&was, most, &mut left);
+            BUDGET - left
+        };
+        assert!(round(1) < round(16_384), "{} and {}", round(1), round(16_384));
     }
 
     #[test]
@@ -365,9 +428,11 @@ mod review {
 
     fn same(what: &str, was: &D, tests: u32) {
         let t = std::time::Instant::now();
-        let is = smaller(was);
+        let mut left = BUDGET;
+        let is = smaller(was, 16_384, &mut left);
         let time = t.elapsed();
-        assert_eq!(is, smaller(was), "{what}: twice the same");
+        let mut again = BUDGET;
+        assert_eq!((is.clone(), left), (smaller(was, 16_384, &mut again), again), "{what}: twice the same");
         let mut x = 0x1234_5678_9ABC_DEF1;
         for _ in 0..20_000 {
             let set = rnd(&mut x);
@@ -382,7 +447,7 @@ mod review {
             named[hi as usize] = true;
         }
         assert!(named[2..is.len() - 1].iter().all(|&n| n));
-        println!("REVIEW-REORDER {what}: {} -> {} in {time:?}", was.len() - 2, is.len() - 2);
+        println!("REVIEW-REORDER {what}: {} -> {} in {time:?}, {} looked at", was.len() - 2, is.len() - 2, BUDGET - left);
     }
 
     /// Each test once or more in a random expression of 40 steps, tables of 16 tests.
@@ -424,7 +489,7 @@ mod review {
             same(&format!("noise {tests}"), &layered(tests, 0usize, &|at, s, b| s | usize::from(b) << at, &|s| table[*s]), tests);
         }
         // weights against a sum: no order helps
-        for (tests, most) in [(16u32, 60_000u64), (24, 4000), (32, 800), (48, 300), (60, 200)] {
+        for (tests, most) in [(16u32, 60_000u64), (24, 4000), (32, 800), (48, 300), (60, 200), (60, 700)] {
             let w: Vec<u64> = (0..tests).map(|_| 1 + rnd(&mut x) % most).collect();
             let half = w.iter().sum::<u64>() / 2;
             same(&format!("weights {tests} {most}"), &layered(tests, 0u64, &|at, s, b| s + if b { w[at as usize] } else { 0 }, &|s| *s > half), tests);
