@@ -275,19 +275,21 @@ fn recycled_child() {
     if !here() || std::env::var_os("VICTORY_THIN").is_some() {
         return;
     }
-    let mut rig = Rig::new();
-    let copies = rig.list();
-    rig.copy(copies, 4);
-    let gone = rig.image;
-    slot::<extern "system" fn(This) -> u32>(gone, 0x10)(gone);
-    let mut made = Vec::new();
-    // (Windows's heap hands free blocks of one size out at random: until they
-    // are all taken.)
-    while made.last() != Some(&gone) && made.len() < 20_000 {
-        made.push(other());
+    // (Windows' heap hands free blocks of one size out at random, and the block
+    // may be another thread's before it is a texture's: with another then.)
+    let mut found = None;
+    for _ in 0..16 {
+        let rig = Rig::new();
+        let copies = rig.list();
+        rig.copy(copies, 4);
+        let gone = rig.image;
+        slot::<extern "system" fn(This) -> u32>(gone, 0x10)(gone);
+        if (0..1000).any(|_| other() == gone) {
+            found = Some((rig, copies));
+            break;
+        }
     }
-    assert_eq!(made.last(), Some(&gone), "no texture came to lie at the released one's address");
-    rig.image = *made.last().unwrap();
+    let (rig, copies) = found.expect("no texture came to lie at a released one's address");
     fill(rig.image, TITLE);
     rig.submit(copies);
     let samples = rig.list();
