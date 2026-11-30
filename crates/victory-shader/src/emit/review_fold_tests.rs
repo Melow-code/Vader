@@ -1054,30 +1054,45 @@ fn large(seed: u64) -> (Vec<I>, u32, Vec<[u32; 4]>) {
     (b, threads, ks)
 }
 
+/// Every program on the CPU ([`first_wrong_on_cpu`]) and, where there is one, on the card.
+///
+/// Folded, a program is the console's in every thread; that is all of `alone`, and `whole`
+/// where the title's path folds too (the same DXIL then). Where `whole` is another form, the
+/// order of its conditions is what is checked ([`the_order_changes`]).
 #[test]
 fn large_conditions_of_all_kinds_are_the_consoles() {
-    let (mut took, mut refused, mut many) = (0, 0, 0);
+    let (mut took, mut refused, mut many, mut unfolded) = (0, 0, 0, 0);
     let mut wrong = Vec::new();
     for seed in 0..60 {
         let (list, threads, ks) = large(seed);
         let n = native(&list, threads);
-        for (form, f) in [("alone", alone as fn(&NativeProgram) -> Result<HostShader, String>), ("whole", whole)] {
+        let mut fold = None;
+        for (form, f) in [("alone", alone as Form), ("whole", whole)] {
             super::lower::REORDERED.set((0, 0, 0));
             let t = std::time::Instant::now();
-            match f(&n) {
-                Ok(s) => {
+            match written(&n, f, None) {
+                Ok((s, m)) => {
                     took += 1;
                     let r = super::lower::REORDERED.get();
                     many += usize::from(r.0 > 0);
+                    let folded = form == "alone" || fold.as_ref() == Some(&s.dxil);
                     if form == "alone" || r.0 > 0 {
-                        println!("REVIEW-LARGE {seed} {form} {} bytes, {r:?} reordered, {:?}", s.dxil.len(), t.elapsed());
+                        let what = if folded { "" } else { ", not folded" };
+                        println!("REVIEW-LARGE {seed} {form} {} bytes{what}, {r:?} reordered, {:?}", s.dxil.len(), t.elapsed());
                     }
                     assert!(s.dxil == f(&n).unwrap().dxil, "{seed} {form}: twice the same");
-                    if let Some(w) = first_wrong(&s, &list, threads, &ks)
-                        // (without the fold, branches lane by lane are not the console's: known)
-                        && (form == "alone" || r.0 > 0)
-                    {
-                        wrong.push(format!("{seed} {form}: {w}"));
+                    let w = if !folded {
+                        unfolded += 1;
+                        the_order_changes(&n, threads, &ks, &s, &m)
+                    } else if form == "alone" {
+                        first_wrong_on_cpu(&s, &m, &list, threads, &ks).map(|w| format!("on the CPU: {w}")).or_else(|| first_wrong(&s, &list, threads, &ks))
+                    } else {
+                        // (the same DXIL: the CPU would say the same again)
+                        first_wrong(&s, &list, threads, &ks)
+                    };
+                    wrong.extend(w.map(|w| format!("{seed} {form}: {w}")));
+                    if form == "alone" {
+                        fold = Some(s.dxil);
                     }
                 }
                 Err(e) => {
@@ -1087,7 +1102,7 @@ fn large_conditions_of_all_kinds_are_the_consoles() {
             }
         }
     }
-    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}");
+    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}, {unfolded} not folded");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
@@ -1174,6 +1189,60 @@ fn first_wrong_on_cpu(s: &HostShader, m: &super::bitcode::Module, list: &[I], th
         Ok(ran) => wrong_output(list, threads, std::slice::from_ref(k), &[ran.out]),
         Err(e) => Some(format!("{k:?}: {e}")),
     })
+}
+
+/// The first thread of the first `threads` that two runs of the sets differ in.
+fn first_other(ks: &[[u32; 4]], threads: u32, one: &[Vec<u32>], other: &[Vec<u32>]) -> Option<String> {
+    ks.iter().zip(one.iter().zip(other)).find_map(|(k, (a, b))| {
+        (0..threads as usize).find_map(|t| {
+            let at = t * OUT;
+            let (a, b) = (&a[at..at + 11], &b[at..at + 11]);
+            (a != b).then(|| format!("{k:?} thread {t}: {a:x?} and {b:x?}"))
+        })
+    })
+}
+
+/// What putting conditions in another order changes in a program translated without the fold,
+/// `s` (its module `m`): nothing, in any thread, whether none is put in another order or every
+/// one. On the CPU, with the shared memory zeroed and not, and on the card where there is one.
+///
+/// Such a program is not compared with the console: its branches are each lane's own, also where
+/// the console's wave takes one together
+/// ([`a_branch_on_the_scc_of_a_mask_operation_is_each_lanes_own_without_the_fold`]), so what a
+/// random program gives is not the console's whatever the order of its conditions. That was the
+/// one failure of this test with the bound at 256 nodes: program 35, the only one with a
+/// condition put in another order in this form, was compared with the console and differed, as
+/// it does, in the same threads and values, with no condition put in another order at all.
+fn the_order_changes(n: &NativeProgram, threads: u32, ks: &[[u32; 4]], s: &HostShader, m: &super::bitcode::Module) -> Option<String> {
+    const MEMORY: [u32; 2] = [0, 0xDEAD_BEEF];
+    let run = |s: &HostShader, m: &super::bitcode::Module, memory: u32| ks.iter().map(|k| on_cpu(s, m, threads, k, Some(memory)).map(|ran| ran.out)).collect::<Result<Vec<_>, _>>();
+    let as_translated = MEMORY.map(|memory| run(s, m, memory));
+    for (what, from) in [("none", usize::MAX), ("every one", 0)] {
+        let (other, other_m) = match written(n, whole, Some(from)) {
+            Ok(x) => x,
+            Err(e) => return Some(format!("with {what} in another order: {e}")),
+        };
+        for (memory, a) in MEMORY.into_iter().zip(&as_translated) {
+            let differs = match (a, run(&other, &other_m, memory)) {
+                (Ok(a), Ok(b)) => first_other(ks, threads, a, &b),
+                (Err(e), _) => Some(e.clone()),
+                (_, Err(e)) => Some(e),
+            };
+            if let Some(d) = differs {
+                return Some(format!("on the CPU, with {what} in another order (shared memory {memory:x}): {d}"));
+            }
+        }
+        // (A console wave of 32 lanes or fewer reads the other half's dword of an exchange, which
+        // nothing wrote ([`a_console_wave_without_an_upper_half_reads_what_was_written`]): the
+        // whole console waves.)
+        if other.dxil != s.dxil
+            && let (Some(a), Some(b)) = (card(s, threads, ks), card(&other, threads, ks))
+            && let Some(d) = first_other(ks, threads / 64 * 64, &a, &b)
+        {
+            return Some(format!("on the card, with {what} in another order: {d}"));
+        }
+    }
+    None
 }
 
 /// Why a program translated without the fold is not compared with the console: a branch the
