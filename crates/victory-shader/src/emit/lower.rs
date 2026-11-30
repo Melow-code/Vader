@@ -1855,7 +1855,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(super) fn in_folded() -> bool {
     FOLDED.get()
 }
@@ -16812,7 +16812,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
+    #[ignore = "defect \"silent zero through joins\", open: fails; a value without a DXIL form (here s_memtime) that comes through a join only another join reads is translated as zero instead of refused (VICTORY_STRICT_JOINS=1 refuses it, and with it 40 programs that translate today)"]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
             0xF490_0180,

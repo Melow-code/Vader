@@ -4025,16 +4025,20 @@ mod tests {
         assert!(removed > 4000, "{removed} instructions removed");
     }
 
-    /// Check all eight inputs for dynamic, literal and nested selects, with and without folding.
+    /// Check all eight inputs for dynamic, literal and nested selects, with and without folding,
+    /// against the selects' meaning written down here. The inputs are the program's own
+    /// ([`run`]'s memory holds zeros, which made one row of the table stand for all eight).
     #[test]
     fn boolean_select_lowering_matches_the_truth_table() {
         let program = |with_bool_selects: bool| {
-            let Kit { mut m, b, reads, writes, .. } = kit();
+            let Kit { mut m, b, writes, .. } = kit();
             let i32t = m.int(32);
             let k0 = m.i32(0);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let load = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
             let reg = |m: &mut Module, n: u32| {
                 let k = m.i32(n);
-                let x = m.call(b, reads, vec![k, k]);
+                let x = m.call(b, load, vec![k, k0]);
                 m.cmp(b, pred::IUGT, x, k0)
             };
             let (c, x, y) = (reg(&mut m, 1), reg(&mut m, 2), reg(&mut m, 3));
@@ -4046,11 +4050,13 @@ mod tests {
                 seen.push(m.select(b, c, x, y));
                 let (yes, no) = (m.bool(true), m.bool(false));
                 // (as the 2080 Ti gets wrong: an arm of another select)
-                for (t, f) in [(x, yes), (no, x), (yes, x), (x, no), (no, y), (y, yes)] {
+                for (t, f) in [(x, yes), (no, x), (yes, x), (x, no), (no, y), (y, yes), (yes, no), (no, yes), (x, x)] {
                     let inner = m.select(b, c, t, f);
                     seen.push(inner);
                     seen.push(m.select(b, y, inner, x));
                 }
+                seen.push(m.select(b, yes, x, y));
+                seen.push(m.select(b, no, x, y));
             }
             for (n, v) in seen.into_iter().enumerate() {
                 let at = m.i32(n as u32 + 1);
@@ -4061,21 +4067,39 @@ mod tests {
             m
         };
         let inputs: Vec<Vec<u32>> = (0..8u32).map(|n| vec![0, n & 1, n >> 1 & 1, n >> 2, 0, 0, 0]).collect();
-        let want: Vec<_> = inputs.iter().map(|i| run(&program(true), i)).collect();
+        let pick = |c: bool, t: bool, f: bool| if c { t } else { f };
+        let meant = |input: &Vec<u32>| {
+            let (c, x, y) = (input[1] != 0, input[2] != 0, input[3] != 0);
+            let mut seen = vec![pick(c, x, y)];
+            for (t, f) in [(x, true), (false, x), (true, x), (x, false), (false, y), (y, true), (true, false), (false, true), (x, x)] {
+                seen.extend([pick(c, t, f), pick(y, pick(c, t, f), x)]);
+            }
+            seen.extend([x, y]);
+            std::iter::once(!c).chain(seen).enumerate().map(|(n, v)| vec![n as u64, u64::from(v)]).collect::<Vec<_>>()
+        };
+        let stored = |m: &Module, input: &Vec<u32>| run(m, input).into_iter().map(|s| s.1).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+        let want: Vec<_> = inputs.iter().map(meant).collect();
+        let mut rows = want.clone();
+        rows.sort();
+        rows.dedup();
+        assert_eq!(rows.len(), 8, "every input shows");
+        assert_eq!(inputs.iter().map(|i| stored(&program(true), i)).collect::<Vec<_>>(), want, "as made");
         let mut m = program(true);
         assert!(m.lower_bool_selects(false));
         assert!(!m.lower_bool_selects(false));
         let nots = m.insts.iter().filter(|i| matches!(i.op, Op::Bin(Bin::Xor, ..))).count();
-        assert_eq!(nots, 1);
+        assert_eq!(nots, 3, "one for the four literal arms that need it, two selects of two literals");
+        assert_eq!(inputs.iter().map(|i| stored(&m, i)).collect::<Vec<_>>(), want, "cheap forms lowered");
         assert!(m.lower_bool_selects(true));
         assert!(!m.lower_bool_selects(true));
+        assert_eq!(inputs.iter().map(|i| stored(&m, i)).collect::<Vec<_>>(), want, "lowered");
         for passes in [0, DEAD, FOLD, FOLD | REUSE | DEAD, DEFAULT, ALL] {
             let mut m = program(true);
             m.optimise(passes);
             super::super::BOOL_SELECTS_WRITTEN.set(0);
             m.write();
             assert_eq!(super::super::BOOL_SELECTS_WRITTEN.get(), 0, "passes {passes}");
-            assert_eq!(inputs.iter().map(|i| run(&m, i)).collect::<Vec<_>>(), want, "passes {passes}");
+            assert_eq!(inputs.iter().map(|i| stored(&m, i)).collect::<Vec<_>>(), want, "passes {passes}");
         }
         // The lowering leaves an i32 select byte-for-byte identical.
         let mut m = program(false);

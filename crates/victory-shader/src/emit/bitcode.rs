@@ -699,12 +699,6 @@ impl Module {
         // Serialization is the last boundary before DXIL reaches the host
         // compiler, so hand-built modules cannot bypass the workaround.
         self.lower_bool_selects(true);
-        #[cfg(test)]
-        lanes::WRITTEN.with_borrow_mut(|kept| {
-            if let Some(kept) = kept {
-                kept.push(self.clone());
-            }
-        });
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -1056,7 +1050,10 @@ impl Module {
         }
         w.exit();
         w.exit();
-        w.finish()
+        let bitcode = w.finish();
+        #[cfg(test)]
+        lanes::keep(self, &bitcode);
+        bitcode
     }
 }
 
