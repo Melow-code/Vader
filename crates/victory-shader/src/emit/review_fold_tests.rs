@@ -805,7 +805,7 @@ fn a_barrier_some_wave_never_comes_to_comes_back() {
 /// ("pairs 8" was: 531,060 bytes, more than 80 minutes of it).
 #[test]
 fn a_program_nothing_takes_is_given_up_soon() {
-    for (what, n, takes) in [("pairs 5", 5u8, true), ("pairs 7", 7, false), ("pairs 8", 8, false), ("pairs 12", 12, false), ("pairs 18", 18, false)] {
+    for (what, n, takes) in [("pairs 5", 5u8, true), ("pairs 6", 6, true), ("pairs 7", 7, false), ("pairs 8", 8, false), ("pairs 12", 12, false), ("pairs 18", 18, false)] {
         let mut b = Vec::new();
         for i in 0..n {
             b.push(I::VAdd { d: 1 + i % 6, s: 12, b: 1 + i % 6 });
@@ -831,7 +831,9 @@ fn a_program_nothing_takes_is_given_up_soon() {
         };
         let made = alone(&nat);
         assert_eq!(made.is_ok(), takes, "{what}: {:?}", made.as_ref().err());
-        if let Ok(s) = made {
+        if let Ok(s) = made
+            && n == 5 // (6: the card's compiler is at it for 14 s)
+        {
             card(&s, 64, &KS[..1]);
         }
         println!("REVIEW time {what}: before {:?} whole {:?} fold {:?}", time(before), time(whole), time(alone));
