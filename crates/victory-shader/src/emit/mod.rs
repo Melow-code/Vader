@@ -2834,6 +2834,86 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
+    /// A one-wave mesh program with `code` ahead of its exports, lowered.
+    fn mesh_lowered(code: &[u32]) -> lower::Lowered {
+        let words = [
+            code,
+            &[
+                0x7E0C_02F0u32, // v_mov_b32 v6, 0.5
+                0x7E12_02FF,    // v_mov_b32 v9, prim
+                TRIANGLE,
+                0xF800_0941, // exp prim v9, off, off, off done
+                0x0000_0009,
+                0xF800_08CF, // exp pos0 v6, v6, v6, v6 done
+                0x0606_0606,
+                0xBF81_0000, // s_endpgm
+            ],
+        ]
+        .concat();
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 32,
+                max_vertices: 32,
+                max_primitives: 32,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![position],
+            prims: vec![],
+            mesh_stride: 1,
+        })
+        .unwrap()
+    }
+
+    /// A mesh loop that jumps back unconditionally stops at its limit through
+    /// the branch that leaves it: no way out of the program from inside the
+    /// loop, which lost the group's shared memory and triangles on NVIDIA
+    /// cards though never taken. (A latch that branches itself is not changed.)
+    #[test]
+    fn a_mesh_loop_stops_through_its_own_exit() {
+        let top_tested = [
+            0xBE82_0380u32, // s_mov_b32 s2, 0
+            0xBF0A_8A02,    // s_cmp_lt_u32 s2, 10
+            0xBF84_0002,    // s_cbranch_scc0 past the loop
+            0x8002_8102,    // s_add_u32 s2, s2, 1
+            0xBF82_FFFC,    // s_branch to the compare
+        ];
+        assert!(!mesh_lowered(&top_tested).aborts);
+        assert!(!mesh_lowered(&[]).aborts);
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
