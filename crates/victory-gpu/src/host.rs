@@ -2666,8 +2666,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Freed outside the lock, after the bury lag (as in [`trim_spare`]).
+    for chunk in freed {
+        retire_resource(chunk.buffer);
+    }
 }
 
 /// [`give_chunks`] for a list whose submission has landed but which is reset
@@ -2805,7 +2807,11 @@ fn trim_spare(all: bool) {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    // (One given at a landing was held by its list until the bury lag before
+    // [`HostList::release_scratch`]: it waits that long here.)
+    for (chunk, _) in freed {
+        retire_resource(chunk.buffer);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
