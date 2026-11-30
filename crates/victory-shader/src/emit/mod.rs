@@ -2770,6 +2770,12 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        // v_mov_b32 v9, prim
+        triangle_mesh_after(&[0x7E12_02FF, prim], reach)
+    }
+
+    /// The triangle after `code`, which leaves its primitive in v9.
+    fn triangle_mesh_after(code: &[u32], reach: f32) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
         let words = [
@@ -2787,14 +2793,13 @@ mod tests {
             0x060A_0AF3, // v_add_f32 v5, -1.0, v5
             0x7E0C_02F0, // v_mov_b32 v6, 0.5
             0x7E0E_02F2, // v_mov_b32 v7, 1.0
-            0x7E12_02FF, // v_mov_b32 v9, prim
-            prim,
             0xF800_0941, // exp prim v9, off, off, off done
             0x0000_0009,
             0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
             0x0706_0504,
             0xBF81_0000, // s_endpgm
         ];
+        let words = [code, &words].concat();
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -2914,6 +2919,141 @@ mod tests {
         assert!(!mesh_lowered(&[]).aborts);
     }
 
+    /// Loops of a mesh program, by name: the code, the register that counts
+    /// and what it holds after them.
+    fn mesh_loops() -> Vec<(&'static str, Vec<u32>, u32, u32)> {
+        vec![
+            (
+                "top tested",
+                vec![
+                    0xBE82_0380, // s_mov_b32 s2, 0
+                    0xBF0A_8A02, // s_cmp_lt_u32 s2, 10
+                    0xBF84_0002, // s_cbranch_scc0 past the loop
+                    0x8002_8102, // s_add_u32 s2, s2, 1
+                    0xBF82_FFFC, // s_branch to the compare
+                ],
+                2,
+                10,
+            ),
+            (
+                "nested",
+                vec![
+                    0xBE82_0380, // s_mov_b32 s2, 0
+                    0xBE85_0380, // s_mov_b32 s5, 0
+                    0xBF0A_8A02, // outer: s_cmp_lt_u32 s2, 10
+                    0xBF84_0008, // s_cbranch_scc0 past both
+                    0xBE83_0380, // s_mov_b32 s3, 0
+                    0xBF0A_8503, // inner: s_cmp_lt_u32 s3, 5
+                    0xBF84_0003, // s_cbranch_scc0 past the inner loop
+                    0x8003_8103, // s_add_u32 s3, s3, 1
+                    0x8005_8105, // s_add_u32 s5, s5, 1
+                    0xBF82_FFFB, // s_branch to the inner compare
+                    0x8002_8102, // s_add_u32 s2, s2, 1
+                    0xBF82_FFF6, // s_branch to the outer compare
+                ],
+                5,
+                50,
+            ),
+            (
+                "two latches and an early exit",
+                vec![
+                    0xBE82_0380, // s_mov_b32 s2, 0
+                    0xBF0A_8A02, // s_cmp_lt_u32 s2, 10
+                    0xBF84_0009, // s_cbranch_scc0 past the loop
+                    0x8002_8102, // s_add_u32 s2, s2, 1
+                    0xBF0A_8502, // s_cmp_lt_u32 s2, 5
+                    0xBF84_0001, // s_cbranch_scc0 to the rest
+                    0xBF82_FFFA, // s_branch to the compare
+                    0x8002_8102, // s_add_u32 s2, s2, 1
+                    0xBF0A_8702, // s_cmp_lt_u32 s2, 7
+                    0xBF84_0001, // s_cbranch_scc0 past the loop
+                    0xBF82_FFF6, // s_branch to the compare
+                    0xBF80_0000, // s_nop
+                ],
+                2,
+                8,
+            ),
+            (
+                "left by the outer loop's back edge",
+                vec![
+                    0xBE82_0380, // s_mov_b32 s2, 0
+                    0x8002_8102, // outer: s_add_u32 s2, s2, 1
+                    0xBE83_0380, // s_mov_b32 s3, 0
+                    0xBF0A_8A02, // s_cmp_lt_u32 s2, 10
+                    0xBF84_0004, // s_cbranch_scc0 past both
+                    0xBF0A_8503, // inner: s_cmp_lt_u32 s3, 5
+                    0xBF84_FFFA, // s_cbranch_scc0 to the outer loop's header
+                    0x8003_8103, // s_add_u32 s3, s3, 1
+                    0xBF82_FFFC, // s_branch to the inner compare
+                ],
+                2,
+                10,
+            ),
+            // As many iterations as a mesh program's loop is given (a
+            // meshlet's 256 vertices): none is lost.
+            (
+                "256 iterations",
+                vec![
+                    0xBE82_0380, // s_mov_b32 s2, 0
+                    0xBF0A_FF02, // s_cmp_lt_u32 s2, 256
+                    0x0000_0100,
+                    0xBF84_0002, // s_cbranch_scc0 past the loop
+                    0x8002_8102, // s_add_u32 s2, s2, 1
+                    0xBF82_FFFB, // s_branch to the compare
+                ],
+                2,
+                256,
+            ),
+            // One that does not end by itself: stopped there, and drawn.
+            (
+                "endless",
+                vec![
+                    0xBE82_0380, // s_mov_b32 s2, 0
+                    0xBF0A_8002, // s_cmp_lt_u32 s2, 0
+                    0xBF85_0002, // s_cbranch_scc1 past the loop
+                    0x8002_8102, // s_add_u32 s2, s2, 1
+                    0xBF82_FFFC, // s_branch to the compare
+                ],
+                2,
+                256,
+            ),
+        ]
+    }
+
+    /// `code` and the triangle after it, which is one only if scalar `counter`
+    /// is `count` then.
+    fn counted_triangle(code: &[u32], counter: u32, count: u32) -> Result<HostShader, ShaderError> {
+        let check = [
+            0xBF06_FF00 | counter, // s_cmp_eq_u32 counter, count
+            count,
+            0x8504_80FF, // s_cselect_b32 s4, prim, 0
+            TRIANGLE,
+            0x7E12_0204, // v_mov_b32 v9, s4
+        ];
+        triangle_mesh_after(&[code, &check].concat(), 4.0)
+    }
+
+    /// Every loop ends through an exit of its own, but the inner one whose
+    /// only way out is the outer's back edge, which is that loop's to limit:
+    /// that inner loop keeps a limit at its latch (it had none, and would not
+    /// have ended). Each is a valid module.
+    #[test]
+    fn mesh_loops_of_every_shape_are_limited() {
+        #[cfg(windows)]
+        let mut validator =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref()).ok();
+        for (what, code, counter, count) in mesh_loops() {
+            let aborts = mesh_lowered(&code).aborts;
+            assert_eq!(aborts, what == "left by the outer loop's back edge", "{what}");
+            let ms = counted_triangle(&code, counter, count).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!ms.dxil.is_empty());
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut ms.dxil.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+        }
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
@@ -2944,6 +3084,7 @@ mod tests {
     /// A triangle mesh program on the host GPU and on WARP (where they have
     /// mesh shaders): triangle (0, 1, 2) covers the target with its corners'
     /// edge flags set as without them; with the culling bit, nothing is lit.
+    /// And after loops of several shapes ([`mesh_loops`]).
     #[test]
     #[cfg(windows)]
     fn edge_flagged_triangles_draw_as_unflagged_ones() {
@@ -2975,12 +3116,16 @@ mod tests {
                 eprintln!("no mesh shaders on the {label} device; skipped");
                 continue;
             }
-            for (prim, culled) in [
-                (TRIANGLE, false),
-                (TRIANGLE | EDGE_FLAGS, false),
-                (TRIANGLE | EDGE_FLAGS | CULL, true),
-            ] {
-                let ms = triangle_mesh(prim).unwrap();
+            let mut cases: Vec<(String, HostShader, bool)> = vec![];
+            for (prim, culled) in [(TRIANGLE, false), (TRIANGLE | EDGE_FLAGS, false), (TRIANGLE | EDGE_FLAGS | CULL, true)] {
+                cases.push((format!("{prim:#x}"), triangle_mesh(prim).unwrap(), culled));
+            }
+            // And after loops: drawn if they ran as many times as they should.
+            for (what, code, counter, count) in mesh_loops() {
+                cases.push((what.into(), counted_triangle(&code, counter, count).unwrap(), false));
+                cases.push((format!("{what}, counted wrong"), counted_triangle(&code, counter, count + 1).unwrap(), true));
+            }
+            for (prim, ms, culled) in cases {
                 let root = host
                     .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
                     .unwrap();
@@ -3004,12 +3149,12 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
                 let lit = texels.iter().filter(|t| t[3] != 0.0).count();
                 if culled {
-                    assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
+                    assert_eq!(lit, 0, "{label}, {prim}: a culled triangle lit texels");
                     continue;
                 }
                 assert!(
                     texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
-                    "{label}, {prim:#x}: {lit} of 256 texels lit"
+                    "{label}, {prim}: {lit} of 256 texels lit"
                 );
             }
             eprintln!("{label}: edge-flagged triangles drew");
