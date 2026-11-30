@@ -17,6 +17,11 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Held shared by each test's dispatch, alone by one measured again
+/// ([`Host::dispatch_within`]).
+#[cfg(test)]
+static CARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -1165,6 +1170,52 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        // (Beside the other tests' dispatches, but not beside one that is
+        // measured again.)
+        #[cfg(test)]
+        let _beside = CARD.read().unwrap_or_else(|e| e.into_inner());
+        self.dispatch_timed(root, pso, d).map(|(out, _)| out)
+    }
+
+    /// [`Host::dispatch`], refused if the card is at the dispatch itself for
+    /// longer than `bound`.
+    ///
+    /// Judged by the card's own clock before and behind it, not by the wall's:
+    /// that counts what other threads and processes have the card do meanwhile,
+    /// and the resources' making. The card may still be taken away in the middle
+    /// for another process: a time past the bound is measured again with no
+    /// other dispatch of this process beside it, and the least counts. None is
+    /// less than what the dispatch itself takes, so a program that is too long
+    /// is found so every time.
+    #[cfg(test)]
+    pub(super) fn dispatch_within(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        bound: std::time::Duration,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let (out, mut least) = {
+            let _beside = CARD.read().unwrap_or_else(|e| e.into_inner());
+            self.dispatch_timed(root, pso, d)?
+        };
+        for _ in 0..4 {
+            if least <= bound {
+                break;
+            }
+            let _alone = CARD.write().unwrap_or_else(|e| e.into_inner());
+            least = least.min(self.dispatch_timed(root, pso, d)?.1);
+        }
+        if least > bound { Err(format!("{least:?} on the card: nearly a hang")) } else { Ok(out) }
+    }
+
+    /// [`Host::dispatch`], and how long the card was at the dispatch itself.
+    fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+    ) -> Result<(Vec<Vec<u32>>, std::time::Duration), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1623,8 +1674,33 @@ impl Host {
                     }
                 }
             }
+            let mut times: Option<ID3D12QueryHeap> = None;
+            dev.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 },
+                &mut times,
+            )
+            .map_err(err)?;
+            let times = times.ok_or("no query heap")?;
+            let ticks = make(
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer(16, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )?;
             let [x, y, z] = d.groups;
+            list.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             list.Dispatch(x, y, z);
+            // The dispatch is over, not only begun, where the second is taken.
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            }]);
+            list.EndQuery(&times, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&times, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &ticks, 0);
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1678,7 +1754,13 @@ impl Host {
                 out.push(words);
             }
             drop(keep);
-            Ok(out)
+            let mut p = std::ptr::null_mut();
+            ticks.Map(0, None, Some(&mut p)).map_err(err)?;
+            let [before, behind] = *p.cast::<[u64; 2]>();
+            ticks.Unmap(0, None);
+            let a_second = queue.GetTimestampFrequency().map_err(err)?.max(1);
+            let took = std::time::Duration::from_secs_f64(behind.saturating_sub(before) as f64 / a_second as f64);
+            Ok((out, took))
         }
     }
 }

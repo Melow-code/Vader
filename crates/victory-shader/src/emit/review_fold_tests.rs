@@ -513,6 +513,12 @@ fn alone(n: &NativeProgram) -> Result<HostShader, String> {
 /// `s` on the card for each set, where there is one.
 #[cfg(windows)]
 fn card(s: &HostShader, threads: u32, ks: &[[u32; 4]]) -> Option<Vec<Vec<u32>>> {
+    card_within(s, threads, ks, std::time::Duration::from_secs(1))
+}
+
+/// [`card`]; panics where the card is at one run for longer than `bound`.
+#[cfg(windows)]
+fn card_within(s: &HostShader, threads: u32, ks: &[[u32; 4]], bound: std::time::Duration) -> Option<Vec<Vec<u32>>> {
     use super::host::{Dispatch, Host, Root, View};
     use super::validator::Validator;
     thread_local! {
@@ -539,10 +545,7 @@ fn card(s: &HostShader, threads: u32, ks: &[[u32; 4]]) -> Option<Vec<Vec<u32>>> 
             }
             let views = [View::RawUav(threads * OUT as u32)];
             let d = Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &[], groups: [1, 1, 1] };
-            let t = std::time::Instant::now();
-            let out = host.dispatch(&root, &pso, &d).expect("the card runs it");
-            let took = t.elapsed();
-            assert!(took.as_millis() < 1000, "{took:?}: nearly a hang");
+            let out = host.dispatch_within(&root, &pso, &d, bound).unwrap_or_else(|e| panic!("{e}"));
             out[0].clone()
         };
         Some(ks.iter().map(run).collect())
@@ -858,6 +861,61 @@ fn a_program_nothing_takes_is_given_up_soon() {
         }
         println!("REVIEW time {what}: before {:?} whole {:?} fold {:?}", time(before), time(whole), time(alone));
     }
+}
+
+/// The bound on a run is on what the card does of it: a program that really loops long is past it
+/// whatever runs beside it, and one that does not is not, though the threads beside it keep the
+/// card at loops far longer than the bound all the while. (A bound of its own: a loop past the
+/// second would be near the driver's time-out.)
+#[cfg(windows)]
+#[test]
+fn a_run_is_judged_by_its_own_time_on_the_card() {
+    use std::time::Duration;
+    let loops = |times: i32| {
+        let mut b = Vec::new();
+        for level in 0..3u8 {
+            b.extend([I::M2 { op: 2, d: 40 + 2 * level, a: M::R(40 + 2 * level), b: M::R(40 + 2 * level) }, I::Label(1 + u32::from(level))]);
+        }
+        // (Each pass's carry is the next one's: nothing to work out ahead.)
+        b.push(I::CiVcc { op: 0, d: 3, a: 1, b: 3 });
+        b.push(I::CiVcc { op: 1, d: 1, a: 3, b: 2 });
+        for level in (0..3u8).rev() {
+            b.extend([I::Add { d: 40 + 2 * level, k: 1 }, I::CmpLt { s: 40 + 2 * level, k: times }]);
+            b.push(I::Br("s_cbranch_scc1", 1 + u32::from(level)));
+        }
+        alone(&native(&b, 64)).unwrap_or_else(|e| panic!("fold: {e}"))
+    };
+    let (short, long) = (loops(1), loops(64));
+    let within = |s: &HostShader, bound| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| card_within(s, 64, &KS[..1], bound)));
+    let Ok(Some(_)) = within(&long, Duration::from_secs(1)) else {
+        println!("REVIEW no card");
+        return;
+    };
+    // What it takes, to a half.
+    let mut bound = Duration::from_micros(10);
+    while within(&long, bound).is_err() {
+        bound *= 2;
+    }
+    println!("REVIEW the long program runs within {bound:?}");
+    // (The same run took 7 to 60 ms by the clock the card was at; the short one takes 1 part in
+    // 260,000 of it. Between the two, far from both.)
+    let bound = bound / 64;
+    assert!(bound > Duration::from_micros(20), "it loops long: {bound:?}");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = within(&long, Duration::from_secs(1));
+                }
+            });
+        }
+        let judged: Vec<bool> = (0..20).map(|_| within(&short, bound).is_ok()).collect();
+        let refused: Vec<bool> = (0..5).map(|_| within(&long, bound).is_err()).collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(judged.iter().all(|&ok| ok), "a short program is taken for a long one: {judged:?}");
+        assert!(refused.iter().all(|&ok| ok), "a long program is let through: {refused:?}");
+    });
 }
 
 /// Both sides of the bound (here the test's own) on a condition put in another
