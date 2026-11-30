@@ -39,6 +39,21 @@ impl Bits {
         }
     }
 
+    /// `first` to `last`, a word at a time: a buffer may be of gigabytes.
+    fn set_all(&self, first: u64, last: u64) {
+        for word in first / 64..=last / 64 {
+            let Some(w) = self.0.get(word as usize) else {
+                return;
+            };
+            let from = first.saturating_sub(word * 64);
+            let to = (last - word * 64).min(63);
+            let bits = (u64::MAX << from) & (u64::MAX >> (63 - to));
+            if w.load(Relaxed) & bits != bits {
+                w.fetch_or(bits, Relaxed);
+            }
+        }
+    }
+
     fn clear(&self, i: u64) {
         if let Some(w) = self.0.get((i / 64) as usize)
             && w.load(Relaxed) >> (i % 64) & 1 != 0
@@ -118,10 +133,9 @@ impl Book {
             self.lately.set(first);
             return;
         }
-        for page in first..=(at.saturating_add(len - 1).min(TOP - 1)) / PAGE {
-            self.named.set(page);
-            self.lately.set(page);
-        }
+        let last = at.saturating_add(len - 1).min(TOP - 1) / PAGE;
+        self.named.set_all(first, last);
+        self.lately.set_all(first, last);
     }
 
     /// One call of the title's mapped the ranges `(to, from, bytes)`, in
@@ -302,7 +316,7 @@ impl Count {
     }
 
     fn text(&self) -> String {
-        let mb = |pages: u64| pages * PAGE >> 20;
+        let mb = |pages: u64| (pages * PAGE) >> 20;
         let groups = |s: &Sizes| s.0.iter().sum::<u64>();
         let buffer_pages: u64 = self.buffer_groups.0.values().map(|g| u64::from(g.count_ones())).sum();
         let buffer_groups = self.buffer_groups.0.len() as u64;

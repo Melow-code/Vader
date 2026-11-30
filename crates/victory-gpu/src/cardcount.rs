@@ -229,14 +229,15 @@ fn rows(place: Place, most: usize) -> (String, u64) {
 }
 
 /// For the log, with the frame-rate line: `video` is the card's budget and
-/// use, and the use of the PC's memory, as the system counts them.
-pub(crate) fn log(video: Option<[u64; 4]>) {
+/// use, and the use of the PC's memory, as the system counts them (asked only
+/// when it counts).
+pub(crate) fn log(video: impl FnOnce() -> Option<[u64; 4]>) {
     if !on() {
         return;
     }
     let (card, card_bytes) = rows(Place::Card, 24);
     let (pc, pc_bytes) = rows(Place::Pc, 16);
-    let [budget, used, _, shared] = video.unwrap_or_default();
+    let [budget, used, _, shared] = video().unwrap_or_default();
     tracing::info!(
         "the card's memory by who made it (VICTORY_CARD_COUNT=1): the system says {} MB in use of a budget of {} MB, counted here {} MB, \
          not accounted for {} MB ({} pipelines made){card}",

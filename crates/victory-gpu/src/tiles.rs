@@ -164,6 +164,9 @@ pub(crate) fn new_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
         tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
         return None;
     }
+    if let Some(h) = &made {
+        crate::cardcount::heap(h, "levels on demand");
+    }
     made
 }
 

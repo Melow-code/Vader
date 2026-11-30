@@ -150,3 +150,20 @@ fn the_heaps_of_levels_on_demand_are_counted() {
     drop(h);
     assert_eq!(alive(), before);
 }
+
+/// Off, the line asks the system nothing (it answers slowly, and the answer
+/// is remembered for other lines).
+#[test]
+fn off_the_line_asks_nothing() {
+    if !on() {
+        log(|| panic!("asked"));
+    }
+    tests::ON.set(true);
+    let mut asked = false;
+    log(|| {
+        asked = true;
+        // Less in use than counted, as with things the system put out.
+        Some([8 << 30, 0, 8 << 30, 0])
+    });
+    assert!(asked);
+}

@@ -211,7 +211,8 @@ fn a_long_buffer_is_named_in_few_steps() {
         long = long.min(t.elapsed().as_nanos());
     }
     println!("one page {one} ns, 8 GB {long} ns");
-    assert!(long < 100_000, "8 GB named in {long} ns, one page in {one} ns");
+    // (4.4 ms a page at a time in an unoptimized build, 0.1 a word at a time.)
+    assert!(long < 1_000_000, "8 GB named in {long} ns, one page in {one} ns");
 }
 
 /// What it costs at the title's size (`--nocapture` prints it).
