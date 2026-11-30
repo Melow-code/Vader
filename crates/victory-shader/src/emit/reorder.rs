@@ -302,3 +302,137 @@ mod tests {
         (1 << tests) - 1
     }
 }
+
+/// Review: structural checks, large random inputs, and the cost of bad ones.
+#[cfg(test)]
+mod review {
+    use super::*;
+
+    type D = Vec<(u32, u32, u32)>;
+
+    /// The diagram of `f` over states from the top down (`None`: a state is not split on).
+    fn layered<S: std::hash::Hash + Eq + Clone>(tests: u32, start: S, step: &dyn Fn(u32, &S, bool) -> S, end: &dyn Fn(&S) -> bool) -> D {
+        struct B<'a, S> {
+            nodes: D,
+            unique: HashMap<(u32, u32, u32), u32>,
+            memo: HashMap<(u32, S), u32>,
+            step: &'a dyn Fn(u32, &S, bool) -> S,
+            end: &'a dyn Fn(&S) -> bool,
+            tests: u32,
+        }
+        fn go<S: std::hash::Hash + Eq + Clone>(b: &mut B<S>, at: u32, s: S) -> u32 {
+            if at == b.tests {
+                return u32::from((b.end)(&s));
+            }
+            if let Some(&n) = b.memo.get(&(at, s.clone())) {
+                return n;
+            }
+            let (l, h) = ((b.step)(at, &s, false), (b.step)(at, &s, true));
+            let (lo, hi) = (go(b, at + 1, l), go(b, at + 1, h));
+            let n = if lo == hi {
+                lo
+            } else if let Some(&n) = b.unique.get(&(at, lo, hi)) {
+                n
+            } else {
+                b.nodes.push((at, lo, hi));
+                let n = b.nodes.len() as u32 - 1;
+                b.unique.insert((at, lo, hi), n);
+                n
+            };
+            b.memo.insert((at, s), n);
+            n
+        }
+        let mut b = B { nodes: vec![(NONE, 0, 0), (NONE, 1, 1)], unique: HashMap::new(), memo: HashMap::new(), step, end, tests };
+        go(&mut b, 0, start);
+        b.nodes
+    }
+
+    fn holds(nodes: &D, set: u64) -> bool {
+        let mut n = nodes.len() as u32 - 1;
+        while n > 1 {
+            let (var, lo, hi) = nodes[n as usize];
+            n = if set >> var & 1 != 0 { hi } else { lo };
+        }
+        n == TRUE
+    }
+
+    fn rnd(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    fn same(what: &str, was: &D, tests: u32) {
+        let t = std::time::Instant::now();
+        let is = smaller(was);
+        let time = t.elapsed();
+        assert_eq!(is, smaller(was), "{what}: twice the same");
+        let mut x = 0x1234_5678_9ABC_DEF1;
+        for _ in 0..20_000 {
+            let set = rnd(&mut x);
+            assert_eq!(holds(&is, set), holds(was, set), "{what} {set:x}");
+        }
+        // Reduced: no two alike, none with one result, every one reached.
+        let mut seen = std::collections::HashSet::new();
+        let mut named = vec![false; is.len()];
+        for (n, &(v, lo, hi)) in is.iter().enumerate().skip(2) {
+            assert!(v < tests && lo != hi && (lo as usize) < n && (hi as usize) < n && seen.insert((v, lo, hi)));
+            named[lo as usize] = true;
+            named[hi as usize] = true;
+        }
+        assert!(named[2..is.len() - 1].iter().all(|&n| n));
+        println!("REVIEW-REORDER {what}: {} -> {} in {time:?}", was.len() - 2, is.len() - 2);
+    }
+
+    /// Each test once or more in a random expression of 40 steps, tables of 16 tests.
+    #[test]
+    fn random_expressions_keep_their_meaning() {
+        let mut x = 0xDEAD_BEEF_CAFE_0001u64;
+        for round in 0..40 {
+            let tests = 8 + (rnd(&mut x) % 9) as u32;
+            let size = 1usize << tests;
+            let mut f = vec![false; size];
+            for _ in 0..4 + rnd(&mut x) % 40 {
+                let (a, b, c) = (rnd(&mut x) % u64::from(tests), rnd(&mut x) % u64::from(tests), rnd(&mut x) % 5);
+                for (set, f) in f.iter_mut().enumerate() {
+                    let (p, q) = (set >> a & 1 != 0, set >> b & 1 != 0);
+                    *f = match c {
+                        0 => *f | p & q,
+                        1 => *f ^ (p & !q),
+                        2 => *f & (p | q),
+                        3 => if p { q } else { *f },
+                        _ => *f ^ p,
+                    };
+                }
+            }
+            let was = layered(tests, 0usize, &|at, s, b| s | usize::from(b) << at, &|s| f[*s]);
+            if was.len() > 2 {
+                same(&format!("expression {round}"), &was, tests);
+            }
+        }
+    }
+
+    // (minutes unoptimised)
+    #[test]
+    #[ignore]
+    fn what_bad_conditions_cost() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        // noise
+        for tests in [14u32, 18, 20] {
+            let table: Vec<bool> = (0..1usize << tests).map(|_| rnd(&mut x) & 1 != 0).collect();
+            same(&format!("noise {tests}"), &layered(tests, 0usize, &|at, s, b| s | usize::from(b) << at, &|s| table[*s]), tests);
+        }
+        // weights against a sum: no order helps
+        for (tests, most) in [(16u32, 60_000u64), (24, 4000), (32, 800), (48, 300), (60, 200)] {
+            let w: Vec<u64> = (0..tests).map(|_| 1 + rnd(&mut x) % most).collect();
+            let half = w.iter().sum::<u64>() / 2;
+            same(&format!("weights {tests} {most}"), &layered(tests, 0u64, &|at, s, b| s + if b { w[at as usize] } else { 0 }, &|s| *s > half), tests);
+        }
+        // pairs, first ones first
+        for n in [8u32, 12, 16] {
+            let was = layered(2 * n, (0u32, false), &|at, s, b| if at < n { (s.0 | u32::from(b) << at, s.1) } else { (s.0 & !(1 << (at - n)), s.1 | (b && s.0 >> (at - n) & 1 != 0)) }, &|s| s.1);
+            same(&format!("pairs {n}"), &was, 2 * n);
+        }
+    }
+}

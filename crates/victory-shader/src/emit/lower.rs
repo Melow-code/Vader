@@ -597,6 +597,12 @@ const MOST_IN_CONDITION: usize = 16_384;
 
 #[cfg(test)]
 thread_local! {
+    /// Review: conditions put in another order, most nodes before and after.
+    pub(super) static REORDERED: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// [`MOST_IN_CONDITION`], for what this thread translates.
     pub(super) static TEST_MOST_IN_CONDITION: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_IN_CONDITION) };
 }
@@ -627,7 +633,14 @@ fn reordered(bools: &crate::structure::Bools, b: Bool) -> Option<Reordered> {
         at.insert(part, nodes.len() as u32);
         nodes.push((*places.get(&atom)?, *at.get(&lo)?, *at.get(&hi)?));
     }
+    #[cfg(test)]
+    let was = nodes.len();
     let nodes = super::reorder::smaller(&nodes);
+    #[cfg(test)]
+    REORDERED.set({
+        let (n, a, b) = REORDERED.get();
+        (n + 1, a.max(was), b.max(nodes.len()))
+    });
     (nodes.len() - 2 <= most_in_condition()).then_some(Reordered { atoms, nodes })
 }
 
