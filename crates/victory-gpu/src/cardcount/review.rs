@@ -99,11 +99,18 @@ fn a_heap_under_placed_textures_is_counted_once() {
 fn told_twice_is_once_and_reserved_is_nothing() {
     let Some(host) = host() else { return };
     tests::ON.set(true);
-    let b = host.uav_buffer(65536).unwrap();
+    let (b, line) = (host.uav_buffer(65536).unwrap(), line!());
+    // (The other tests make such buffers on other lines, meanwhile.)
+    let first = || {
+        let rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
+        let row = rows.iter().flatten().find(|(k, _)| k.1 == "buffer shaders write" && k.2.file().ends_with("review.rs") && k.2.line() == line);
+        row.map(|(_, r)| r.alive.load(Ordering::Relaxed))
+    };
+    assert_eq!(first(), Some(1));
     resource(&b, "review: twice");
     resource(&b, "review: twice");
     assert_eq!(of("review: twice"), [1, 65536, 2]);
-    assert_eq!(of("buffer shaders write")[0], 0, "the first count is taken back");
+    assert_eq!(first(), Some(0), "the first count is taken back");
     let mut made: Option<ID3D12Resource> = None;
     let d = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc(1024) };
     // SAFETY: plain creation.
