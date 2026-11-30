@@ -22,7 +22,11 @@ pub(super) const TRUE: u32 = 1;
 /// pairs in a program, 65,919 nodes, take 5 million).
 pub(super) const BUDGET: u64 = 1 << 23;
 
-/// And for all of one lowering.
+/// How often it is given that again: whenever it has shrunk by a 16th.
+const AGAIN: u32 = 15;
+
+/// And for all of one lowering that come out too large still (those that do not
+/// are used: one the program has many of must not be what refuses it).
 pub(super) const BUDGET_IN_ALL: u64 = 4 * BUDGET;
 
 /// Not a test: the constants, and nodes given back.
@@ -48,8 +52,14 @@ struct Diagram {
     order: Vec<u32>,
     root: u32,
     live: usize,
-    /// Nodes that may still be looked at.
-    budget: u64,
+    /// Nodes looked at, and at how many the looking ends.
+    looked: u64,
+    until: u64,
+    /// What it was given to look at, and how often it may be given that again.
+    given: u64,
+    again: u32,
+    /// How many nodes it had when it was given that last.
+    had: usize,
 }
 
 impl Diagram {
@@ -61,7 +71,7 @@ impl Diagram {
     fn unnamed(&mut self, n: u32) {
         let mut line = vec![n];
         while let Some(n) = line.pop() {
-            self.budget = self.budget.saturating_sub(1);
+            self.looked += 1;
             let node = &mut self.nodes[n as usize];
             node.refs -= 1;
             if node.refs > 0 || node.var == NONE {
@@ -78,7 +88,7 @@ impl Diagram {
 
     /// The node of that content, with a name more.
     fn make(&mut self, var: u32, lo: u32, hi: u32) -> u32 {
-        self.budget = self.budget.saturating_sub(1);
+        self.looked += 1;
         if lo == hi {
             self.named(lo);
             return lo;
@@ -117,7 +127,7 @@ impl Diagram {
         let (x, y) = (self.order[at], self.order[at + 1]);
         self.order.swap(at, at + 1);
         for n in std::mem::take(&mut self.of[x as usize]) {
-            self.budget = self.budget.saturating_sub(1);
+            self.looked += 1;
             let Node { var, lo, hi, .. } = self.nodes[n as usize];
             if var != x {
                 continue;
@@ -144,7 +154,12 @@ impl Diagram {
     /// found, which costs at most what the way there did).
     fn sift(&mut self) {
         for var in 0..self.order.len() as u32 {
-            if self.budget == 0 {
+            // (Looking that pays goes on: a condition that shrinks gets there.)
+            if self.again > 0 && self.live * 16 <= self.had * 15 {
+                (self.had, self.again) = (self.live, self.again - 1);
+                self.until = self.looked.saturating_add(self.given);
+            }
+            if self.looked >= self.until {
                 return;
             }
             let last = self.order.len() - 1;
@@ -152,14 +167,14 @@ impl Diagram {
             let (mut best, mut best_at) = (self.live, at);
             // (Not on through orders far worse than the best.)
             let most = 2 * best + 16;
-            while at < last && self.live <= most && self.budget > 0 {
+            while at < last && self.live <= most && self.looked < self.until {
                 self.swap(at);
                 at += 1;
                 if self.live < best {
                     (best, best_at) = (self.live, at);
                 }
             }
-            while at > 0 && (at > best_at || self.live <= most && self.budget > 0) {
+            while at > 0 && (at > best_at || self.live <= most && self.looked < self.until) {
                 at -= 1;
                 self.swap(at);
                 if self.live < best {
@@ -179,7 +194,8 @@ impl Diagram {
 /// with root the last, as another diagram of the same condition, in the same
 /// form, its nodes as few as sifting makes them.
 ///
-/// `budget`: how many nodes may be looked at for it, less what were (counted,
+/// `budget`: how many nodes may be looked at for it, again whenever it has shrunk
+/// by a 16th ([`AGAIN`] times at most), less what were (counted,
 /// not timed: the same condition comes out the same on every machine). A
 /// condition no order helps costs a pass over all its nodes for every place of
 /// every test. One that is far past `most` after a round over all its tests is
@@ -195,7 +211,11 @@ pub(super) fn smaller(nodes: &[(u32, u32, u32)], most: usize, budget: &mut u64) 
         order: (0..tests).collect(),
         root: nodes.len() as u32 - 1,
         live: 0,
-        budget: *budget,
+        looked: 0,
+        until: *budget,
+        given: *budget,
+        again: AGAIN,
+        had: 0,
     };
     for &(var, lo, hi) in &nodes[2..] {
         d.make(var, lo, hi);
@@ -204,14 +224,15 @@ pub(super) fn smaller(nodes: &[(u32, u32, u32)], most: usize, budget: &mut u64) 
     for n in 2..d.root {
         d.unnamed(n);
     }
+    d.had = d.live;
     for _ in 0..4 {
         let before = d.live;
         d.sift();
-        if d.live * 100 > before * 95 || d.live > 4 * most || d.budget == 0 {
+        if d.live * 100 > before * 95 || d.live > 4 * most || d.looked >= d.until {
             break;
         }
     }
-    *budget = d.budget;
+    *budget = budget.saturating_sub(d.looked);
     // Each behind those it names.
     let mut out = vec![nodes[0], nodes[1]];
     let mut placed: HashMap<u32, u32> = HashMap::from([(FALSE, FALSE), (TRUE, TRUE)]);
@@ -498,6 +519,30 @@ mod review {
         for n in [8u32, 12, 16] {
             let was = layered(2 * n, (0u32, false), &|at, s, b| if at < n { (s.0 | u32::from(b) << at, s.1) } else { (s.0 & !(1 << (at - n)), s.1 | (b && s.0 >> (at - n) & 1 != 0)) }, &|s| s.1);
             same(&format!("pairs {n}"), &was, 2 * n);
+        }
+    }
+
+    /// Conditions that shrink all the while take more looking than one that does not is given
+    /// (10 and 20 million): they get there all the same, as they did before there was a budget.
+    #[test]
+    fn looking_that_pays_goes_on() {
+        // `a < b`, all of `a` first: the largest that is put in order at all, and one less.
+        for n in [16u32, 17] {
+            let step = |at: u32, s: &(u32, bool), b: bool| {
+                if at < n {
+                    return (s.0 | u32::from(b) << at, s.1);
+                }
+                let (bit, a) = (1 << (at - n), s.0 >> (at - n) & 1 != 0);
+                (s.0 & !bit, if a == b { s.1 } else { b })
+            };
+            let was = layered(2 * n, (0u32, false), &step, &|s| s.1);
+            let is = smaller(&was, 16_384, &mut BUDGET.clone());
+            assert!(is.len() < 100, "{} of {}", is.len(), was.len());
+            let mut x = 0x1234_5678_9ABC_DEF1;
+            for _ in 0..20_000 {
+                let set = rnd(&mut x);
+                assert_eq!(holds(&is, set), holds(&was, set), "{set:x}");
+            }
         }
     }
 }

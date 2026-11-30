@@ -1117,3 +1117,22 @@ fn many_large_conditions_in_one_program() {
         }
     }
 }
+
+/// Conditions that come out small, each after much looking, do not use up what one behind them
+/// needs: this program translated when there was no budget.
+#[test]
+fn many_conditions_put_in_order_do_not_use_up_the_budget() {
+    let mut b = Vec::new();
+    for c in 0..10 {
+        b.push(I::M2 { op: 2, d: 20, a: M::R(20), b: M::R(20) });
+        b.extend(pairs(8, false).into_iter().map(|i| match i {
+            I::Br(op, 1) => I::Br(op, 1 + c),
+            I::Label(1) => I::Label(1 + c),
+            i => i,
+        }));
+    }
+    super::lower::REORDERED.set((0, 0, 0));
+    alone(&native(&b, 64)).expect("as before");
+    let (n, was, is) = super::lower::REORDERED.get();
+    assert!(n >= 10 && was > 60_000 && is < 64, "{n}: {was} to {is}");
+}
