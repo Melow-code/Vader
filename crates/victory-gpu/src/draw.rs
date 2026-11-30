@@ -4637,6 +4637,7 @@ impl State {
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.counts.direct();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -5386,6 +5387,7 @@ impl State {
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     self.publish_planes(list);
+                    list.counts.direct();
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -5880,6 +5882,7 @@ impl State {
             }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.publish_planes(list);
+            list.counts.direct();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -6065,6 +6068,7 @@ impl State {
             };
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.publish_planes(list);
+            list.counts.direct();
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -6488,6 +6492,7 @@ impl State {
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
+        list.counts.indirect();
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
