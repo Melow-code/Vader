@@ -325,6 +325,24 @@ pub(crate) fn off() -> bool {
     asked() == Asked::Off
 }
 
+/// Exact views kept, in MB (`VICTORY_EXACT_POOL_MB`).
+pub(crate) fn exact_pool_mb(limited: bool) -> u64 {
+    exact_pool_as(asked(), limited, keeps().exact_pool_mb)
+}
+
+fn exact_pool_as(asked: Asked, limited: bool, profile: u64) -> u64 {
+    profile
+}
+
+/// Whether the PC is at its edge, where the profile minds it.
+pub(crate) fn edge() -> bool {
+    edge_counts(asked(), crate::memwatch::now())
+}
+
+fn edge_counts(asked: Asked, state: crate::memwatch::State) -> bool {
+    state == crate::memwatch::State::Edge
+}
+
 /// A switch that is on or off as `name` says, else as the profile does: `0`
 /// off, anything else on.
 pub(crate) fn on_or(name: &str, profile: bool) -> bool {

@@ -3972,6 +3972,11 @@ impl HostHeap {
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_flip(&self) -> usize {
+        self.texture_slots_flip_at(crate::frame::current())
+    }
+
+    /// [`HostHeap::texture_slots_flip`] at `frame`.
+    fn texture_slots_flip_at(&self, frame: u64) -> usize {
         self.texture_slots_unsent();
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
@@ -4073,7 +4078,7 @@ impl HostHeap {
             LATE[5].fetch_add(1, Relaxed);
             // (One whose view could not be made: a few times. One whose memory
             // is away waits for that in the queue.)
-            if !made || self.texture_slot_again(index, handle, crate::frame::current()).is_ok() {
+            if !made || self.texture_slot_again(index, handle, frame).is_ok() {
                 self.texture_slot_read_again(index);
             }
         }
@@ -8253,6 +8258,48 @@ mod tests {
         assert!(!heap.texture_slot_flips(1, mine));
         let due: Vec<u32> = heap.texture_slots_due(u64::MAX, 8).0.into_iter().map(|d| d.0).collect();
         assert_eq!(due, [1]);
+    }
+
+    /// A flip lost again before its slot is to be tried again, of a slot that
+    /// has left the queue, is not forgotten: it is tried when its wait is over.
+    #[test]
+    fn a_flip_lost_during_its_wait_is_tried_after_it() {
+        let (Some(_host), Some(heap)) = (host(), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5], desc[11]) = (98, 4, 5768, 1, 0x7fea);
+        let mut record = Box::new([0u64; 4]);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        super::super::record(record.as_mut_ptr() as u64, view);
+        let handle = record.as_ptr() as u64;
+        // (Not late, of a slot that shows nothing: it cannot be made.)
+        let lose = || {
+            let heap = std::ptr::from_ref(&heap) as usize;
+            FLIPS.lock().unwrap().push(Flip { after: 0, heap, index: 1, handle, key: record_key(handle), late: None });
+        };
+        let served = || {
+            let due = heap.texture_slots_due(u64::MAX, 8).0;
+            due.iter().for_each(|&(index, write)| heap.texture_slot_done(index, write, None));
+            due.into_iter().map(|d| d.0).collect::<Vec<_>>()
+        };
+        lose();
+        heap.texture_slots_flip();
+        assert_eq!(served(), [1], "the first time at once");
+        lose();
+        heap.texture_slots_flip();
+        assert_eq!(served(), [0u32; 0], "it waits");
+        heap.texture_slots_flip_at(crate::frame::current() + 1000);
+        assert_eq!(served(), [1], "its wait is over");
+        assert_eq!(heap.test_tried(1).unwrap().1, 2, "counted as a try");
+        heap.texture_slots_flip_at(crate::frame::current() + 2000);
+        assert_eq!(served(), [0u32; 0], "once");
+        // One the title writes anew meanwhile is that write's.
+        lose();
+        heap.texture_slots_flip_at(crate::frame::current() + 1000);
+        record.fill(0);
+        heap.texture_slots_flip_at(crate::frame::current() + (1 << 20));
+        assert_eq!(served(), [0u32; 0], "another record");
     }
 
     /// A slot whose texture waits for room shows no other texture of that

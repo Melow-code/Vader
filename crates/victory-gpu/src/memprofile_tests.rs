@@ -151,3 +151,20 @@ fn model_what_a_16_gb_pc_is_asked_for() {
     let gone = SERIES_S.caches(Keeps::of(Ram::Large, Card::Large)) - SERIES_S.caches(small);
     assert!((3_000..=3_700).contains(&gone), "{gone}");
 }
+
+/// 0.1.0 kept 256 MB of exact views on PCs of 32 GiB and less.
+#[test]
+fn off_keeps_the_exact_views_it_kept() {
+    assert_eq!(exact_pool_as(Asked::Off, true, 320), 256);
+    assert_eq!(exact_pool_as(Asked::Off, false, 320), 320);
+    assert_eq!(exact_pool_as(Asked::Auto, true, 128), 128);
+}
+
+/// The PC at its edge gates and frees nothing with the profile off.
+#[test]
+fn off_knows_no_edge() {
+    use crate::memwatch::State;
+    assert!(!edge_counts(Asked::Off, State::Edge));
+    assert!(edge_counts(Asked::Auto, State::Edge) && edge_counts(Asked::As(16 * GIB, None), State::Edge));
+    assert!(!edge_counts(Asked::Auto, State::Short));
+}
