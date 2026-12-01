@@ -228,7 +228,7 @@ pipelines into one`.
 ## The first run with frame generation in the title
 
 Switches: `VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality VICTORY_FRAMEGEN=1
-VICTORY_THIN=1 VICTORY_NATIVE_1440P=1`, Series X (the launcher: `-FrameGen`).
+VICTORY_THIN=1 VICTORY_NATIVE_1440P=1`, Series X (`play --framegen`).
 Before it, once: `victory upscaler-check --present` (below, line 1).
 
 1. Without the title: `frame generation: 180 presents, 180 with it on, 360

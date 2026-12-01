@@ -183,7 +183,7 @@ speed, in the picture and in simply being able to play it:
   WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
-- **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
+- **`victory get-dlss`** (once `Get-NVIDIA-DLSS.cmd`): the eight NVIDIA files that are loaded, about
   70 MB, taken out of NVIDIA's 263 MB release without downloading the rest.
   NVIDIA's licence does not let a repository carry them, so they come from
   NVIDIA.
