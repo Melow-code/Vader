@@ -27,19 +27,21 @@
 //!
 //! **2. One frame graph.** The title's list calls become typed commands
 //! ([`command`]) when they are called. A closed list is one recording. A
-//! submission replays each recording once, in the title's order, and the
-//! recording is consumed by it ([`graph`]). There is no second recorded
+//! submission replays each of its recordings once, in the title's order
+//! ([`graph`]); a recording is never changed after its close. There is no second recorded
 //! form, and no host list is kept across submissions.
 //!
 //! **3. Lifetimes by fences.** A recording holds every object it names. A
 //! host resource is freed only when the fence of the last submission that
-//! named it has been reached ([`fence`]). A list or allocator reset waits
-//! for what the title already submitted from it.
+//! named it has been reached ([`fence`]). A list reset frees nothing that
+//! work in flight may name: what the list handed the title is retired
+//! behind the submissions made so far ([`graph::retire`]).
 //!
 //! **4. `unsafe` in small named modules.** The title hands us raw pointers
 //! and expects raw layouts. Those meet Rust in [`abi::object`] (object
 //! headers and call tables), [`abi::read`] (reading what a call points at),
-//! [`memory::title`] (reading title memory), and `host::raw` (the host's
+//! [`abi::layout`] (the structures themselves),
+//! [`memory::title`] (reading title memory), and `host::raw` and `host::d3d` (the host's
 //! own unsafe API). Each states why it is sound. Everything else, and every
 //! interface between modules, is typed and safe.
 //!

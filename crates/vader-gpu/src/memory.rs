@@ -11,7 +11,7 @@
 //!   they give the [`class::Owner`].
 //! * [`ledger`]: a range of title memory is claimed by one owner. A second
 //!   claim over the same bytes with another owner is refused by name.
-//! * [`release`]: bytes the title owns go to the card at release points
+//! * [`mod@release`]: bytes the title owns go to the card at release points
 //!   (a submission that names them): the whole range the first time, then
 //!   only pages the write watch reported, and a counter says how many
 //!   bytes were copied without that proof.
