@@ -78,7 +78,47 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Device creation by our own renderer (`VADER_RENDERER=1`): the same
+/// allocator of the title for resource memory, then `vader-gpu`'s device.
+/// Nothing of `victory-gpu` is called.
+extern "system" fn create_device_ours(
+    adapter: *const u8,
+    parameters: *const u32,
+    iid: *const vader_gpu::abi::iid::Iid,
+    out: *mut vader_gpu::abi::This,
+) -> vader_gpu::abi::Hresult {
+    vader_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    vader_gpu::dxgi::use_title_memory(gpu_optimal as u64, standard as u64);
+    vader_gpu::device::create(adapter, parameters, iid, out)
+}
+
+/// The module's exports with our own renderer: the same names, in the
+/// same order, bound to `vader-gpu`.
+fn exports_ours() -> Vec<HleExport> {
+    use vader_gpu::{device, root};
+    let export = |name, address| HleExport { name, address };
+    vec![
+        export("D3D12ConfigureVirtualMemoryX", device::configure_virtual_memory as *const () as usize),
+        export("D3D12XboxCreateDevice", create_device_ours as *const () as usize),
+        export("D3D12SerializeRootSignature", root::serialize as *const () as usize),
+        export("D3D12SerializeVersionedRootSignature", root::serialize_versioned as *const () as usize),
+        export("D3D12CreateRootSignatureDeserializer", root::create_deserializer as *const () as usize),
+        export("IID_ID3D12Device", (&raw const device::IID) as usize),
+    ]
+}
+
 pub(crate) fn module() -> HleModule {
+    // The one switch between the two renderers. Unset (the default), the
+    // list below is used exactly as before.
+    if vader_gpu::enabled() {
+        return HleModule { name: "d3d12x", dlls: &["d3d12_xs.dll"], exports: exports_ours() };
+    }
+    module_victory()
+}
+
+/// The exports of the old runtime, unchanged.
+fn module_victory() -> HleModule {
     HleModule {
         name: "d3d12x",
         dlls: &["d3d12_xs.dll"],
@@ -133,5 +173,45 @@ mod tests {
         };
         // SAFETY: the address is our static id.
         assert_eq!(unsafe { *(address as *const [u8; 16]) }, device::IID);
+    }
+}
+
+#[cfg(test)]
+mod renderer_switch_tests {
+    use super::*;
+
+    fn bound(module: &HleModule) -> Vec<(&'static str, usize)> {
+        module.exports.iter().map(|e| (e.name, e.address)).collect()
+    }
+
+    /// The default path: with `VADER_RENDERER` unset the module binds
+    /// exactly what the old runtime's list binds, device creation included.
+    #[test]
+    fn without_the_variable_the_old_exports_are_bound_unchanged() {
+        assert!(!vader_gpu::asks(None));
+        if std::env::var_os("VADER_RENDERER").is_some() {
+            return; // the run asked for ours: nothing to compare
+        }
+        let (now, old) = (module(), module_victory());
+        assert_eq!(bound(&now), bound(&old));
+        assert_eq!((now.name, now.dlls), (old.name, old.dlls));
+        let created = now.exports.iter().find(|e| e.name == "D3D12XboxCreateDevice").unwrap();
+        assert_eq!(created.address, create_device as *const () as usize);
+    }
+
+    /// Ours binds the same names in the same order, each to another
+    /// address: no export of the old runtime is left in the list.
+    #[test]
+    fn our_exports_replace_every_one_of_the_old() {
+        let (ours, old) = (exports_ours(), module_victory().exports);
+        assert_eq!(ours.len(), old.len());
+        for (ours, old) in ours.iter().zip(&old) {
+            assert_eq!(ours.name, old.name);
+            assert_ne!(ours.address, old.address, "{}", ours.name);
+        }
+        // The id the title imports as data is the device's.
+        let id = ours.iter().find(|e| e.name == "IID_ID3D12Device").unwrap();
+        // SAFETY: the address is our static id.
+        assert_eq!(unsafe { *(id.address as *const [u8; 16]) }, victory_gpu::device::IID);
     }
 }

@@ -278,6 +278,10 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    // Our renderer decides who owns memory from what the title states here.
+    if !at.is_null() && vader_gpu::enabled() {
+        vader_gpu::memory::note_protection(at as u64, size as u64, asked);
+    }
     at
 }
 

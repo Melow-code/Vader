@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 victory-core.workspace = true
 victory-gpu.workspace = true
+# Our own renderer, used in place of victory-gpu with VADER_RENDERER=1.
+vader-gpu.workspace = true
 victory-loader.workspace = true
 victory-pe.workspace = true
 victory-formats.workspace = true
