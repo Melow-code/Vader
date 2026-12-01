@@ -112,26 +112,42 @@ impl Pipeline {
     }
 
     /// The translation of every stage, made on first use and kept, with
-    /// the reason kept too when a stage does not translate.
+    /// the reason kept too when a stage does not translate. It runs on a
+    /// thread of ours: the translator recurses as deep as the program does,
+    /// and the title's own threads have the stacks the title gave them.
     pub fn translated(&self) -> Result<&Translated, &str> {
         self.translated
             .get_or_init(|| {
-                let mut stages = Vec::new();
-                let mut read = Vec::new();
-                for shader in &self.shaders {
-                    let host = victory_shader::emit::translate(&shader.container)
-                        .map_err(|e| format!("the {} shader {} does not translate: {e}", shader.stage.name(), shader.name()))?;
-                    let from = tables::of_container(&shader.container, host.stage)
-                        .map_err(|e| format!("the {} shader {}: {e}", shader.stage.name(), shader.name()))?;
-                    read.push(from);
-                    stages.push(host);
-                }
-                let layout = layout::layout(&stages).map_err(|e| e.to_string())?;
-                Ok(Translated { stages, tables: read, layout })
+                let shaders = &self.shaders;
+                std::thread::scope(|scope| {
+                    std::thread::Builder::new()
+                        .name("vader-translate".to_owned())
+                        .stack_size(64 << 20)
+                        .spawn_scoped(scope, || translate(shaders))
+                        .map_err(|e| format!("no thread to translate on: {e}"))?
+                        .join()
+                        .unwrap_or_else(|_| Err("the translator panicked".to_owned()))
+                })
             })
             .as_ref()
             .map_err(String::as_str)
     }
+}
+
+/// Every stage of a pipeline, translated, with what each reads.
+fn translate(shaders: &[Shader]) -> Result<Translated, String> {
+    let mut stages = Vec::new();
+    let mut read = Vec::new();
+    for shader in shaders {
+        let host = victory_shader::emit::translate(&shader.container)
+            .map_err(|e| format!("the {} shader {} does not translate: {e}", shader.stage.name(), shader.name()))?;
+        let from = tables::of_container(&shader.container, host.stage)
+            .map_err(|e| format!("the {} shader {}: {e}", shader.stage.name(), shader.name()))?;
+        read.push(from);
+        stages.push(host);
+    }
+    let layout = layout::layout(&stages).map_err(|e| e.to_string())?;
+    Ok(Translated { stages, tables: read, layout })
 }
 
 fn copy_shader(stage: Stage, code: Bytecode) -> Option<Shader> {

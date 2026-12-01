@@ -2875,6 +2875,12 @@ fn materialize(at: usize, len: usize) -> bool {
     materialize_for(at, len, Touch::Asked)
 }
 
+/// [`materialize`] for our own renderer, which reads title memory through
+/// the kernel (`vader_gpu::memory::title::use_make_real`).
+pub(super) fn make_real(at: usize, len: usize) -> bool {
+    materialize(at, len)
+}
+
 /// [`materialize`]; `touch`: what asks, for the counts.
 fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
     if !maybe_lazy(at, len.max(1)) {

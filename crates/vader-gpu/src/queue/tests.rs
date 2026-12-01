@@ -89,3 +89,55 @@ fn a_present_shows_the_first_planes_resource_or_is_refused() {
     release(this);
     graph::test_reset(None);
 }
+
+#[test]
+fn the_second_plane_is_72_bytes_behind_the_first_and_shown_over_it() {
+    use std::sync::{Arc, Mutex};
+    /// What was asked to be shown.
+    struct Shown(Arc<Mutex<Vec<(u64, Option<u64>)>>>);
+    impl graph::Card for Shown {
+        fn run(&mut self, _: crate::fence::Serial, _: Vec<graph::Step>) {}
+        fn completed(&mut self) -> crate::fence::Serial {
+            crate::fence::Serial(0)
+        }
+        fn wait(&mut self, _: crate::fence::Serial) {}
+        fn present(&mut self, plane: &Ref<Resource>, overlay: Option<&Ref<Resource>>, _: crate::fence::Serial) {
+            self.0.lock().unwrap().push((plane.serial(), overlay.map(|o| o.serial())));
+        }
+    }
+    let _one = graph::test_lock();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    graph::test_reset(Some(Box::new(Shown(shown.clone()))));
+    let desc = crate::abi::layout::ResourceDesc {
+        dimension: 3,
+        width: 16,
+        height: 16,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        flags: 1,
+        ..Default::default()
+    };
+    let heap = crate::abi::layout::HeapProperties { kind: 1, ..Default::default() };
+    let texture = || {
+        let mut out: This = std::ptr::null();
+        let made = crate::resource::create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &iid::RESOURCE, &mut out);
+        assert_eq!(made, S_OK);
+        out
+    };
+    let (scene, interface) = (texture(), texture());
+    let serials = [scene, interface].map(|t| object::cast::<Resource>(t).unwrap().serial());
+    let pointers = [scene as u64, interface as u64];
+    // Two planes of nine words each: token, count, where the resource is.
+    let mut planes = [0u64; 18];
+    planes[1..3].copy_from_slice(&[1, (&raw const pointers[0]) as u64]);
+    planes[10..12].copy_from_slice(&[1, (&raw const pointers[1]) as u64]);
+    assert_eq!(present(std::ptr::null(), 2, planes.as_ptr().cast(), std::ptr::null()), S_OK);
+    assert_eq!(present(std::ptr::null(), 1, planes.as_ptr().cast(), std::ptr::null()), S_OK);
+    assert_eq!(*shown.lock().unwrap(), vec![(serials[0], Some(serials[1])), (serials[0], None)]);
+    graph::test_reset(None);
+    for texture in [scene, interface] {
+        object::release::<Resource>(texture);
+    }
+}

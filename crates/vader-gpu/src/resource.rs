@@ -31,7 +31,11 @@ use crate::memory::title::Block;
 use crate::memory::{self, Span};
 
 pub mod footprint;
+mod live;
+pub mod placed;
 pub mod upload;
+
+pub use live::find;
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut core::ffi::c_void;
 pub type FreeRoutine = extern "system" fn(*mut core::ffi::c_void, u64);
@@ -108,6 +112,22 @@ impl Resource {
         self.disputed.as_deref().map_or(Ok(()), Err)
     }
 
+    /// A resource of ours over title memory, which claims nothing and which
+    /// the title holds no pointer to.
+    fn unclaimed(desc: ResourceDesc, heap: HeapProperties, span: Span, backing: Backing) -> object::Ref<Resource> {
+        let made = build(desc, heap, 0, span, backing, Owner::Title, None, None);
+        let (serial, at) = (made.serial, (&raw const *made) as usize);
+        let held = object::Ref::new(made);
+        live::add(serial, span.start, at);
+        held
+    }
+
+    /// What was asked for at the last release point did not reach the card:
+    /// the next one copies everything.
+    pub fn release_failed(&self) {
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = Known::Never;
+    }
+
     /// The pieces of this title-owned resource to copy to the card now.
     /// Remembers that they were asked for: call it once per release point.
     pub fn release(&self) -> Vec<Span> {
@@ -120,7 +140,7 @@ impl Resource {
 
 impl Drop for Resource {
     fn drop(&mut self) {
-        live().remove(&self.serial);
+        live::remove(self.serial, self.span.start);
         crate::descriptor::forget_resource(self.serial);
         if let Some(claim) = self.claim {
             memory::with(|shared| shared.ledger.free(self.span, claim));
@@ -131,23 +151,34 @@ impl Drop for Resource {
     }
 }
 
-/// Live resources by serial: views name a resource by serial, so a view
-/// of a released resource finds nothing instead of freed memory.
-static LIVE: Mutex<std::collections::BTreeMap<u64, usize>> = Mutex::new(std::collections::BTreeMap::new());
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
-fn live() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, usize>> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A reference to the live resource with this serial.
-pub fn find(serial: u64) -> Option<object::Ref<Resource>> {
-    let live = live();
-    let at = *live.get(&serial)?;
-    // Under the lock: a resource being dropped waits for it to leave the
-    // map, so the pointer is still a resource; `of_alive` refuses one
-    // whose count already reached zero.
-    object::Ref::of_alive(at as This)
+#[allow(clippy::too_many_arguments)] // the fields themselves
+fn build(
+    desc: ResourceDesc,
+    heap: HeapProperties,
+    heap_flags: u32,
+    span: Span,
+    backing: Backing,
+    owner: Owner,
+    claim: Option<ClaimId>,
+    disputed: Option<String>,
+) -> Box<Resource> {
+    Box::new(Resource {
+        header: Header::new(&RESOURCE_FUNCTIONS),
+        desc,
+        heap,
+        heap_flags,
+        serial: SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
+        span,
+        owner,
+        backing,
+        claim,
+        disputed,
+        known: Mutex::new(Known::Never),
+        #[cfg(windows)]
+        host: Default::default(),
+    })
 }
 
 /// A placed resource over pages of more than one protection, or over pages
@@ -190,26 +221,11 @@ fn hand_out(
             (None, Some(why))
         }
     };
-    let serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
-    let resource = Box::new(Resource {
-        header: Header::new(&RESOURCE_FUNCTIONS),
-        desc,
-        heap,
-        heap_flags,
-        serial,
-        span,
-        owner,
-        backing,
-        claim,
-        disputed,
-        known: Mutex::new(Known::Never),
-        #[cfg(windows)]
-        host: Default::default(),
-    });
-    let at = (&raw const *resource) as usize;
+    let resource = build(desc, heap, heap_flags, span, backing, owner, claim, disputed);
+    let (serial, at) = (resource.serial, (&raw const *resource) as usize);
     let hr = object::hand_out(resource, wanted, out);
     if hr == S_OK {
-        live().insert(serial, at);
+        live::add(serial, span.start, at);
     }
     hr
 }

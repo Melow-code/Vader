@@ -16,6 +16,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod names;
+pub mod reasons;
 
 pub const SLOTS: usize = 160;
 
@@ -249,6 +250,10 @@ pub fn log_report() {
         served = %served.join("; "),
         "vader-gpu interface census since the start"
     );
+    let reasons: Vec<String> = reasons::report().into_iter().map(|(why, n)| format!("{n} x {why}")).collect();
+    if !reasons.is_empty() {
+        tracing::info!(reasons = %reasons.join("; "), "vader-gpu refusals and notes since the start");
+    }
 }
 
 #[cfg(test)]

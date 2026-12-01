@@ -91,6 +91,8 @@ extern "system" fn create_device_ours(
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     vader_gpu::dxgi::use_title_memory(gpu_optimal as u64, standard as u64);
     vader_gpu::census::use_title_image(crate::runtime::main_image().unwrap_or(0) as u64);
+    vader_gpu::memory::title::use_make_real(super::xmem::make_real);
+    vader_gpu::resource::upload::use_pipes(victory_gpu::console::current().pipes());
     vader_gpu::device::create(adapter, parameters, iid, out)
 }
 

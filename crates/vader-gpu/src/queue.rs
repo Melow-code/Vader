@@ -199,22 +199,34 @@ pub fn frames() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// `PresentX(plane count, planes, parameters)`: the first plane's first
-/// resource is shown. More planes (the title's overlay) are named.
+/// Bytes between the planes of a present: the part we read ([`Plane`]),
+/// then source rectangles, destinations, a colour space and options
+/// (`victory-gpu`'s `RetailPlane`).
+const PLANE_STRIDE: usize = 72;
+
+/// The texture plane `index` shows, if it shows one of ours.
+fn plane_texture(planes: *const Plane, index: usize) -> Option<Ref<Resource>> {
+    let plane = read::value(planes.cast::<u8>().wrapping_add(index * PLANE_STRIDE).cast::<Plane>())?;
+    let first = read::value(plane.resources as *const u64).filter(|_| plane.count > 0)?;
+    Ref::<Resource>::of(first as This)
+}
+
+/// `PresentX(plane count, planes, parameters)`: the first resource of the
+/// first plane, and over it that of the second (the title's interface).
 extern "system" fn present(_: This, planes: u32, plane_parameters: *const Plane, _parameters: *const u8) -> Hresult {
     census::called(census::Kind::Queue, 30);
-    let Some(plane) = read::value(plane_parameters) else {
+    if planes == 0 || plane_parameters.is_null() {
         return E_INVALIDARG;
-    };
-    if planes > 1 {
-        census::unsupported_use(census::Kind::Queue, 30, format_args!("{planes} planes: only the first is shown"));
     }
-    let first = read::value(plane.resources as *const u64).filter(|_| plane.count > 0).unwrap_or(0);
-    let Some(resource) = Ref::<Resource>::of(first as This) else {
+    if planes > 2 {
+        census::unsupported_use(census::Kind::Queue, 30, format_args!("{planes} planes: only the first two are shown"));
+    }
+    let Some(resource) = plane_texture(plane_parameters, 0) else {
         census::unsupported_use(census::Kind::Queue, 30, format_args!("a present without a resource of ours"));
         return E_INVALIDARG;
     };
-    graph::present(&resource);
+    let overlay = if planes > 1 { plane_texture(plane_parameters, 1) } else { None };
+    graph::present(&resource, overlay.as_ref());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() || frame.is_multiple_of(600) {
         let counts = graph::counts();

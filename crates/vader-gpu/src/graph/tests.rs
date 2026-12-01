@@ -24,7 +24,7 @@ impl Card for Hand {
         let mut done = self.done.lock().unwrap();
         *done = (*done).max(serial.0);
     }
-    fn present(&mut self, _: &Ref<Resource>, _: Serial) {}
+    fn present(&mut self, _: &Ref<Resource>, _: Option<&Ref<Resource>>, _: Serial) {}
 }
 
 fn fence() -> Held {

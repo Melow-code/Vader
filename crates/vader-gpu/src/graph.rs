@@ -30,6 +30,7 @@ use crate::memory::title;
 use crate::resource::Resource;
 
 pub mod barrier;
+pub mod dump;
 pub mod geometry;
 pub mod replay;
 #[cfg(test)]
@@ -45,8 +46,9 @@ pub trait Card: Send {
     fn completed(&mut self) -> Serial;
     /// Returns once the card has finished `serial`.
     fn wait(&mut self, serial: Serial);
-    /// Shows `plane` once the work up to `serial` is done.
-    fn present(&mut self, plane: &Ref<Resource>, serial: Serial);
+    /// Shows `plane`, with `overlay` over it, once the work up to `serial`
+    /// is done.
+    fn present(&mut self, plane: &Ref<Resource>, overlay: Option<&Ref<Resource>>, serial: Serial);
 }
 
 /// What the line counts, since the start.
@@ -214,13 +216,14 @@ pub fn block_until(met: impl Fn() -> bool) {
     }
 }
 
-/// The title presents `plane`: shown once everything submitted is done.
-pub fn present(plane: &Ref<Resource>) {
+/// The title presents `plane`, with `overlay` over it: shown once
+/// everything submitted is done.
+pub fn present(plane: &Ref<Resource>, overlay: Option<&Ref<Resource>>) {
     with_line(|line| {
         line.counts.presents += 1;
         let serial = line.order.submitted();
         if let Some(card) = line.card.as_mut() {
-            card.present(plane, serial);
+            card.present(plane, overlay, serial);
         }
         line.settle();
     });

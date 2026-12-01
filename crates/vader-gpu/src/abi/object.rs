@@ -157,6 +157,16 @@ unsafe impl<T: Kind> Send for Ref<T> {}
 unsafe impl<T: Kind> Sync for Ref<T> {}
 
 impl<T: Kind> Ref<T> {
+    /// An object of ours that the title holds no pointer to, with one
+    /// reference: this one.
+    pub fn new(object: Box<T>) -> Ref<T> {
+        let at = Box::into_raw(object);
+        add_ref(at.cast_const().cast());
+        // SAFETY: a box's pointer is not null, and the count just became
+        // one, which is this reference.
+        Ref(unsafe { std::ptr::NonNull::new_unchecked(at) })
+    }
+
     /// One more reference to the `T` at `this`; `None` if it is not one.
     pub fn of(this: This) -> Option<Ref<T>> {
         let object = cast::<T>(this)?;

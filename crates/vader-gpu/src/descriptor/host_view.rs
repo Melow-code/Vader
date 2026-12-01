@@ -109,7 +109,14 @@ pub fn texture_read(desc: Option<[u32; 10]>, texture: &ResourceDesc) -> Result<[
             whole
         }
     };
-    view[0] = view_format(view[0], texture.format)?;
+    view[0] = match view_format(view[0], texture.format)? {
+        // Depth is read through the format of its one readable plane.
+        20 => 21,
+        40 => 41,
+        45 => 46,
+        55 => 56,
+        other => other,
+    };
     let bad = ViewError::Dimension { view: view[1], resource: texture.dimension };
     let shape = Shape::read(view[1]).ok_or(bad)?;
     if shape.of() != texture.dimension {
@@ -125,9 +132,12 @@ pub fn texture_read(desc: Option<[u32; 10]>, texture: &ResourceDesc) -> Result<[
         return Err(ViewError::Level(view[4], levels));
     }
     view[5] = view[5].min(levels - view[4]).max(1);
+    let slices = u32::from(texture.depth_or_array_size.max(1));
+    if (shape == Shape::Cube && slices < 6) || (shape == Shape::CubeArray && u64::from(view[6]) + 6 * u64::from(view[7]) > u64::from(slices)) {
+        return Err(bad);
+    }
     // Array views: the slices the texture has.
     if matches!(shape, Shape::OneArray | Shape::TwoArray) {
-        let slices = u32::from(texture.depth_or_array_size.max(1));
         if view[6] >= slices {
             return Err(bad);
         }
@@ -270,6 +280,11 @@ mod tests {
         assert_eq!(of([28, 6, 0, 0, 0, 1, 0, 0, 0, 0]), Err(ViewError::Dimension { view: 6, resource: 3 }));
         assert_eq!(of([28, 4, 0, 0, 3, 1, 0, 0, 0, 0]), Err(ViewError::Level(3, 1)));
         assert_eq!(texture_read(None, &texture(27, 1, 1)), Err(ViewError::Undescribed(27)));
+        assert!(of([28, 9, 0, 0, 0, 1, 0, 0, 0, 0]).is_err(), "a cube of one face");
+        assert!(texture_read(Some([28, 9, 0, 0, 0, 1, 0, 0, 0, 0]), &texture(28, 1, 6)).is_ok());
+        let cubes = |count| texture_read(Some([28, 10, 0, 0, 0, 1, 0, count, 0, 0]), &texture(28, 1, 12));
+        assert!(cubes(2).is_ok() && cubes(3).is_err());
+        assert_eq!(texture_read(None, &texture(40, 1, 1)).unwrap()[0], 41, "depth is read as its one plane");
         let array = texture_read(Some([28, 5, 0, 0, 0, 1, 4, 9, 0, 0]), &texture(28, 1, 6)).unwrap();
         assert_eq!(array[6..8], [4, 2]);
     }

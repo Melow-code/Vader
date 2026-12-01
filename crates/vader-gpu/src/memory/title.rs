@@ -22,6 +22,20 @@ pub struct Unreadable {
     pub span: Span,
 }
 
+/// Makes views of the range real memory, where the runtime keeps them in
+/// its books alone; whether it made any.
+pub type MakeReal = fn(usize, usize) -> bool;
+static MAKE_REAL: std::sync::OnceLock<MakeReal> = std::sync::OnceLock::new();
+
+/// The runtime can keep the title's views of physical pages in its books
+/// until the title's CPU touches them (`victory-hle`'s soft views). The
+/// kernel does not know such a view: a read of it fails, and this is asked
+/// before the read is made again. Named by the runtime before the device
+/// exists.
+pub fn use_make_real(make_real: MakeReal) {
+    let _ = MAKE_REAL.set(make_real);
+}
+
 /// Copies `span` of title memory into `into` (whose length is the span's).
 pub fn read(span: Span, into: &mut [u8]) -> Result<(), Unreadable> {
     if span.len as usize != into.len() || span.start == 0 {
@@ -34,22 +48,27 @@ pub fn read(span: Span, into: &mut [u8]) -> Result<(), Unreadable> {
     {
         use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let mut done = 0usize;
-        // SAFETY: the destination is our own buffer of `into.len()` bytes;
-        // the kernel checks the source and fails if it is not readable.
-        let ok = unsafe {
-            ReadProcessMemory(
-                GetCurrentProcess(),
-                span.start as *const _,
-                into.as_mut_ptr().cast(),
-                into.len(),
-                &mut done,
-            )
+        let mut whole = || {
+            let mut done = 0usize;
+            // SAFETY: the destination is our own buffer of `into.len()`
+            // bytes; the kernel checks the source and fails if it is not
+            // readable.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    span.start as *const _,
+                    into.as_mut_ptr().cast(),
+                    into.len(),
+                    &mut done,
+                )
+            };
+            ok != 0 && done == into.len()
         };
-        if ok == 0 || done != into.len() {
-            return Err(Unreadable { span });
+        let made_real = || MAKE_REAL.get().is_some_and(|make| make(span.start as usize, span.len as usize));
+        if whole() || (made_real() && whole()) {
+            return Ok(());
         }
-        Ok(())
+        Err(Unreadable { span })
     }
     #[cfg(not(windows))]
     {
@@ -59,6 +78,27 @@ pub fn read(span: Span, into: &mut [u8]) -> Result<(), Unreadable> {
         into.copy_from_slice(source);
         Ok(())
     }
+}
+
+/// The readable bytes of `span`, up to the first page that is not: for
+/// memory whose end the title does not say (a root view has an address and
+/// no size).
+pub fn read_prefix(span: Span) -> Vec<u8> {
+    if let Ok(all) = read_vec(span) {
+        return all;
+    }
+    let page = super::release::PAGE;
+    let mut out = Vec::new();
+    let mut at = span.start;
+    while at < span.end() {
+        let end = ((at / page + 1) * page).min(span.end());
+        match read_vec(Span::new(at, end - at)) {
+            Ok(bytes) => out.extend(bytes),
+            Err(_) => break,
+        }
+        at = end;
+    }
+    out
 }
 
 /// `span` of title memory as a new buffer.

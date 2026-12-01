@@ -7,47 +7,70 @@
 //! every step of a submission, with the objects it names, until the
 //! host's fence says the card has run it.
 //!
-//! # What is written
+//! # Map
 //!
-//! The device, one direct queue, its fence; render targets the card owns;
-//! clears; the present of a plane (copied into a swap chain of the
-//! plane's size, which DXGI stretches to the window).
+//! [`pipeline`] makes the host's pipelines, [`bind`] the descriptors,
+//! [`textures`] and [`uploads`] the bytes, [`draw`] records one draw,
+//! [`present`] shows the planes. [`d3d`] and [`raw`] hold the unsafe calls.
 //!
-//! # What is not, and is refused by name
+//! # What is refused by name
 //!
-//! Draws: the host pipeline (root signature and pipeline state from
-//! [`crate::pipeline::layout`]), the mirror of the title's view and
-//! sampler heaps, the upload of title-owned textures (detiled by
-//! `victory-formats`) and of vertex, index and constant data. Depth
-//! clears. Each refusal goes through the census once, and the step is
-//! dropped: nothing is drawn in its place.
+//! Stages other than vertex and pixel, compute, copies, write views, whole
+//! heaps indexed by a shader, buffers a shader wrote. A refusal is said
+//! once per reason, and its work is dropped: nothing is drawn in its place.
 
 use std::sync::OnceLock;
 
 use crate::abi::object::Ref;
-use crate::census;
+use crate::census::{self, reasons};
 use crate::fence::{Recycler, Serial};
-use crate::graph::barrier::Need;
+use crate::graph::dump::Dump;
 use crate::graph::{Card, Step};
-use crate::memory::class::Owner;
-use crate::resource::Resource;
+use crate::resource::{Resource, placed};
 
+pub mod bind;
 pub mod d3d;
+pub mod draw;
 pub mod pipeline;
+pub mod present;
 pub mod raw;
+pub mod textures;
+pub mod uploads;
 
-/// The card's side of a resource: made on first use, with the reason
-/// kept when it cannot be made.
-pub type ResourceSlot = OnceLock<Result<d3d::Texture, String>>;
-/// The card's side of a descriptor heap: not written yet (see the module
-/// notes).
-pub type HeapSlot = ();
+pub use bind::Work;
 pub use pipeline::PipelineSlot;
+pub use textures::ResourceSlot;
+
+/// The card's side of a descriptor heap: none, tables are copied from the
+/// title's records for each draw ([`bind`]).
+pub type HeapSlot = ();
 
 static GPU: OnceLock<Result<d3d::Gpu, String>> = OnceLock::new();
 
 fn gpu() -> Option<&'static d3d::Gpu> {
     GPU.get()?.as_ref().ok()
+}
+
+/// What the host did, since the start.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counts {
+    pub draws: u64,
+    pub dropped: u64,
+    pub rows: u64,
+    pub textures: u64,
+    pub texture_bytes: u64,
+    pub buffer_bytes: u64,
+}
+
+impl Counts {
+    fn add(&mut self, other: Counts) {
+        self.draws += other.draws;
+        self.dropped += other.dropped;
+        self.rows += other.rows;
+        self.textures += other.textures;
+        self.texture_bytes += other.texture_bytes;
+        self.buffer_bytes += other.buffer_bytes;
+    }
 }
 
 /// Makes the host device and installs it as the graph's card. Called
@@ -57,16 +80,25 @@ pub fn start() -> Result<(), String> {
     if crate::graph::has_card() {
         return Ok(());
     }
-    let views = gpu.target_views(false, 64)?;
-    tracing::info!("vader-gpu: host D3D12 device ready (our renderer; the old runtime makes none)");
-    crate::graph::install(Box::new(Host {
+    let host = Host {
         gpu,
-        views,
+        heaps: bind::Heaps::new(gpu)?,
+        uploads: uploads::Uploads::default(),
+        colors: gpu.target_views(false, 64)?,
+        depths: gpu.target_views(true, 16)?,
+        composer: None,
         swap: None,
         resting: Recycler::default(),
         in_flight: Vec::new(),
         planes: Vec::new(),
-    }));
+        dump: Dump::default(),
+        counts: Counts::default(),
+        presents: 0,
+        last: Serial(0),
+        busy: std::time::Duration::ZERO,
+    };
+    tracing::info!("vader-gpu: host D3D12 device ready (our renderer; the old runtime makes none)");
+    crate::graph::install(Box::new(host));
     Ok(())
 }
 
@@ -75,46 +107,35 @@ pub fn removed_reason() -> i32 {
     gpu().map_or(0, d3d::Gpu::removed_reason)
 }
 
+/// What a submission in flight keeps.
+struct Flight {
+    serial: Serial,
+    _steps: Vec<Step>,
+    _held: Vec<Ref<Resource>>,
+}
+
 struct Host {
     gpu: &'static d3d::Gpu,
-    views: d3d::TargetViews,
+    heaps: bind::Heaps,
+    uploads: uploads::Uploads,
+    colors: d3d::TargetViews,
+    depths: d3d::TargetViews,
+    composer: Option<Result<d3d::Pipeline, String>>,
     swap: Option<d3d::Swap>,
     /// Recorders, each with the serial that last used it.
     resting: Recycler<d3d::Recorder>,
-    /// The steps of submissions the card has not finished: they hold the
-    /// resources the recorded commands name.
-    in_flight: Vec<(Serial, Vec<Step>)>,
+    /// Submissions the card has not finished: they hold the resources the
+    /// recorded commands name.
+    in_flight: Vec<Flight>,
     /// Planes shown, until the submission after their present is done.
     planes: Vec<(Serial, Ref<Resource>)>,
-}
-
-/// The host texture of a card-owned 2D texture, made on first use.
-fn texture<'a>(gpu: &d3d::Gpu, resource: &'a Resource) -> Result<&'a d3d::Texture, &'a str> {
-    resource
-        .host
-        .get_or_init(|| {
-            let desc = resource.desc();
-            if resource.owner() != Owner::Card {
-                return Err("a texture the title fills is used as a target".to_owned());
-            }
-            if desc.dimension != 3 || desc.sample_count > 1 || desc.format == 0 || desc.format > 115 {
-                return Err(format!("no host texture for {desc:?}"));
-            }
-            let shape = d3d::Shape {
-                dimension: desc.dimension,
-                width: u32::try_from(desc.width).map_err(|_| "width".to_owned())?,
-                height: desc.height,
-                layers: desc.depth_or_array_size,
-                mips: desc.mip_levels,
-                format: desc.format,
-                target: true,
-                depth: false,
-                unordered: false,
-            };
-            gpu.texture(&shape, Need::Read)
-        })
-        .as_ref()
-        .map_err(String::as_str)
+    dump: Dump,
+    counts: Counts,
+    presents: u64,
+    /// The last submission.
+    last: Serial,
+    /// Time spent preparing submissions since the last line about it.
+    busy: std::time::Duration,
 }
 
 impl Host {
@@ -128,65 +149,103 @@ impl Host {
         }
     }
 
-    fn record(&self, recorder: &d3d::Recorder, step: &Step) {
+    fn step(&mut self, work: &mut Work<'_>, step: &Step) -> Result<(), (&'static str, String)> {
         match step {
-            Step::ClearColor { target, color, rects } => match texture(self.gpu, &target.resource) {
-                Ok(texture) => {
-                    let view = self.gpu.target_view(&self.views, Some(texture), if target.format == 0 { texture.format } else { target.format }, target.mip, target.slice);
-                    recorder.clear(texture, view, *color, rects);
-                }
-                Err(why) => {
-                    census::unsupported_use(census::Kind::List, 52, format_args!("the clear's target: {why}"));
-                }
-            },
-            Step::ClearDepth { .. } => {
-                census::unsupported_use(census::Kind::List, 51, format_args!("depth targets are not written in the host"));
-            }
             Step::Draw(draw) => {
-                // The pipeline's own line says what came of it.
-                let variant = pipeline::Variant { rectangles: false, kind: 3 };
-                let _ = pipeline::graphics(self.gpu, &draw.pipeline, variant);
-                census::unsupported_use(
-                    census::Kind::List,
-                    12,
-                    format_args!(
-                        "the host's draw path is not written (pipeline, heaps, uploads): a {:?} with {} colour \
-                         targets was dropped",
-                        draw.call,
-                        draw.colors.len()
-                    ),
-                );
+                let mut parts = draw::Parts {
+                    gpu: self.gpu,
+                    heaps: &mut self.heaps,
+                    uploads: &mut self.uploads,
+                    colors: &self.colors,
+                    depths: &self.depths,
+                };
+                parts.draw(work, draw).map_err(|why| ("a draw", why))
+            }
+            Step::ClearColor { target, color, rects } => {
+                let (texture, format) = textures::target(self.gpu, target, false).map_err(|why| ("a clear", why))?;
+                let view = self.gpu.target_view(&self.colors, Some(texture), format, target.mip, target.slice);
+                work.recorder.clear(texture, view, *color, rects);
+                Ok(())
+            }
+            Step::ClearDepth { target, flags, depth, stencil, rects } => {
+                let (texture, format) = textures::target(self.gpu, target, true).map_err(|why| ("a depth clear", why))?;
+                let view = self.gpu.depth_view(&self.depths, texture, format, target.mip, target.slice);
+                work.recorder.clear_depth(texture, view, *flags, *depth, *stencil, rects);
+                Ok(())
             }
             // The graph serves these itself.
-            Step::Wait { .. } | Step::Write { .. } => {}
+            Step::Wait { .. } | Step::Write { .. } => Ok(()),
         }
+    }
+
+    fn submit(&mut self, serial: Serial, steps: &[Step]) -> Vec<Ref<Resource>> {
+        let recorder = match self.recorder() {
+            Ok(recorder) => recorder,
+            Err(why) => {
+                reasons::refused("a submission", &format!("no host list: {why}"));
+                return Vec::new();
+            }
+        };
+        let completed = Serial(self.gpu.completed());
+        let mut work = Work::new(serial, completed, &recorder);
+        recorder.set_heaps(&self.heaps.views, &self.heaps.samplers);
+        for step in steps {
+            if let Some(line) = self.dump.line(self.presents, step) {
+                tracing::info!(frame = self.presents, submission = serial.0, "vader-gpu step: {line}");
+            }
+            if let Err((what, why)) = self.step(&mut work, step) {
+                work.counts.dropped += 1;
+                reasons::refused(what, &why);
+            }
+        }
+        let (held, counts) = (work.held, work.counts);
+        self.counts.add(counts);
+        if let Err(why) = self.gpu.run(&recorder) {
+            reasons::refused("a submission", &format!("the host list: {why} (device {:#x})", self.gpu.removed_reason()));
+        }
+        self.resting.give_back(serial, recorder);
+        held
+    }
+
+    /// The host's line of a present, as often as the queue's own.
+    fn say(&mut self) {
+        let frame = self.presents;
+        if !(frame.is_power_of_two() || frame.is_multiple_of(600)) {
+            return;
+        }
+        let c = self.counts;
+        tracing::info!(
+            frame,
+            draws = c.draws,
+            dropped = c.dropped,
+            rows = c.rows,
+            textures = c.textures,
+            texture_mb = c.texture_bytes >> 20,
+            buffer_mb = c.buffer_bytes >> 20,
+            upload_mb = self.uploads.megabytes(),
+            placed = placed::sweep(self.last),
+            preparing = ?self.busy,
+            removed = format_args!("{:#x}", self.gpu.removed_reason()),
+            "vader-gpu host (totals since the start; preparing: since the last line)"
+        );
+        self.busy = std::time::Duration::ZERO;
     }
 }
 
 impl Card for Host {
     fn run(&mut self, serial: Serial, steps: Vec<Step>) {
-        if !steps.is_empty() {
-            match self.recorder() {
-                Ok(recorder) => {
-                    for step in &steps {
-                        self.record(&recorder, step);
-                    }
-                    if let Err(why) = self.gpu.run(&recorder) {
-                        tracing::error!(%why, "vader-gpu: a host list could not be run");
-                    }
-                    self.resting.give_back(serial, recorder);
-                }
-                Err(why) => tracing::error!(%why, "vader-gpu: no host list for a submission; its steps are dropped"),
-            }
-        }
+        let started = std::time::Instant::now();
+        self.last = serial;
+        let held = if steps.is_empty() { Vec::new() } else { self.submit(serial, &steps) };
         self.gpu.signal(serial.0);
-        self.in_flight.push((serial, steps));
+        self.in_flight.push(Flight { serial, _steps: steps, _held: held });
+        self.busy += started.elapsed();
     }
 
     fn completed(&mut self) -> Serial {
         let completed = Serial(self.gpu.completed());
         // Only now may what the finished submissions named be let go.
-        self.in_flight.retain(|(serial, _)| *serial > completed);
+        self.in_flight.retain(|flight| flight.serial > completed);
         self.planes.retain(|(serial, _)| *serial > completed);
         completed
     }
@@ -195,51 +254,21 @@ impl Card for Host {
         self.gpu.wait(serial.0);
     }
 
-    fn present(&mut self, plane: &Ref<Resource>, serial: Serial) {
-        let shown = match texture(self.gpu, plane) {
-            Ok(texture) => texture,
-            Err(why) => {
-                census::unsupported_use(census::Kind::Queue, 30, format_args!("the plane: {why}"));
-                return;
-            }
-        };
-        if !matches!(shown.format, 27..=29) {
-            census::unsupported_use(census::Kind::Queue, 30, format_args!("a plane of format {}", shown.format));
-            return;
+    fn present(&mut self, plane: &Ref<Resource>, overlay: Option<&Ref<Resource>>, serial: Serial) {
+        let started = std::time::Instant::now();
+        if self.presents < 4 {
+            let shape = |r: &Ref<Resource>| {
+                let d = r.desc();
+                format!("{}x{} f{} flags {:#x} {:?} at {:#x}", d.width, d.height, d.format, d.flags, r.owner(), r.span().start)
+            };
+            tracing::info!(frame = self.presents, plane = %shape(plane), overlay = ?overlay.map(shape), "vader-gpu: present");
         }
-        if self.swap.as_ref().is_none_or(|s| (s.width, s.height) != (shown.width, shown.height)) {
-            // A swap chain can only be replaced once the card is done
-            // with the old one's buffers.
-            self.gpu.wait(serial.0);
-            self.swap = None;
-            let made = raw::title_window()
-                .ok_or_else(|| "no window of the title's to present to".to_owned())
-                .and_then(|(window, ..)| self.gpu.swap(window, shown.width, shown.height));
-            match made {
-                Ok(swap) => self.swap = Some(swap),
-                Err(why) => {
-                    census::unsupported_use(census::Kind::Queue, 30, format_args!("no swap chain: {why}"));
-                    return;
-                }
-            }
-        }
-        let Some(swap) = self.swap.as_ref() else {
-            return;
-        };
-        // The copy runs behind everything submitted; the fence is not
-        // moved by it, so the plane is held until the next submission's
-        // serial, which is signalled behind this copy.
-        match self.gpu.recorder() {
-            Ok(recorder) => {
-                recorder.show(shown, swap.back());
-                if let Err(why) = self.gpu.run(&recorder).and_then(|()| swap.present()) {
-                    tracing::error!(%why, "vader-gpu: the present failed");
-                }
-                self.resting.give_back(Serial(serial.0 + 1), recorder);
-                self.planes.push((Serial(serial.0 + 1), plane.clone()));
-            }
-            Err(why) => tracing::error!(%why, "vader-gpu: no host list for a present"),
+        self.show(plane, overlay, serial);
+        self.presents += 1;
+        self.busy += started.elapsed();
+        self.say();
+        if self.presents == 1 {
+            census::log_report();
         }
     }
 }
-

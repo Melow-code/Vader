@@ -52,6 +52,9 @@ pub struct Gpu {
     /// Reaches a submission's serial when the queue has run it.
     fence: ID3D12Fence,
     factory: IDXGIFactory4,
+    /// Counts the times everything was waited for, presents included.
+    idle: ID3D12Fence,
+    idles: Mutex<u64>,
     /// Whether the host filters anisotropically with point mips.
     aniso_point_mip: bool,
 }
@@ -113,6 +116,7 @@ impl Gpu {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(text)?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(text)?;
+            let idle: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(text)?;
             let mut options19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
             let aniso_point_mip = feature(&device, D3D12_FEATURE_D3D12_OPTIONS19, &mut options19)
                 && options19.AnisoFilterWithPointMipSupported.as_bool();
@@ -127,8 +131,13 @@ impl Gpu {
                 aniso_point_mip,
                 "vader-gpu: host device"
             );
-            Ok(Gpu { device, queue, fence, factory, aniso_point_mip })
+            Ok(Gpu { device, queue, fence, factory, idle, idles: Mutex::new(0), aniso_point_mip })
         }
+    }
+
+    /// Whether the host filters anisotropically with point mips.
+    pub fn aniso_point_mip(&self) -> bool {
+        self.aniso_point_mip
     }
 
     pub fn completed(&self) -> u64 {
@@ -142,6 +151,21 @@ impl Gpu {
         // SAFETY: our fence; a null event makes the call block.
         if let Err(error) = unsafe { self.fence.SetEventOnCompletion(value, HANDLE::default()) } {
             tracing::error!(error = %text(error), value, "vader-gpu: waiting for the host fence failed");
+        }
+    }
+
+    /// Returns when the queue has run everything it was given, presents and
+    /// what shows them included (the submissions' fence does not count
+    /// those).
+    pub fn idle(&self) {
+        let mut idles = self.idles.lock().unwrap_or_else(|e| e.into_inner());
+        *idles += 1;
+        // SAFETY: our queue and fence; a null event makes the call block.
+        let waited = unsafe {
+            self.queue.Signal(&self.idle, *idles).and_then(|()| self.idle.SetEventOnCompletion(*idles, HANDLE::default()))
+        };
+        if let Err(error) = waited {
+            tracing::error!(error = %text(error), "vader-gpu: waiting for the host queue failed");
         }
     }
 
