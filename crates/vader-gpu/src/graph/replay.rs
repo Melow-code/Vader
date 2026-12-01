@@ -61,6 +61,8 @@ pub struct Draw {
     pub scissors: Vec<Rect>,
     pub blend_factor: [f32; 4],
     pub stencil_ref: u32,
+    pub depth_bounds: [f32; 2],
+    pub sample_mask: u64,
     pub index: Option<IndexView>,
     pub vertex: Vec<Option<VertexView>>,
     pub colors: Vec<Option<TargetView>>,
@@ -110,6 +112,8 @@ struct State {
     scissors: Vec<Rect>,
     blend_factor: [f32; 4],
     stencil_ref: u32,
+    depth_bounds: [f32; 2],
+    sample_mask: u64,
     index: Option<IndexView>,
     vertex: Vec<Option<VertexView>>,
     colors: Vec<Option<TargetView>>,
@@ -140,6 +144,8 @@ impl State {
             scissors: self.scissors.clone(),
             blend_factor: self.blend_factor,
             stencil_ref: self.stencil_ref,
+            depth_bounds: self.depth_bounds,
+            sample_mask: self.sample_mask,
             index: self.index,
             vertex: self.vertex.clone(),
             colors: self.colors.clone(),
@@ -151,12 +157,23 @@ impl State {
 
 /// Replays `recording` from the state a reset list starts in.
 pub fn replay(recording: &Recording) -> Replay {
-    let mut state = State { blend_factor: [1.0; 4], ..State::default() };
+    let mut state = State {
+        blend_factor: [1.0; 4],
+        depth_bounds: [0.0, 1.0],
+        sample_mask: u64::MAX,
+        ..State::default()
+    };
     let mut out = Replay::default();
     for command in recording.commands() {
         let drawn = match command {
             Command::SetPipeline(pipeline) => {
                 state.pipeline.clone_from(pipeline);
+                // A graphics pipeline brings its own sample mask: the one
+                // set by call lasts until then (`victory-gpu`'s
+                // `graphics_pipeline_set`).
+                if pipeline.as_ref().is_some_and(|p| !p.is_compute()) {
+                    state.sample_mask = u64::MAX;
+                }
                 continue;
             }
             Command::SetHeaps { views, samplers } => {
@@ -194,6 +211,14 @@ pub fn replay(recording: &Recording) -> Replay {
             }
             Command::StencilRef(reference) => {
                 state.stencil_ref = *reference;
+                continue;
+            }
+            Command::DepthBounds { min, max } => {
+                state.depth_bounds = [*min, *max];
+                continue;
+            }
+            Command::SampleMask(mask) => {
+                state.sample_mask = *mask;
                 continue;
             }
             Command::IndexBuffer(view) => {

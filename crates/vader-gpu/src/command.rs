@@ -69,6 +69,10 @@ pub enum Command {
     Scissors(Vec<Rect>),
     BlendFactor([f32; 4]),
     StencilRef(u32),
+    DepthBounds { min: f32, max: f32 },
+    /// The samples draws may write (16 bits a pixel of a quad), until the
+    /// next graphics pipeline is set.
+    SampleMask(u64),
     IndexBuffer(Option<IndexView>),
     VertexBuffers { start: u32, views: Vec<VertexView> },
     Targets { colors: Vec<Option<TargetView>>, depth: Option<TargetView> },

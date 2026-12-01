@@ -32,15 +32,16 @@ use crate::memory::class::Owner;
 use crate::resource::Resource;
 
 pub mod d3d;
+pub mod pipeline;
 pub mod raw;
 
 /// The card's side of a resource: made on first use, with the reason
 /// kept when it cannot be made.
 pub type ResourceSlot = OnceLock<Result<d3d::Texture, String>>;
-/// The card's side of a descriptor heap and of a pipeline: not written
-/// yet (see the module notes).
+/// The card's side of a descriptor heap: not written yet (see the module
+/// notes).
 pub type HeapSlot = ();
-pub type PipelineSlot = ();
+pub use pipeline::PipelineSlot;
 
 static GPU: OnceLock<Result<d3d::Gpu, String>> = OnceLock::new();
 
@@ -131,6 +132,9 @@ impl Host {
                 census::unsupported_use(census::Kind::List, 51, format_args!("depth targets are not written in the host"));
             }
             Step::Draw(draw) => {
+                // The pipeline's own line says what came of it.
+                let variant = pipeline::Variant { rectangles: false, kind: 3 };
+                let _ = pipeline::graphics(self.gpu, &draw.pipeline, variant);
                 census::unsupported_use(
                     census::Kind::List,
                     12,

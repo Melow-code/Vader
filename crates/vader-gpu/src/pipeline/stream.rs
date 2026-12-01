@@ -47,6 +47,8 @@ pub struct GraphicsState {
     pub rasterizer: Option<Vec<u32>>,
     /// `D3D12_DEPTH_STENCIL_DESC` (13 words) or `...DESC1` (14).
     pub depth_stencil: Option<Vec<u32>>,
+    /// The strip cut value (0 none, 1 and 2: 16 and 32 bits of ones).
+    pub strip_cut: u32,
     /// Where the input elements are in title memory, and how many.
     pub input_layout: Option<(u64, u32)>,
     pub topology_type: u32,
@@ -132,10 +134,11 @@ pub fn parse(stream: &[u8]) -> Result<Parsed, StreamError> {
             // holds a pointer starts at the next eight.
             8 => state.blend = Some(words(&body[4..332])),
             9 => state.sample_mask = Some(word(body, 4)),
-            10 => state.rasterizer = Some(words(&body[4..44])),
+            10 => state.rasterizer = Some(words(&body[4..48])),
             11 => state.depth_stencil = Some(words(&body[4..56])),
             21 => state.depth_stencil = Some(words(&body[4..60])),
             12 => state.input_layout = Some((long(body, 8), word(body, 16))),
+            13 => state.strip_cut = word(body, 4),
             14 => state.topology_type = word(body, 4),
             15 => {
                 let count = (word(body, 36) as usize).min(8);
@@ -151,6 +154,37 @@ pub fn parse(stream: &[u8]) -> Result<Parsed, StreamError> {
         at += len;
     }
     Ok(parsed)
+}
+
+/// The plain description (`D3D12_GRAPHICS_PIPELINE_STATE_DESC`), up to its
+/// sample description.
+pub const PLAIN_BYTES: usize = 0x270;
+
+/// Parses the plain description, which holds the same structures one
+/// behind the other (PC's offsets). The bytes are [`PLAIN_BYTES`] long.
+pub fn parse_plain(desc: &[u8; PLAIN_BYTES]) -> Parsed {
+    const STAGES: [Stage; 5] = [Stage::Vertex, Stage::Pixel, Stage::Domain, Stage::Hull, Stage::Geometry];
+    let mut parsed = Parsed::default();
+    for (i, stage) in STAGES.into_iter().enumerate() {
+        let code = Bytecode { code: long(desc, 8 + 16 * i), size: long(desc, 16 + 16 * i) };
+        if code.code != 0 && code.size != 0 {
+            parsed.shaders.push((stage, code));
+        }
+    }
+    let count = (word(desc, 0x240) as usize).min(8);
+    parsed.state = GraphicsState {
+        blend: Some(words(&desc[0x78..0x1c0])),
+        sample_mask: Some(word(desc, 0x1c0)),
+        rasterizer: Some(words(&desc[0x1c4..0x1f0])),
+        depth_stencil: Some(words(&desc[0x1f0..0x224])),
+        input_layout: Some((long(desc, 0x228), word(desc, 0x230))),
+        strip_cut: word(desc, 0x238),
+        topology_type: word(desc, 0x23c),
+        target_formats: (0..count).map(|i| word(desc, 0x244 + 4 * i)).collect(),
+        depth_format: word(desc, 0x264),
+        sample_count: word(desc, 0x268),
+    };
+    parsed
 }
 
 #[cfg(test)]
@@ -190,6 +224,8 @@ mod tests {
         let mut blend = vec![0u32; 82];
         (blend[0], blend[2]) = (1, 1);
         stream.extend(subobject(8, &u32s(&blend), false));
+        stream.extend(subobject(10, &u32s(&[3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1]), false));
+        stream.extend(subobject(13, &u32s(&[2]), false));
         let parsed = parse(&stream).unwrap();
         assert_eq!(
             parsed.shaders,
@@ -205,7 +241,43 @@ mod tests {
         assert_eq!(parsed.state.sample_mask, Some(0xffff_ffff));
         assert_eq!(parsed.state.input_layout, Some((0xd000_3000, 4)));
         assert_eq!(parsed.state.blend.as_deref(), Some(&blend[..]));
+        assert_eq!(parsed.state.rasterizer, Some(vec![3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1]), "all eleven words");
+        assert_eq!(parsed.state.strip_cut, 2);
         assert_eq!(parsed.skipped, vec![0]);
+    }
+
+    #[test]
+    fn the_plain_description_holds_the_same_state() {
+        let mut desc = [0u8; PLAIN_BYTES];
+        let mut put = |at: usize, value: u32| desc[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        put(0x08, 0xd000_1000);
+        put(0x10, 700);
+        put(0x18, 0xd000_2000);
+        put(0x20, 900);
+        put(0x78 + 8, 1);
+        put(0x1c0, 0xffff);
+        put(0x1c4 + 4, 2);
+        put(0x1f0, 1);
+        put(0x228, 0xd000_3000);
+        put(0x230, 4);
+        put(0x238, 1);
+        put(0x23c, 3);
+        put(0x240, 2);
+        put(0x244, 28);
+        put(0x248, 10);
+        put(0x264, 40);
+        put(0x268, 1);
+        let parsed = parse_plain(&desc);
+        assert_eq!(parsed.shaders.len(), 2);
+        assert_eq!(parsed.shaders[1], (Stage::Pixel, Bytecode { code: 0xd000_2000, size: 900 }));
+        let state = parsed.state;
+        assert_eq!(state.target_formats, vec![28, 10]);
+        assert_eq!((state.depth_format, state.sample_count, state.topology_type, state.strip_cut), (40, 1, 3, 1));
+        assert_eq!(state.input_layout, Some((0xd000_3000, 4)));
+        assert_eq!(state.rasterizer.as_ref().map(|r| (r.len(), r[1])), Some((11, 2)));
+        assert_eq!(state.depth_stencil.as_ref().map(|d| (d.len(), d[0])), Some((13, 1)));
+        assert_eq!(state.blend.as_ref().map(|b| (b.len(), b[2])), Some((82, 1)));
+        assert!(crate::pipeline::state::host_state(&state).is_ok(), "the host takes words of these sizes");
     }
 
     #[test]

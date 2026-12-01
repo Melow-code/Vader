@@ -72,6 +72,19 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     record(this, 25, Command::SetPipeline(Ref::of(pipeline)));
 }
+extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    record(this, 68, Command::DepthBounds { min, max });
+}
+/// `OMSetSampleMaskX(mask)`, from the title's own state flush.
+extern "system" fn sample_mask(this: This, mask: u64) {
+    record(this, 142, Command::SampleMask(mask));
+}
+/// State that changes when or how finely pixels are shaded and not which
+/// (depth order, shading rate): the title sets it in front of its draws,
+/// and the old runtime draws without it.
+extern "system" fn shading_hint<const SLOT: usize>(_: This) {
+    census::called(census::Kind::List, SLOT);
+}
 /// `ResourceBarrier` and the enhanced `Barrier`: see the module notes.
 extern "system" fn barrier<const SLOT: usize>(_: This, _count: u32, _barriers: *const u8) {
     census::called(census::Kind::List, SLOT);
@@ -258,7 +271,7 @@ const UNSERVED: [(usize, Slot); 149] = unserved!(
 );
 
 /// Served in both layouts, numbered as in the older one.
-const SERVED: [(usize, Slot); 49] = [
+const SERVED: [(usize, Slot); 52] = [
     (0, query as Slot),
     (2, release as Slot),
     (6, object::set_name as Slot),
@@ -300,11 +313,14 @@ const SERVED: [(usize, Slot); 49] = [
     (56, noted::<56> as Slot),
     (57, noted::<57> as Slot),
     (58, noted::<58> as Slot),
+    (68, depth_bounds as Slot),
     (69, write32 as Slot),
     (70, write64 as Slot),
     (71, wait32 as Slot),
     (72, wait64 as Slot),
+    (73, shading_hint::<73> as Slot),
     (99, noted::<99> as Slot),
+    (124, shading_hint::<124> as Slot),
     (129, sync::<129> as Slot),
     (130, sync::<130> as Slot),
     (137, reset_x as Slot),
@@ -313,9 +329,10 @@ const SERVED: [(usize, Slot); 49] = [
 /// Slots of the newer layout alone, by their own number there: its two
 /// added methods (unknown: counted as 158 and 159), the enhanced barrier
 /// and the allocation from the list's allocator.
-const NEWER_ONLY: [(usize, Slot); 4] = [
+const NEWER_ONLY: [(usize, Slot); 5] = [
     (59, unserved::<158> as Slot),
     (60, unserved::<159> as Slot),
+    (142, sample_mask as Slot),
     (146, barrier::<146> as Slot),
     (148, allocate_upload as Slot),
 ];

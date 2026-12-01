@@ -30,6 +30,10 @@ use windows::core::Interface;
 
 use crate::abi::layout::Rect;
 
+mod pipeline;
+
+pub use pipeline::{Pipeline, Shaders};
+
 /// The state a texture rests in between the commands that use it: read
 /// by shaders. The title's own barriers name console states, which are
 /// looser than the host's, so the host moves a texture out of this state
@@ -46,6 +50,8 @@ pub struct Gpu {
     /// Reaches a submission's serial when the queue has run it.
     fence: ID3D12Fence,
     factory: IDXGIFactory4,
+    /// Whether the host filters anisotropically with point mips.
+    aniso_point_mip: bool,
 }
 
 /// A host list and the allocator its commands live in.
@@ -79,6 +85,17 @@ pub struct Swap {
     pub height: u32,
 }
 
+/// A feature query into a structure of ours; `false` if the runtime does
+/// not know it.
+///
+/// # Safety
+///
+/// `T` is the structure the query documents.
+unsafe fn feature<T>(device: &ID3D12Device, query: D3D12_FEATURE, into: &mut T) -> bool {
+    // SAFETY: the structure is ours, of the size given.
+    unsafe { device.CheckFeatureSupport(query, std::ptr::from_mut(into).cast(), size_of::<T>() as u32) }.is_ok()
+}
+
 impl Gpu {
     /// The default adapter's device, a direct queue and its fence.
     pub fn new() -> Result<Gpu, String> {
@@ -92,7 +109,21 @@ impl Gpu {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(text)?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(text)?;
-            Ok(Gpu { device, queue, fence, factory })
+            let mut options19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+            let aniso_point_mip = feature(&device, D3D12_FEATURE_D3D12_OPTIONS19, &mut options19)
+                && options19.AnisoFilterWithPointMipSupported.as_bool();
+            let mut options1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            if feature(&device, D3D12_FEATURE_D3D12_OPTIONS1, &mut options1) {
+                // Which forms of the console's wave64 programs the
+                // translator may choose depends on the host's waves.
+                victory_shader::emit::set_host_max_wave(options1.WaveLaneCountMax);
+            }
+            tracing::info!(
+                waves = format_args!("{} to {}", options1.WaveLaneCountMin, options1.WaveLaneCountMax),
+                aniso_point_mip,
+                "vader-gpu: host device"
+            );
+            Ok(Gpu { device, queue, fence, factory, aniso_point_mip })
         }
     }
 

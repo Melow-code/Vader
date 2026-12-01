@@ -88,3 +88,21 @@ fn replaying_twice_gives_the_same_steps() {
     ]));
     assert_eq!(draws(&replaced)[0].root.0[&1], RootArg::View(RootView::Constants, 0x7000));
 }
+
+#[test]
+fn a_sample_mask_lasts_until_the_next_graphics_pipeline() {
+    let pipeline = test_pipeline();
+    let replayed = replay(&recording(vec![
+        Command::SetPipeline(Some(pipeline.clone())),
+        DRAW,
+        Command::SampleMask(0xffff),
+        Command::DepthBounds { min: 0.25, max: 0.5 },
+        DRAW,
+        Command::SetPipeline(Some(pipeline)),
+        DRAW,
+    ]));
+    let masks: Vec<u64> = draws(&replayed).iter().map(|d| d.sample_mask).collect();
+    assert_eq!(masks, vec![u64::MAX, 0xffff, u64::MAX]);
+    let bounds: Vec<[f32; 2]> = draws(&replayed).iter().map(|d| d.depth_bounds).collect();
+    assert_eq!(bounds, vec![[0.0, 1.0], [0.25, 0.5], [0.25, 0.5]]);
+}

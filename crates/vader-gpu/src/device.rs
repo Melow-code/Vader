@@ -215,6 +215,7 @@ static FUNCTIONS: Table<160> = {
     f[7] = node_count as Slot;
     f[8] = queue::create as Slot;
     f[9] = list::create_allocator as Slot;
+    f[10] = pipeline::create_graphics as Slot;
     f[11] = pipeline::create_compute as Slot;
     f[12] = list::create_list as Slot;
     f[13] = check_feature_support as Slot;

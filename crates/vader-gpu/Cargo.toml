@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 tracing.workspace = true
 thiserror.workspace = true
+# Names of shader containers in logs, the same the old runtime logs.
+blake3.workspace = true
 # The console's texture layouts (sizes, detiling): a library with no state.
 victory-formats.workspace = true
 # The shader translator, kept: console containers to host DXIL.

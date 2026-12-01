@@ -22,7 +22,9 @@ use crate::abi::read;
 use crate::census;
 
 pub mod layout;
+pub mod state;
 pub mod stream;
+pub mod tables;
 
 pub use stream::{GraphicsState, Stage};
 
@@ -31,6 +33,15 @@ pub use stream::{GraphicsState, Stage};
 pub struct Shader {
     pub stage: Stage,
     pub container: Arc<[u8]>,
+}
+
+impl Shader {
+    /// The container's name in logs: the same sixteen digits the old
+    /// runtime logs (`victory-gpu/src/pipeline.rs`), so that a line of ours
+    /// can be matched to a line of its.
+    pub fn name(&self) -> String {
+        blake3::hash(&self.container).to_hex()[..16].to_owned()
+    }
 }
 
 /// One element of the input layout, PC's structure with the semantic
@@ -50,6 +61,8 @@ pub struct InputElement {
 #[derive(Debug)]
 pub struct Translated {
     pub stages: Vec<HostShader>,
+    /// The tables each stage reads, in the order of `stages`.
+    pub tables: Vec<Vec<tables::Table>>,
     pub layout: layout::RootLayout,
 }
 
@@ -89,6 +102,11 @@ impl Pipeline {
     pub fn input(&self) -> &[InputElement] {
         &self.input
     }
+    /// Its programs, as logs name them.
+    pub fn name(&self) -> String {
+        let names: Vec<String> = self.shaders.iter().map(|s| format!("{} {}", s.stage.name(), s.name())).collect();
+        names.join(", ")
+    }
     pub fn is_compute(&self) -> bool {
         self.shaders.iter().any(|s| s.stage == Stage::Compute)
     }
@@ -99,13 +117,17 @@ impl Pipeline {
         self.translated
             .get_or_init(|| {
                 let mut stages = Vec::new();
+                let mut read = Vec::new();
                 for shader in &self.shaders {
                     let host = victory_shader::emit::translate(&shader.container)
-                        .map_err(|e| format!("the {} shader does not translate: {e}", shader.stage.name()))?;
+                        .map_err(|e| format!("the {} shader {} does not translate: {e}", shader.stage.name(), shader.name()))?;
+                    let from = tables::of_container(&shader.container, host.stage)
+                        .map_err(|e| format!("the {} shader {}: {e}", shader.stage.name(), shader.name()))?;
+                    read.push(from);
                     stages.push(host);
                 }
                 let layout = layout::layout(&stages).map_err(|e| e.to_string())?;
-                Ok(Translated { stages, layout })
+                Ok(Translated { stages, tables: read, layout })
             })
             .as_ref()
             .map_err(String::as_str)
@@ -115,6 +137,31 @@ impl Pipeline {
 fn copy_shader(stage: Stage, code: Bytecode) -> Option<Shader> {
     let container = read::bytes(code.code as *const u8, usize::try_from(code.size).ok()?);
     (!container.is_empty()).then(|| Shader { stage, container: container.into() })
+}
+
+/// Hands the title the pipeline a parsed description makes.
+fn from_parsed(parsed: stream::Parsed, wanted: *const Iid, out: *mut This) -> Hresult {
+    let shaders: Vec<Shader> = parsed.shaders.iter().filter_map(|&(stage, code)| copy_shader(stage, code)).collect();
+    let input = parsed.state.input_layout.map_or_else(Vec::new, |(at, count)| input_elements(at, count));
+    let compute = shaders.iter().any(|s| s.stage == Stage::Compute);
+    hand_out(shaders, (!compute).then_some(parsed.state), input, wanted, out)
+}
+
+/// Device method `CreateGraphicsPipelineState`: the plain description.
+/// The old runtime keeps its shaders and none of its state, and draws
+/// nothing with it, so the first screens do not need it; it is the same
+/// structures as the stream's.
+pub extern "system" fn create_graphics(
+    _: This,
+    desc: *const [u8; stream::PLAIN_BYTES],
+    wanted: *const Iid,
+    out: *mut This,
+) -> Hresult {
+    census::called(census::Kind::Device, 10);
+    match read::value(desc) {
+        Some(desc) => from_parsed(stream::parse_plain(&desc), wanted, out),
+        None => E_INVALIDARG,
+    }
 }
 
 fn hand_out(
@@ -172,10 +219,7 @@ pub extern "system" fn create_stream(_: This, desc: *const StreamDesc, wanted: *
             return E_INVALIDARG;
         }
     };
-    let shaders: Vec<Shader> = parsed.shaders.iter().filter_map(|&(stage, code)| copy_shader(stage, code)).collect();
-    let input = parsed.state.input_layout.map_or_else(Vec::new, |(at, count)| input_elements(at, count));
-    let compute = shaders.iter().any(|s| s.stage == Stage::Compute);
-    hand_out(shaders, (!compute).then_some(parsed.state), input, wanted, out)
+    from_parsed(parsed, wanted, out)
 }
 
 /// Device methods `CreateComputePipelineState` and the console's form with
@@ -259,7 +303,7 @@ mod tests {
         // The title reads 32 zero bytes at +0x10.
         assert_eq!(crate::memory::title::read_vec(crate::memory::Span::new(out as u64 + 0x10, 32)).unwrap(), [0; 32]);
         // Bytes that are no container do not translate, and say why.
-        assert!(pipeline.translated().unwrap_err().contains("vertex shader does not translate"));
+        assert!(pipeline.translated().unwrap_err().starts_with("the vertex shader ") && pipeline.translated().unwrap_err().contains(" does not translate: "));
         assert_eq!(object::release::<Pipeline>(out), 0);
     }
 
