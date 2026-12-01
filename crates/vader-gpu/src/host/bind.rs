@@ -78,6 +78,14 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// Title memory changes in the middle of the submission: what is read
+    /// behind this is copied anew.
+    pub fn forget_copies(&mut self) {
+        self.copies.clear();
+        self.rows.clear();
+        self.released.clear();
+    }
+
     /// Keeps `resource` until the submission is done; how it is found again
     /// among the kept ones.
     pub fn hold(&mut self, resource: &Ref<Resource>) -> u64 {

@@ -82,6 +82,9 @@ pub enum Command {
     DrawIndexed { indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32 },
     /// Groups, or with `threads` the threads they hold.
     Dispatch { count: [u32; 3], threads: bool },
+    /// Bytes of title memory to other title memory, at this place in the
+    /// list.
+    CopyMemory { to: u64, from: u64, len: u64 },
     /// The list stands here until the value in title memory compares true.
     WaitValue { address: u64, comparison: u32, reference: u64, wide: bool },
     /// Stored when the card has run the list.

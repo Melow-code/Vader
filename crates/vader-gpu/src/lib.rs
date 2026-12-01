@@ -19,8 +19,8 @@
 //!   names them), and only of pages the write watch says changed.
 //! * *Card only* (render targets, depth, what shaders write): card memory
 //!   owns the bytes. Nothing is kept in title memory for them.
-//! * *Both*: explicit, small and rare. A read-back is a named command with a
-//!   byte count, never a sweep.
+//! * *Both* (buffers shaders may write): an owner per page. A read-back is a
+//!   named command with a byte count, never a sweep.
 //!
 //! No mirror is kept "just in case", and nothing is compared to find out
 //! what changed unless a byte counter proves the write watch cannot say.
@@ -64,7 +64,8 @@
 //! [`device`] is the object the title creates first and the table of every
 //! call it can make on it. [`queue`], [`list`], [`resource`],
 //! [`descriptor`], [`pipeline`], [`root`], [`fence`], [`frame`] and
-//! [`dxgi`] are the objects it hands out. [`census`] names every call and
+//! [`dxgi`] are the objects it hands out, [`child`] the small ones. [`blocks`]
+//! cuts bounded heaps behind fences. [`census`] names every call and
 //! counts it. `host` (Windows only) is the one place that talks to host
 //! D3D12.
 

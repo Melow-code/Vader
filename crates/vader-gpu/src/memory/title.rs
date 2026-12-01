@@ -122,6 +122,38 @@ pub fn write(address: u64, bytes: &[u8]) -> bool {
     true
 }
 
+/// Copies bytes between two places of title memory as a list asked,
+/// through a buffer of ours and the kernel: either end may be a view that
+/// is not real yet or is gone.
+pub fn copy_checked(to: Span, from: Span) -> Result<(), Unreadable> {
+    let bytes = read_vec(from)?;
+    if to.start == 0 || to.len != from.len {
+        return Err(Unreadable { span: to });
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let whole = || {
+            let mut done = 0usize;
+            // SAFETY: the source is our own buffer; the kernel checks the
+            // destination and fails if it is not writable. It is title
+            // memory the title named in a copy command.
+            let ok = unsafe {
+                WriteProcessMemory(GetCurrentProcess(), to.start as *const _, bytes.as_ptr().cast(), bytes.len(), &mut done)
+            };
+            ok != 0 && done == bytes.len()
+        };
+        let made_real = || MAKE_REAL.get().is_some_and(|make| make(to.start as usize, to.len as usize));
+        if whole() || (made_real() && whole()) { Ok(()) } else { Err(Unreadable { span: to }) }
+    }
+    #[cfg(not(windows))]
+    {
+        write(to.start, &bytes);
+        Ok(())
+    }
+}
+
 /// A 64-bit (or, not `wide`, 32-bit) value in title memory that a list
 /// waits for, as it is now; `None` if it cannot be read.
 pub fn peek(address: u64, wide: bool) -> Option<u64> {
@@ -234,6 +266,17 @@ mod tests {
         let mut short = [0u8; 2];
         assert!(read(span, &mut short).is_err());
         assert!(read_vec(Span::new(0, 4)).is_err());
+    }
+
+    #[test]
+    fn a_copy_goes_through_a_buffer_of_ours_and_may_overlap() {
+        let mut title = [1u8, 2, 3, 4, 5, 6];
+        let at = title.as_mut_ptr() as u64;
+        copy_checked(Span::new(at + 2, 4), Span::new(at, 4)).unwrap();
+        assert_eq!(title, [1, 2, 1, 2, 3, 4]);
+        assert!(copy_checked(Span::new(0, 4), Span::new(at, 4)).is_err());
+        assert!(copy_checked(Span::new(at, 2), Span::new(at, 4)).is_err());
+        assert_eq!(read_prefix(Span::new(at, 6)), title);
     }
 
     #[test]

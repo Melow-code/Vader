@@ -263,6 +263,26 @@ extern "system" fn resolve_queries(
         }
     }
 }
+/// `CopyBufferRegion(to, offset, from, offset, length)`: both buffers are
+/// title memory, so it is a copy of memory.
+extern "system" fn copy_buffer(this: This, to: This, to_offset: u64, from: This, from_offset: u64, len: u64) {
+    let at = |buffer: This, offset: u64| {
+        let buffer = object::cast::<crate::resource::Resource>(buffer)?;
+        let inside = offset.checked_add(len).is_some_and(|end| end <= buffer.desc().width);
+        (buffer.is_buffer() && inside).then(|| buffer.span().start + offset)
+    };
+    match (at(to, to_offset), at(from, from_offset)) {
+        (Some(to), Some(from)) => record(this, 15, Command::CopyMemory { to, from, len }),
+        _ => {
+            census::unsupported_use(census::Kind::List, 15, format_args!("{len} bytes past a buffer, or not of one"));
+            record(this, 15, Command::Unserved { kind: census::Kind::List, slot: 15 });
+        }
+    }
+}
+/// The console's copy of memory by address `(to, from, length, flags)`.
+extern "system" fn copy_memory(this: This, to: u64, from: u64, len: u64, _flags: u32) {
+    record(this, 60, Command::CopyMemory { to, from, len });
+}
 /// Pipeline syncs at the top and bottom of the pipe: they order work
 /// between the console's queues; ours run in one line already.
 extern "system" fn sync<const SLOT: usize>(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
@@ -317,7 +337,7 @@ const UNSERVED: [(usize, Slot); 149] = unserved!(
 );
 
 /// Served in both layouts, numbered as in the older one.
-const SERVED: [(usize, Slot); 56] = [
+const SERVED: [(usize, Slot); 58] = [
     (0, query as Slot),
     (2, release as Slot),
     (6, object::set_name as Slot),
@@ -328,6 +348,7 @@ const SERVED: [(usize, Slot); 56] = [
     (12, draw as Slot),
     (13, draw_indexed as Slot),
     (14, dispatch as Slot),
+    (15, copy_buffer as Slot),
     (20, topology as Slot),
     (21, viewports as Slot),
     (22, scissors as Slot),
@@ -362,6 +383,7 @@ const SERVED: [(usize, Slot); 56] = [
     (56, noted::<56> as Slot),
     (57, noted::<57> as Slot),
     (58, noted::<58> as Slot),
+    (60, copy_memory as Slot),
     (68, depth_bounds as Slot),
     (69, write32 as Slot),
     (70, write64 as Slot),

@@ -182,3 +182,33 @@ fn query_results_are_written_at_the_bottom_of_the_pipe() {
     object::release::<List>(list);
     object::release::<crate::resource::Resource>(buffer);
 }
+
+#[test]
+fn copies_of_buffers_and_of_memory_are_one_command() {
+    let desc = crate::abi::layout::ResourceDesc {
+        dimension: 1,
+        width: 128,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        ..Default::default()
+    };
+    let heap = crate::abi::layout::HeapProperties { kind: 2, ..Default::default() };
+    let mut buffer = std::ptr::null();
+    let made = crate::resource::create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &iid::RESOURCE, &mut buffer);
+    assert_eq!(made, S_OK);
+    let start = object::cast::<crate::resource::Resource>(buffer).unwrap().span().start;
+    let list = list_of(true);
+    let region = slot::<extern "system" fn(This, This, u64, This, u64, u64)>(list, 0x78);
+    region(list, buffer, 64, buffer, 0, 32);
+    slot::<extern "system" fn(This, u64, u64, u64, u32)>(list, 0x1f0)(list, 0x9000, 0x8000, 16, 0);
+    region(list, buffer, 100, buffer, 0, 32);
+    slot::<Close>(list, 0x48)(list);
+    let recording = object::cast::<List>(list).unwrap().recording().unwrap();
+    let commands = recording.commands();
+    assert!(matches!(commands[0], Command::CopyMemory { to, from, len: 32 } if (to, from) == (start + 64, start)));
+    assert!(matches!(commands[1], Command::CopyMemory { to: 0x9000, from: 0x8000, len: 16 }));
+    assert!(matches!(commands[2], Command::Unserved { slot: 15, .. }), "past the buffer");
+    object::release::<List>(list);
+    object::release::<crate::resource::Resource>(buffer);
+}

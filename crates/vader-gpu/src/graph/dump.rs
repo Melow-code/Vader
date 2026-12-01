@@ -58,6 +58,7 @@ pub fn shape(step: &Step) -> String {
         Step::Dispatch(d) => format!("dispatch [{}], counted in {}", d.pipeline.name(), if d.threads { "threads" } else { "groups" }),
         Step::ClearColor { target: view, .. } => format!("clear colour {}", target(view)),
         Step::ClearDepth { target: view, flags, .. } => format!("clear depth {} flags {flags}", target(view)),
+        Step::CopyMemory { .. } => "copy of memory".to_owned(),
         Step::Wait { wide, comparison, .. } => format!("wait wide {wide} comparison {comparison}"),
         Step::Write { wide, what, .. } => format!("write wide {wide} {:?}", std::mem::discriminant(what)),
     }
@@ -96,6 +97,7 @@ pub fn text(step: &Step) -> String {
         Step::ClearDepth { depth, stencil, rects, .. } => {
             format!("{} to {depth} and {stencil}, {} rects", shape(step), rects.len())
         }
+        Step::CopyMemory { to, from, len } => format!("{} {len} bytes from {from:#x} to {to:#x}", shape(step)),
         Step::Wait { address, reference, .. } => format!("{} at {address:#x} for {reference}", shape(step)),
         Step::Write { address, what, .. } => format!("{} at {address:#x}: {what:?}", shape(step)),
     }

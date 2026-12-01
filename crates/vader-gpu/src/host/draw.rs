@@ -79,8 +79,9 @@ impl Parts<'_> {
             colors.push(Some((textures::target(self.gpu, target, false).map_err(named)?, target)));
             uses.push((work.hold(&target.resource), Need::Target));
         }
-        // A pipeline that neither tests nor writes depth needs none bound.
-        let depth = draw.depth.as_ref().filter(|_| host_state.uses_depth());
+        // A pipeline that neither tests nor writes depth, or names no format
+        // of it, needs none bound.
+        let depth = draw.depth.as_ref().filter(|_| host_state.uses_depth() && host_state.depth_format != 0);
         let depth = match depth {
             Some(target) => {
                 uses.push((work.hold(&target.resource), Need::Depth));

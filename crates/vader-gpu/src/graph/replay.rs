@@ -92,6 +92,7 @@ pub enum Step {
     Dispatch(Box<Dispatch>),
     ClearColor { target: TargetView, color: [f32; 4], rects: Vec<Rect> },
     ClearDepth { target: TargetView, flags: u32, depth: f32, stencil: u8, rects: Vec<Rect> },
+    CopyMemory { to: u64, from: u64, len: u64 },
     Wait { address: u64, comparison: u32, reference: u64, wide: bool },
     Write { address: u64, what: Written, wide: bool },
 }
@@ -273,6 +274,7 @@ pub fn replay(recording: &Recording) -> Replay {
                 stencil: *stencil,
                 rects: rects.clone(),
             }),
+            Command::CopyMemory { to, from, len } => Ok(Step::CopyMemory { to: *to, from: *from, len: *len }),
             Command::WaitValue { address, comparison, reference, wide } => {
                 Ok(Step::Wait { address: *address, comparison: *comparison, reference: *reference, wide: *wide })
             }

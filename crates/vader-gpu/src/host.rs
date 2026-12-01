@@ -26,6 +26,8 @@ use crate::census::{self, reasons};
 use crate::fence::{Recycler, Serial};
 use crate::graph::dump::Dump;
 use crate::graph::{Card, Step};
+use crate::memory::class::Owner;
+use crate::memory::{self, Span, title};
 use crate::resource::{Resource, placed};
 
 pub mod bind;
@@ -189,6 +191,12 @@ impl Host {
                 work.recorder.clear_depth(texture, view, *flags, *depth, *stencil, rects);
                 Ok(())
             }
+            Step::CopyMemory { to, from, len } => {
+                // What was copied for this submission may be of the bytes
+                // this changes.
+                work.forget_copies();
+                copy_memory(Span::new(*to, *len), Span::new(*from, *len)).map_err(|why| ("a copy of memory", why))
+            }
             // The graph serves these itself.
             Step::Wait { .. } | Step::Write { .. } => Ok(()),
         }
@@ -248,6 +256,21 @@ impl Host {
         );
         self.busy = std::time::Duration::ZERO;
     }
+}
+
+/// A copy of title memory to title memory, at its place among the steps:
+/// what is recorded behind it reads the new bytes, and what is in front of
+/// it has read the old ones.
+fn copy_memory(to: Span, from: Span) -> Result<(), String> {
+    for end in [to, from] {
+        if let Some(Owner::Card) = memory::with(|shared| shared.ledger.owner_of(end.start)) {
+            return Err(format!("{} bytes of which one end is a target", to.len));
+        }
+    }
+    if let Some(why) = memory::card_write_refused(to) {
+        return Err(why);
+    }
+    title::copy_checked(to, from).map_err(|_| format!("{} bytes, not all mapped", to.len))
 }
 
 impl Card for Host {
