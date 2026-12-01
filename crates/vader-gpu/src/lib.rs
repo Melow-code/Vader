@@ -74,6 +74,7 @@
 pub mod abi;
 pub mod blocks;
 pub mod census;
+pub mod child;
 pub mod command;
 pub mod descriptor;
 pub mod device;

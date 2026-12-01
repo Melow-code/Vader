@@ -201,6 +201,13 @@ extern "system" fn allocator_reset(this: This) -> Hresult {
     S_OK
 }
 
+/// The console's allocation callback: an allocator of ours allocates
+/// nothing, so it would never be called.
+extern "system" fn allocator_callback(_: This) -> Hresult {
+    census::called(census::Kind::Allocator, 9);
+    S_OK
+}
+
 static ALLOCATOR_FUNCTIONS: Table<24> = {
     let mut f = object::table::<{ census::Kind::Allocator as usize }, 24>();
     f[0] = allocator_query as Slot;
@@ -208,6 +215,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     f[6] = object::set_name as Slot;
     f[7] = crate::device::parent as Slot;
     f[8] = allocator_reset as Slot;
+    f[9] = allocator_callback as Slot;
     Table(f)
 };
 

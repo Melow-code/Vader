@@ -17,7 +17,7 @@ use crate::abi::iid::{self, Iid};
 use crate::abi::layout::{FeatureLevels, VirtualMemory};
 use crate::abi::object::{self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, Header, Hresult, S_FALSE, S_OK, Slot, Table, This};
 use crate::abi::read;
-use crate::{census, descriptor, dxgi, fence, frame, list, pipeline, queue, resource, root};
+use crate::{census, child, descriptor, dxgi, fence, frame, list, pipeline, queue, resource, root};
 
 /// The interface version the layouts were checked against (2.4, which
 /// the title passes).
@@ -238,19 +238,26 @@ static FUNCTIONS: Table<160> = {
     f[36] = fence::create as Slot;
     f[37] = removed_reason as Slot;
     f[38] = resource::copyable_footprints as Slot;
+    f[39] = child::create_query_heap as Slot;
+    f[41] = child::create_signature as Slot;
     f[48] = queue::create_x as Slot;
+    f[57] = child::create_from_library::<57> as Slot;
     f[61] = descriptor::create_sampler_x as Slot;
     f[62] = pipeline::create_compute_x as Slot;
+    f[67] = child::create_from_library::<67> as Slot;
     f[69] = ignore as Slot;
     f[70] = descriptor::create_placed_view::<70> as Slot;
     f[71] = descriptor::create_placed_view::<71> as Slot;
     f[73] = list::create_list_x as Slot;
+    f[74] = child::register_page_pool as Slot;
+    f[75] = child::unregister_page_pool as Slot;
     f[76] = resource::create_committed as Slot;
     f[78] = frame::set_interval as Slot;
     f[79] = frame::schedule as Slot;
     f[80] = frame::wait as Slot;
     f[81] = frame::statistics as Slot;
     f[86] = pipeline::create_stream as Slot;
+    f[108] = child::allocation_info2 as Slot;
     f[127] = resource::create_committed3 as Slot;
     f[133] = resource::create_at_address as Slot;
     Table(f)

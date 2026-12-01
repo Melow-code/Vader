@@ -225,7 +225,7 @@ pub extern "system" fn allocation_info(
     descs: *const ResourceDesc,
 ) -> *mut AllocationInfo {
     census::called(census::Kind::Device, 25);
-    let mut total = AllocationInfo { size: 0, alignment: 1 };
+    let mut total = AllocationInfo { size: 0, alignment: 64 << 10 };
     for desc in read::array(descs, count) {
         match footprint::of(&desc) {
             Ok(info) => {
