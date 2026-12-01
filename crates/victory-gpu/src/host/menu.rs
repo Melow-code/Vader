@@ -9,8 +9,7 @@
 //!
 //! The settings are read once at start, so a change is saved at once (as well as by the save
 //! lines) to the file
-//! `VICTORY_MENU_FILE` names (`scripts\play-foxhound.ps1` sets it to
-//! `victory-settings.txt` in the repository's folder and applies it at every
+//! `VICTORY_MENU_FILE` names (the launcher sets it and applies it at every
 //! start) and takes effect at the next start; "SAVE AND RESTART" starts the
 //! launcher again (`VICTORY_MENU_PLAY`, with `VICTORY_MENU_ARGS`) and ends
 //! this run. The `VICTORY_MENU_...` settings are the launcher's own choices
@@ -369,7 +368,7 @@ fn index_of(item: &Item, value: &str) -> Option<usize> {
 }
 
 /// What the menu shows for `value`: its label, an unknown value as itself,
-/// and a value the launcher did not set (a start without play.ps1) as
+/// and a value the launcher did not set as
 /// "NOT SET" rather than a blank.
 fn shown_value(item: &Item, value: &str) -> String {
     if item.var == S_RES

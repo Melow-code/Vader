@@ -81,6 +81,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(any(windows, test))]
+mod left_open;
 pub mod list;
 pub mod object;
 pub mod pipeline;
