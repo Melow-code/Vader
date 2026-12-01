@@ -101,6 +101,14 @@ pub fn note_protection(at: u64, size: u64, protect: u32) {
     with(|shared| shared.ledger.protect(Span::new(at, size), class::access(protect)));
 }
 
+/// Why a card write to `span` is refused, if it is: a page of it was stated
+/// read-only for the card. Asked when the write is recorded.
+pub fn card_write_refused(span: Span) -> Option<String> {
+    with(|shared| shared.ledger.card_write_refused(span)).map(|(page, access)| {
+        format!("a card write to {span:x?} reaches {page:x?}, which the title asked for as {access:?}")
+    })
+}
+
 /// The pieces of `span` (title-owned bytes a submission names) to copy to
 /// the card now, and what to remember for the next time. Asks the kernel
 /// once for the span's pages and keeps its answer in the book.

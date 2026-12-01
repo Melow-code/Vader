@@ -8,9 +8,13 @@
 //! bytes live on the card only (a render target): there the range is an
 //! address and nothing else, we neither read nor write it.
 //!
-//! The owner is decided once, at creation, from the creation flags and
-//! the protections of the pages ([`crate::memory::class`]), and claimed in
-//! the ledger. A claim that is refused makes creation fail by name.
+//! The owner is decided once, at creation, from the creation flags
+//! ([`crate::memory::class`]), and claimed in the ledger. A claim that is
+//! refused does not fail the creation, which would stop the title where it
+//! makes everything at once: it is said by name, the resource exists, and
+//! every use of it is refused. The protections of the pages are not asked
+//! here: one resource spans pages of several (the title's 174 MB buffer
+//! over its 32-bit heap), so they refuse single writes, not resources.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,6 +66,9 @@ pub struct Resource {
     owner: Owner,
     backing: Backing,
     claim: Option<ClaimId>,
+    /// Why its bytes have no single owner, if they have none: every use of
+    /// it is refused with this.
+    disputed: Option<String>,
     /// What the card has of a title-owned resource's bytes.
     known: Mutex<Known>,
     /// The card's side, made when a command first uses the resource.
@@ -94,6 +101,11 @@ impl Resource {
     }
     pub fn is_buffer(&self) -> bool {
         self.desc.dimension == footprint::BUFFER
+    }
+
+    /// Whether commands may use it; the reason when they may not.
+    pub fn usable(&self) -> Result<(), &str> {
+        self.disputed.as_deref().map_or(Ok(()), Err)
     }
 
     /// The pieces of this title-owned resource to copy to the card now.
@@ -138,6 +150,27 @@ pub fn find(serial: u64) -> Option<object::Ref<Resource>> {
     object::Ref::of_alive(at as This)
 }
 
+/// A placed resource over pages of more than one protection, or over pages
+/// the card may not write: said once for each such place, the first few.
+fn say_protections(desc: &ResourceDesc, span: Span, owner: Owner, placed: bool) {
+    static SAID: Mutex<std::collections::BTreeSet<Span>> = Mutex::new(std::collections::BTreeSet::new());
+    if !placed {
+        return;
+    }
+    let stated = memory::with(|shared| shared.ledger.stated_in(span));
+    let writes = owner != Owner::Title;
+    if stated.len() < 2 && !(writes && stated.iter().any(|(_, a)| a.read_only_for_the_card())) {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 32 && said.insert(span) {
+        let parts: Vec<String> =
+            stated.iter().map(|(part, access)| format!("{:#x}+{:#x} {access:?}", part.start, part.len)).collect();
+        tracing::info!(?desc, ?owner, start = format_args!("{:#x}", span.start), len = format_args!("{:#x}", span.len),
+            stated = %parts.join("; "), "vader-gpu: a resource over pages of several protections");
+    }
+}
+
 fn hand_out(
     desc: ResourceDesc,
     heap: HeapProperties,
@@ -147,28 +180,14 @@ fn hand_out(
     wanted: *const Iid,
     out: *mut This,
 ) -> Hresult {
-    let used = class::use_of(desc.flags);
-    let access = memory::with(|shared| shared.ledger.access_of(span));
-    // Memory from the title's allocator carries the allocator's own
-    // protection, which says nothing of this resource: only placed
-    // resources are checked against what the title stated for the pages.
-    let checked = if matches!(backing, Backing::Placed) { access } else { None };
-    let owner = match class::owner(checked, used) {
-        Ok(owner) => owner,
-        Err(why) => {
-            census::unsupported_use(census::Kind::Device, 29, format_args!("resource at {span:?}: {why}"));
-            return E_INVALIDARG;
-        }
-    };
-    let claim = match memory::with(|shared| shared.ledger.claim(span, owner)) {
-        Ok(claim) => claim,
+    let owner = class::owner(class::use_of(desc.flags), desc.dimension == footprint::BUFFER);
+    say_protections(&desc, span, owner, matches!(backing, Backing::Placed));
+    let (claim, disputed) = match memory::with(|shared| shared.ledger.claim(span, owner)) {
+        Ok(claim) => (Some(claim), None),
         Err(conflict) => {
-            census::unsupported_use(
-                census::Kind::Device,
-                29,
-                format_args!("two owners of the same bytes (aliased resources are not written yet): {conflict}"),
-            );
-            return E_INVALIDARG;
+            let why = format!("two owners of the same bytes (aliased resources are not written): {conflict}");
+            census::unsupported_use(census::Kind::Device, 29, format_args!("{desc:?}: {why}"));
+            (None, Some(why))
         }
     };
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -181,7 +200,8 @@ fn hand_out(
         span,
         owner,
         backing,
-        claim: Some(claim),
+        claim,
+        disputed,
         known: Mutex::new(Known::Never),
         #[cfg(windows)]
         host: Default::default(),
@@ -220,6 +240,35 @@ pub extern "system" fn allocation_info(
         }
     }
     read::put(out, total);
+    out
+}
+
+/// Device method `GetCustomHeapProperties(node mask, heap type)`, which
+/// returns its structure through a first hidden argument, before `this` (as
+/// `GetResourceAllocationInfo` does): what a standard heap type is as a
+/// custom heap. PC's definition, on the console's memory: unified and
+/// cache-coherent (as the architecture query says), so every type is in the
+/// one pool (1), the default heap's pages are not the CPU's (1), the others
+/// are write-back (3). The title asks for the default heap (type 1, node 1).
+pub extern "system" fn custom_heap_properties(
+    out: *mut HeapProperties,
+    _: This,
+    nodes: u32,
+    kind: u32,
+) -> *mut HeapProperties {
+    census::called(census::Kind::Device, 26);
+    const CUSTOM: u32 = 4;
+    let cpu_pages = match kind {
+        1 => 1,
+        2 | 3 => 3,
+        _ => 0,
+    };
+    if cpu_pages == 0 {
+        census::unsupported_use(census::Kind::Device, 26, format_args!("heap type {kind} is not one of PC's three"));
+    }
+    let nodes = nodes.max(1);
+    let pool = u32::from(cpu_pages != 0);
+    read::put(out, HeapProperties { kind: CUSTOM, cpu_pages, pool, creation_nodes: nodes, visible_nodes: nodes });
     out
 }
 
@@ -457,6 +506,7 @@ extern "system" fn map(this: This, _sub: u32, _read: *const u8, out: *mut u64) -
     let Some(resource) = object::cast::<Resource>(this) else {
         return E_INVALIDARG;
     };
+    // (A buffer both processors write is mapped for the CPU's part of it.)
     if resource.owner == Owner::Card {
         // The title would read or fill a texture the card owns through
         // the CPU: that is the "both" class, which is not written.

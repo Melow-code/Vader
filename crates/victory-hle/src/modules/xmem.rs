@@ -99,6 +99,10 @@ fn note_gpu_protection(at: usize, size: usize, asked: u32) {
     } else if asked & PAGE_GRAPHICS_RW_MASK != 0 {
         victory_gpu::title_memory_gpu_writable(at, size);
     }
+    // Our renderer keeps every statement of the title's, by page.
+    if vader_gpu::enabled() {
+        vader_gpu::memory::note_protection(at as u64, size as u64, asked);
+    }
 }
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;

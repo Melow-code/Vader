@@ -231,6 +231,7 @@ static FUNCTIONS: Table<160> = {
     f[23] = descriptor::copy as Slot;
     f[24] = descriptor::copy_simple as Slot;
     f[25] = resource::allocation_info as Slot;
+    f[26] = resource::custom_heap_properties as Slot;
     f[27] = resource::create_committed as Slot;
     f[28] = resource::create_heap as Slot;
     f[29] = resource::create_placed as Slot;

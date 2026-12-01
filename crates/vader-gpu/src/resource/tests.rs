@@ -62,7 +62,7 @@ fn the_first_release_names_all_bytes_and_a_resource_is_found_only_while_alive() 
 }
 
 #[test]
-fn two_owners_of_the_same_placed_bytes_are_refused() {
+fn two_owners_of_the_same_placed_bytes_are_refused_at_every_use() {
     let desc = HeapDesc { size: 1 << 20, properties: HeapProperties { kind: 1, ..Default::default() }, ..HeapDesc::default() };
     let mut heap = std::ptr::null();
     assert_eq!(create_heap(std::ptr::null(), &desc, &iid::HEAP, &mut heap), S_OK);
@@ -72,13 +72,67 @@ fn two_owners_of_the_same_placed_bytes_are_refused() {
     let (mut filled, mut same, mut written, mut outside) = (std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null());
     assert_eq!(place(0, 0, &mut filled), S_OK);
     assert_eq!(place(0, 0, &mut same), S_OK, "two CPU-filled views of the same bytes share them");
-    assert_eq!(place(0, 4, &mut written), E_INVALIDARG, "a card-written resource over CPU-filled bytes");
+    let mut shared = std::ptr::null();
+    assert_eq!(place(0, 4, &mut shared), S_OK, "a buffer shaders may write shares its heap with CPU-filled ones");
+    assert_eq!(object::cast::<Resource>(shared).unwrap().owner(), Owner::Both);
+    assert!(object::cast::<Resource>(shared).unwrap().usable().is_ok());
+    // A render target over them exists, and no command may use it.
+    let target = ResourceDesc {
+        dimension: 3,
+        width: 16,
+        height: 16,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        flags: 1,
+        ..ResourceDesc::default()
+    };
+    let mut aliased = std::ptr::null();
+    let hr = create_placed(std::ptr::null(), heap, 0, &target, 0, std::ptr::null(), &iid::RESOURCE, &mut aliased);
+    assert_eq!(hr, S_OK);
+    assert!(object::cast::<Resource>(aliased).unwrap().usable().unwrap_err().contains("two owners"));
     assert_eq!(place(1 << 20, 0, &mut outside), E_INVALIDARG, "past the end of the heap");
     assert_eq!(place(64 << 10, 4, &mut written), S_OK);
-    for object in [filled, same, written] {
+    for object in [filled, same, written, shared, aliased] {
         object::release::<Resource>(object);
     }
     object::release::<Heap>(heap);
+}
+
+#[test]
+fn custom_heap_properties_come_back_through_the_hidden_argument() {
+    type Custom = extern "system" fn(*mut HeapProperties, This, u32, u32) -> *mut HeapProperties;
+    let device = crate::device::device();
+    let mut out = HeapProperties::default();
+    let back = slot::<Custom>(device, 0xd0)(&mut out, device, 1, 1);
+    assert_eq!(back, &raw mut out);
+    // The default heap: custom, not CPU-visible, the one pool, this node.
+    assert_eq!(out, HeapProperties { kind: 4, cpu_pages: 1, pool: 1, creation_nodes: 1, visible_nodes: 1 });
+    slot::<Custom>(device, 0xd0)(&mut out, device, 0, 2);
+    assert_eq!((out.cpu_pages, out.pool, out.creation_nodes), (3, 1, 1), "upload: write-back");
+    assert!(slot::<Custom>(device, 0xd0)(std::ptr::null_mut(), device, 1, 1).is_null());
+}
+
+/// The title's buffer over its 32-bit heap (first Windows run).
+#[test]
+fn a_shared_buffer_over_read_only_pages_is_made_and_its_writes_there_are_refused() {
+    let size = 0xae0_0000u64;
+    let heap = HeapDesc { size, properties: HeapProperties { kind: 1, ..Default::default() }, ..HeapDesc::default() };
+    let (mut holder, mut out) = (std::ptr::null(), std::ptr::null());
+    assert_eq!(create_heap(std::ptr::null(), &heap, &iid::HEAP, &mut holder), S_OK);
+    let start = object::cast::<Heap>(holder).unwrap().span.start;
+    memory::note_protection(start, size, 0x1);
+    memory::note_protection(start, 0x1b0_0000, 0x1004);
+    let hr = create_placed(std::ptr::null(), holder, 0, &buffer(size, 4), 0, std::ptr::null(), &iid::RESOURCE, &mut out);
+    assert_eq!(hr, S_OK);
+    let resource = object::cast::<Resource>(out).unwrap();
+    assert_eq!((resource.owner(), resource.usable()), (Owner::Both, Ok(())));
+    let refused = memory::card_write_refused(Span::new(start + 0x100, 0x100));
+    assert!(refused.unwrap().contains("a card write to"));
+    assert_eq!(memory::card_write_refused(Span::new(start + 0x1b0_0000, 0x100)), None);
+    object::release::<Resource>(out);
+    object::release::<Heap>(holder);
 }
 
 #[test]

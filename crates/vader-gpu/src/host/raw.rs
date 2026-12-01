@@ -31,6 +31,15 @@ pub fn performance_counter() -> u64 {
     ticks as u64
 }
 
+/// The return addresses above the caller of this, innermost first.
+pub fn return_addresses() -> Vec<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 16];
+    // SAFETY: room for as many addresses as we ask for; no hash wanted.
+    let found = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    frames[..usize::from(found)].iter().map(|&f| f as u64).collect()
+}
+
 /// The lowest and highest user-space addresses.
 pub fn user_space() -> (u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};

@@ -5,11 +5,12 @@
 //! target carved out of a page pool). If one were filled by the CPU and
 //! the other written by the card, neither side's copy would be the truth.
 //! The ledger refuses that at the claim, by name, instead of letting a
-//! frame read stale bytes. Two claims with the same owner may share bytes
-//! (two views of one CPU-filled range).
+//! frame read stale bytes. Claims whose owners can share bytes may
+//! ([`Owner::shares_with`]: two views of one CPU-filled range, CPU-filled
+//! resources in a buffer both processors write).
 //!
-//! It also keeps the protections the title stated, by range, so a claim
-//! can be checked against them.
+//! It also keeps the protections the title stated, by range: a card write
+//! to a page stated read-only for the card is refused when it is recorded.
 
 use std::collections::BTreeMap;
 
@@ -42,7 +43,7 @@ pub struct Ledger {
 impl Ledger {
     /// Claims `span` for `owner`, or says which claim forbids it.
     pub fn claim(&mut self, span: Span, owner: Owner) -> Result<ClaimId, Conflict> {
-        if let Some((held_span, held)) = self.overlapping(span).find(|&(_, held)| held != owner) {
+        if let Some((held_span, held)) = self.overlapping(span).find(|&(_, held)| !held.shares_with(owner)) {
             return Err(Conflict { span, asked: owner, held_span, held });
         }
         self.next += 1;
@@ -98,6 +99,21 @@ impl Ledger {
         self.protections.insert(span.start, (span.end(), access));
     }
 
+    /// The protections stated for parts of `span`, in order.
+    pub fn stated_in(&self, span: Span) -> Vec<(Span, Access)> {
+        let first = self.protections.range(..=span.start).next_back().map_or(span.start, |(&start, _)| start);
+        self.protections
+            .range(first..span.end())
+            .filter_map(|(&start, &(end, access))| Some((Span::new(start, end - start).clip(span)?, access)))
+            .collect()
+    }
+
+    /// The first part of `span` the title stated as read-only for the
+    /// card, if a card write to `span` would reach one.
+    pub fn card_write_refused(&self, span: Span) -> Option<(Span, Access)> {
+        self.stated_in(span).into_iter().find(|(_, access)| access.read_only_for_the_card())
+    }
+
     /// The access stated for all of `span`, if one statement covers it.
     pub fn access_of(&self, span: Span) -> Option<Access> {
         let (_, &(end, access)) = self.protections.range(..=span.start).next_back()?;
@@ -126,6 +142,30 @@ mod tests {
         assert_eq!(ledger.owner_of(0x1_5000), None);
         assert!(ledger.free(texture, id));
         assert!(!ledger.free(texture, id));
+    }
+
+    /// The title's 32-bit heap as the first Windows run saw it: one
+    /// reservation, three read-only pieces, one buffer over the rest.
+    #[test]
+    fn a_resource_spans_pages_of_several_protections_and_only_a_write_is_refused() {
+        let mut ledger = Ledger::default();
+        ledger.protect(Span::new(0x3be3_0000, 0xb90_0000), access(0x1));
+        ledger.protect(Span::new(0x3be3_0000, 0xa0_0000), access(0x1004));
+        ledger.protect(Span::new(0x3c83_0000, 0x10_0000), access(0x1004));
+        ledger.protect(Span::new(0x3c93_0000, 0x1b0_0000), access(0x1004));
+        let buffer = Span::new(0x3c93_0000, 0xae0_0000);
+        ledger.claim(buffer, Owner::Both).unwrap();
+        // What the CPU fills may lie in it; a target may not.
+        ledger.claim(Span::new(0x3ca0_0000, 0x1_0000), Owner::Title).unwrap();
+        assert!(ledger.claim(Span::new(0x4000_0000, 0x1_0000), Owner::Card).is_err());
+        let stated = ledger.stated_in(buffer);
+        assert_eq!(stated[0], (Span::new(0x3c93_0000, 0x1b0_0000), access(0x1004)));
+        assert_eq!(stated[1], (Span::new(0x3e43_0000, 0x930_0000), access(0x1)));
+        assert_eq!(stated.len(), 2);
+        assert!(ledger.card_write_refused(Span::new(0x3c93_0000, 256)).is_some());
+        assert_eq!(ledger.card_write_refused(Span::new(0x3e43_0000, 256)), None, "nothing said of the card there");
+        let across = Span::new(0x3e42_ff00, 0x200);
+        assert_eq!(ledger.card_write_refused(across).unwrap().0, Span::new(0x3e42_ff00, 0x100));
     }
 
     #[test]

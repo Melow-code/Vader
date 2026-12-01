@@ -114,6 +114,40 @@ pub fn called(kind: Kind, slot: usize) {
     COUNTERS[kind as usize].served[slot.min(SLOTS - 1)].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Where the title's main image starts, named by the runtime: a refusal
+/// then says which code of the title made the call.
+static TITLE_IMAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The title's image is mapped at `base`.
+pub fn use_title_image(base: u64) {
+    TITLE_IMAGE.store(base, Ordering::Relaxed);
+}
+
+/// More than the image takes: an address this far behind its start is not
+/// in it.
+const IMAGE_MOST: u64 = 512 << 20;
+
+/// Return addresses, innermost first, as a report says them: the title's
+/// own as `title+offset`, the others as they are.
+fn places(frames: &[u64], image: u64) -> String {
+    let one = |&at: &u64| match at.checked_sub(image) {
+        Some(offset) if image != 0 && offset < IMAGE_MOST => format!("title+{offset:#x}"),
+        _ => format!("{at:#x}"),
+    };
+    // Our own frames come first; the title's say the rest.
+    let first = frames.iter().position(|&at| image != 0 && at.wrapping_sub(image) < IMAGE_MOST).unwrap_or(0);
+    frames[first..].iter().take(4).map(one).collect::<Vec<_>>().join(" < ")
+}
+
+/// Who called: the title's code and its callers.
+fn caller() -> String {
+    #[cfg(windows)]
+    let frames = crate::host::raw::return_addresses();
+    #[cfg(not(windows))]
+    let frames: Vec<u64> = Vec::new();
+    places(&frames, TITLE_IMAGE.load(Ordering::Relaxed))
+}
+
 /// What an argument word looks like, without following it.
 fn shape(word: usize) -> String {
     match word {
@@ -136,7 +170,9 @@ pub fn unsupported(kind: Kind, slot: usize, arguments: [usize; 3], reason: &str)
         tracing::error!(
             call = %name(kind, slot),
             object = kind.name(),
+            slot,
             offset = format_args!("{:#x}", slot * 8),
+            caller = %caller(),
             arguments = %arguments.map(shape).join(", "),
             reason,
             "UNSUPPORTED by vader-gpu: the title called this and got nothing (said once; counted after)"
@@ -156,6 +192,9 @@ pub fn unsupported_use(kind: Kind, slot: usize, what: std::fmt::Arguments<'_>) -
         tracing::error!(
             call = %name(kind, slot),
             object = kind.name(),
+            slot,
+            offset = format_args!("{:#x}", slot * 8),
+            caller = %caller(),
             what = %what,
             "UNSUPPORTED by vader-gpu: this use of the call is not written (said once; counted after)"
         );
@@ -232,6 +271,15 @@ mod tests {
         assert_eq!(unsupported_calls(kind, slot), 2);
         let line = report().into_iter().find(|l| l.kind == kind && l.slot == slot).unwrap();
         assert_eq!((line.served, line.refused), (0, 2));
+    }
+
+    #[test]
+    fn a_caller_is_named_by_its_place_in_the_title() {
+        let image = 0x7ffb_8000_0000;
+        let frames = [0x7ff6_4400_1234, 0x7ff6_4400_2000, image + 0x19f_4f58, image + 0x580_437e, 0x7ffd_0000_1000];
+        assert_eq!(places(&frames, image), "title+0x19f4f58 < title+0x580437e < 0x7ffd00001000");
+        assert_eq!(places(&frames[..1], 0), "0x7ff644001234", "no image named");
+        assert_eq!(places(&[], image), "");
     }
 
     #[test]

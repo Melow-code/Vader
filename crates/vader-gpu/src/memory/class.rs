@@ -11,7 +11,16 @@
 //! writes" (about 10 GB of it, `docs/title-frame.md` 3.1), so protections
 //! alone only say what is *allowed*. Who really writes is said per
 //! resource: a render target, a depth buffer or an unordered-access
-//! resource is written by the card; anything else is filled by the CPU.
+//! texture is written by the card; anything else is filled by the CPU.
+//!
+//! An unordered-access *buffer* is neither: the title places one over the
+//! whole of its 32-bit heap (174 MB), of which the first 27 MB are pages it
+//! asked for as read-only for the card (first Windows run, 2026-12-01). Its
+//! CPU fills most of that buffer and shaders write other parts of it, so
+//! its bytes have an owner *per page* ([`Owner::Both`]). For the same
+//! reason a protection refuses nothing when a resource is made: it refuses
+//! a card write to a page stated read-only, when the write is recorded
+//! ([`super::ledger::Ledger::card_write_refused`]).
 
 /// What each processor may do with a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,27 +80,35 @@ pub enum Owner {
     Title,
     /// Card memory holds the bytes; title memory holds nothing of them.
     Card,
-    /// Both processors write. Not given by [`owner`]: only an explicit,
-    /// named read-back makes a resource this, and none is written yet.
+    /// A buffer both processors write, each in parts of it: a page belongs
+    /// to title memory until a card write to it is recorded. Reads of pages
+    /// no card write named are reads of title memory.
     Both,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum Refusal {
-    #[error("the card would write pages the title asked for as read-only for the card")]
-    CardWritesReadOnly,
-    #[error("the card would read pages the title gave it no access to")]
-    CardReadsNoAccess,
+/// The owner of a resource used as `used`; `buffer`: it is a buffer.
+pub fn owner(used: Use, buffer: bool) -> Owner {
+    match (used, buffer) {
+        (Use::Filled, _) => Owner::Title,
+        (Use::Written, true) => Owner::Both,
+        (Use::Written, false) => Owner::Card,
+    }
 }
 
-/// The owner of a resource used as `used`, in pages of `access` (`None`:
-/// pages whose protection we were not told, where the use alone decides).
-pub fn owner(access: Option<Access>, used: Use) -> Result<Owner, Refusal> {
-    match (used, access) {
-        (Use::Written, Some(a)) if !a.card_write => Err(Refusal::CardWritesReadOnly),
-        (Use::Filled, Some(a)) if !a.card_read => Err(Refusal::CardReadsNoAccess),
-        (Use::Written, _) => Ok(Owner::Card),
-        (Use::Filled, _) => Ok(Owner::Title),
+impl Owner {
+    /// Whether claims of both owners may share bytes. The pages of shared
+    /// buffers have owners of their own, so CPU-filled resources may lie in
+    /// them; a texture the card owns shares with nothing else.
+    pub fn shares_with(self, other: Owner) -> bool {
+        (self == Owner::Card) == (other == Owner::Card)
+    }
+}
+
+impl Access {
+    /// The title said that the card may read these pages and not write
+    /// them (nothing said of the card is not that).
+    pub fn read_only_for_the_card(self) -> bool {
+        self.card_read && !self.card_write
     }
 }
 
@@ -116,15 +133,29 @@ mod tests {
     }
 
     #[test]
-    fn the_use_picks_the_owner_and_the_protection_can_refuse_it() {
+    fn the_use_and_the_kind_pick_the_owner() {
         assert_eq!(use_of(0), Use::Filled);
         assert_eq!(use_of(1), Use::Written);
         assert_eq!(use_of(4 | 8), Use::Written);
-        assert_eq!(owner(None, Use::Filled), Ok(Owner::Title));
-        assert_eq!(owner(None, Use::Written), Ok(Owner::Card));
-        assert_eq!(owner(Some(access(0x2404)), Use::Written), Ok(Owner::Card));
-        assert_eq!(owner(Some(access(0x1004)), Use::Filled), Ok(Owner::Title));
-        assert_eq!(owner(Some(access(0x1004)), Use::Written), Err(Refusal::CardWritesReadOnly));
-        assert_eq!(owner(Some(access(0x4)), Use::Filled), Err(Refusal::CardReadsNoAccess));
+        assert_eq!(owner(Use::Filled, true), Owner::Title);
+        assert_eq!(owner(Use::Filled, false), Owner::Title);
+        assert_eq!(owner(Use::Written, false), Owner::Card);
+        assert_eq!(owner(Use::Written, true), Owner::Both, "a buffer shaders may write is not the card's alone");
+    }
+
+    #[test]
+    fn shared_buffers_share_with_what_the_cpu_fills_and_not_with_targets() {
+        assert!(Owner::Both.shares_with(Owner::Title) && Owner::Title.shares_with(Owner::Both));
+        assert!(Owner::Both.shares_with(Owner::Both) && Owner::Card.shares_with(Owner::Card));
+        assert!(!Owner::Both.shares_with(Owner::Card) && !Owner::Card.shares_with(Owner::Title));
+    }
+
+    #[test]
+    fn read_only_for_the_card_is_said_not_assumed() {
+        assert!(access(0x1004).read_only_for_the_card());
+        assert!(access(0x8404).read_only_for_the_card());
+        assert!(!access(0x2404).read_only_for_the_card());
+        assert!(!access(0x1).read_only_for_the_card(), "a reservation says nothing of the card");
+        assert!(!access(0x4).read_only_for_the_card());
     }
 }
