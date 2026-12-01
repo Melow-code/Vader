@@ -1,7 +1,7 @@
 //! A lane condition over its tests in another order.
 //!
 //! `structure` keeps conditions as decision diagrams over tests in the order
-//! the program makes them, and the lowering emits boolean operations for each node.
+//! the program makes them, and the lowering makes one instruction of a node.
 //! How many nodes a condition has hangs on that order: `a1 & b1 | a2 & b2 | ..`
 //! of eight pairs has 510 of them with all `a`s first and 16 with each `a` beside its `b`,
 //! and the 65,919 of a program that ANDs and ORs eight such into EXEC come to

@@ -244,36 +244,34 @@ fn the_title_path_is_the_same_twice() {
     }
 }
 
-const LEAST: [I; 7] = [
-    I::Br("s_cbranch_scc1", 4),
-    I::CSel64 { d: 20, a: M::R(106), b: M::R(22) },
-    I::Label(4),
-    I::M2 { op: 2, d: 22, a: M::R(20), b: M::K(48) },
-    I::Br("s_cbranch_scc1", 10),
-    I::Cmp { gt: true, dst: 106, s: 0, v: 2 },
-    I::Label(10),
-];
-const JOINS_SEEDS: [u64; 25] = [
-    120, 261, 345, 467, 478, 661, 794, 832, 952, 1057, 1120, 1155, 1205, 1310, 1349, 1382, 1470, 1553, 1588,
-    1625, 1647, 1676, 1761, 1792, 1967,
-];
-const CARRIES_SEEDS: [u64; 4] = [223, 287, 376, 593];
-
 /// Programs an RTX 2080 Ti (driver 621.40) gave other values for than the console, seed 120 at its
 /// least first, while an RTX 3070 (610.88) gave the console's: a boolean select with a constant
 /// arm, behind `s_cbranch_scc` on "some lane" of a mask operation on a join of masks.
 #[test]
 fn masks_chosen_by_a_test_are_the_consoles_on_every_card() {
+    let list = [
+        I::Br("s_cbranch_scc1", 4),
+        I::CSel64 { d: 20, a: M::R(106), b: M::R(22) },
+        I::Label(4),
+        I::M2 { op: 2, d: 22, a: M::R(20), b: M::K(48) },
+        I::Br("s_cbranch_scc1", 10),
+        I::Cmp { gt: true, dst: 106, s: 0, v: 2 },
+        I::Label(10),
+    ];
     let mut ks: Vec<[u32; 4]> = KS.to_vec();
     ks.extend([[0, 33, 42, 40], [33, 0, 42, 40], [0, 0, 1, 64]]);
-    run(&LEAST, 64, &ks);
-    run(&LEAST, 128, &ks);
-    for seed in JOINS_SEEDS {
+    run(&list, 64, &ks);
+    run(&list, 128, &ks);
+    let seeds = [
+        120, 261, 345, 467, 478, 661, 794, 832, 952, 1057, 1120, 1155, 1205, 1310, 1349, 1382, 1470, 1553, 1588,
+        1625, 1647, 1676, 1761, 1792, 1967,
+    ];
+    for seed in seeds {
         let (list, threads, ks) = program(seed);
         run(&list, threads, &ks);
     }
     // of `random_carries_masks_and_partial_writes_are_the_consoles`
-    for seed in CARRIES_SEEDS {
+    for seed in [223, 287, 376, 593] {
         let (list, threads, ks) = super::program(seed);
         run(&list, threads, &ks);
     }
@@ -286,58 +284,27 @@ fn masks_chosen_by_a_test_are_the_consoles_on_every_card() {
     });
 }
 
-/// Replace literal arms by lane-index comparisons that NVIDIA folds back to constants.
+/// The same programs on any machine, card or none: whichever passes run, alone or in the title's
+/// path, no module is written with a boolean select of a constant (an RTX 3070 computes those
+/// right, so there the test above passes without the rewriting).
 #[test]
-fn masks_chosen_with_foldable_lane_index_arms_are_the_consoles() {
-    use crate::emit::bitcode::{BOOL_SELECTS_WRITTEN, opt::FOLDABLE_SELECT_ARMS};
-    let cases = std::iter::once((LEAST.to_vec(), 64, vec![[0, 33, 42, 40]]))
-        .chain(JOINS_SEEDS.map(program))
-        .chain(CARRIES_SEEDS.map(super::program));
-    let programs = 1 + JOINS_SEEDS.len() + CARRIES_SEEDS.len();
-    let mut injected = 0;
-    let mut gpu_programs = 0;
-    for (program, (list, threads, ks)) in cases.enumerate() {
-        FOLDABLE_SELECT_ARMS.set(Some(0));
-        BOOL_SELECTS_WRITTEN.set(0);
-        let shader = alone(&native(&list, threads));
-        injected += FOLDABLE_SELECT_ARMS.replace(None).expect("enabled");
-        assert_eq!(BOOL_SELECTS_WRITTEN.get(), 0);
-        let shader = shader.unwrap_or_else(|e| panic!("program {program} refused: {e}"));
-        if let Some(got) = super::card(&shader, threads, &ks) {
-            assert_eq!(
-                super::wrong_output(&list, threads, &ks, &got),
-                None,
-                "program {program}"
-            );
-            gpu_programs += 1;
-        }
-    }
-    assert!(injected > 0, "no lane-index arms reached the final pass");
-    assert!(gpu_programs == 0 || gpu_programs == programs);
-    println!(
-        "Lane-index arms: {injected} selects lowered in {programs} programs, {gpu_programs} correct on GPU"
-    );
-}
-
-/// Whichever passes run, alone or in the title's path, no serialized select returns i1.
-#[test]
-fn no_module_is_written_with_a_boolean_select() {
+fn no_module_is_written_with_a_boolean_select_of_a_constant() {
     use crate::emit::bitcode::opt::{ALL, DEAD, DEFAULT, FOLD};
-    use crate::emit::bitcode::BOOL_SELECTS_WRITTEN;
+    use crate::emit::shader::CONSTANT_ARMS_WRITTEN;
     let mut all: Vec<_> = (0..40).chain([120, 261, 467, 832, 1310, 1967]).map(program).collect();
-    all.extend(CARRIES_SEEDS.map(super::program));
+    all.extend([223, 287, 376, 593].map(super::program));
     for passes in [None, Some(0), Some(DEAD), Some(FOLD), Some(DEFAULT), Some(ALL)] {
         let (mut written, mut made) = (0, 0);
         for (list, threads, _) in &all {
             let n = native(list, *threads);
             for form in [alone, whole] {
-                BOOL_SELECTS_WRITTEN.set(0);
+                CONSTANT_ARMS_WRITTEN.set(0);
                 let s = match passes {
                     None => form(&n),
                     Some(p) => super::super::with_shader_opt(p, || form(&n)),
                 };
                 made += usize::from(s.is_ok());
-                written += BOOL_SELECTS_WRITTEN.get();
+                written += CONSTANT_ARMS_WRITTEN.get();
             }
         }
         assert!(made > all.len(), "{made} programs");

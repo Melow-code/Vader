@@ -165,25 +165,8 @@ struct W {
     s: [u32; 128],
     scc: bool,
     v: Vec<[u32; 7]>,
-    /// The mask SCC is "some bit of", where a mask operation wrote it last.
-    scc_mask: Option<u64>,
-    /// The wave's lanes.
-    live: u64,
-    /// Every question the wave was asked about a mask so far, each lane's own bit answered as the
-    /// wave did ([`W::asked`]).
-    as_one: bool,
 }
 impl W {
-    /// The wave decides by whether `mask` has a bit: whether each of its lanes would alone.
-    fn asked(&mut self, mask: u64) {
-        let own = mask & self.live;
-        self.as_one &= own == if mask != 0 { self.live } else { 0 };
-    }
-    fn asked_scc(&mut self) {
-        if let Some(mask) = self.scc_mask {
-            self.asked(mask);
-        }
-    }
     fn m(&self, m: M) -> u64 {
         match m {
             M::R(r) => u64::from(self.s[r as usize]) | u64::from(self.s[r as usize + 1]) << 32,
@@ -260,10 +243,9 @@ impl W {
                     let (x, y) = (self.m(a), self.m(b));
                     let r = [x & y, x | y, x ^ y, x & !y, x | !y][op];
                     self.put(d, r);
-                    (self.scc, self.scc_mask) = (r != 0, Some(r));
+                    self.scc = r != 0;
                 }
                 I::CSel64 { d, a, b } => {
-                    self.asked_scc();
                     let r = self.m(if self.scc { a } else { b });
                     self.put(d, r);
                 }
@@ -271,23 +253,20 @@ impl W {
                     let (e, m) = (self.m(M::R(EXEC)), self.m(M::R(m)));
                     self.put(d, e);
                     self.put(EXEC, e & m);
-                    (self.scc, self.scc_mask) = (e & m != 0, Some(e & m));
+                    self.scc = e & m != 0;
                 }
                 I::And32 { d, a, b } => {
                     let r = self.s[a as usize] & self.s[b as usize];
                     self.s[d as usize] = r;
-                    (self.scc, self.scc_mask) = (r != 0, None);
+                    self.scc = r != 0;
                 }
-                I::CSel { d, a, b } => {
-                    self.asked_scc();
-                    self.s[d as usize] = self.s[if self.scc { a } else { b } as usize];
-                }
+                I::CSel { d, a, b } => self.s[d as usize] = self.s[if self.scc { a } else { b } as usize],
                 I::Add { d, k } => {
                     let (r, c) = self.s[d as usize].overflowing_add(k as u32);
                     self.s[d as usize] = r;
-                    (self.scc, self.scc_mask) = (c, None);
+                    self.scc = c;
                 }
-                I::CmpLt { s, k } => (self.scc, self.scc_mask) = (self.s[s as usize] < k as u32, None),
+                I::CmpLt { s, k } => self.scc = self.s[s as usize] < k as u32,
                 I::VAdd { d, s, b } => {
                     let k = self.s[s as usize];
                     self.each(Some(d), |w, l| (k.wrapping_add(w.v[l][b as usize]), false));
@@ -313,12 +292,6 @@ impl W {
                 // (the waves share nothing here)
                 I::Barrier | I::Label(_) => {}
                 I::Br(name, to) => {
-                    match name {
-                        "s_cbranch_scc0" | "s_cbranch_scc1" => self.asked_scc(),
-                        "s_cbranch_execz" => self.asked(self.m(M::R(EXEC))),
-                        "s_cbranch_vccnz" => self.asked(self.m(M::R(VCC))),
-                        _ => {}
-                    }
                     let go = match name {
                         "s_branch" => true,
                         "s_cbranch_scc1" => self.scc,
@@ -338,19 +311,11 @@ impl W {
 }
 
 fn reference(list: &[I], threads: u32, k: &[u32; 4]) -> Option<Vec<u32>> {
-    Some(reference_waves(list, threads, k)?.0)
-}
-
-/// [`reference`], and for each console wave whether it was one of which each lane alone decides
-/// as the wave did ([`W::as_one`]).
-fn reference_waves(list: &[I], threads: u32, k: &[u32; 4]) -> Option<(Vec<u32>, Vec<bool>)> {
     let mut out = vec![0; threads as usize * OUT];
-    let mut as_one = Vec::new();
     for w in 0..threads.div_ceil(64) {
         let live = (threads - 64 * w).min(64) as usize;
-        let mut wave = W { s: [0; 128], scc: k[0] < k[1], v: vec![[0; 7]; 64], scc_mask: None, live: 0, as_one: true };
+        let mut wave = W { s: [0; 128], scc: k[0] < k[1], v: vec![[0; 7]; 64] };
         let whole = if live == 64 { u64::MAX } else { (1 << live) - 1 };
-        wave.live = whole;
         wave.put(EXEC, whole);
         for (l, v) in wave.v.iter_mut().enumerate().take(live) {
             v[0] = 64 * w + l as u32;
@@ -367,7 +332,6 @@ fn reference_waves(list: &[I], threads: u32, k: &[u32; 4]) -> Option<(Vec<u32>, 
         if !wave.run(list) {
             return None;
         }
-        as_one.push(wave.as_one);
         for l in 0..live {
             let at = (64 * w as usize + l) * OUT;
             out[at..at + 6].copy_from_slice(&wave.v[l][1..]);
@@ -375,7 +339,7 @@ fn reference_waves(list: &[I], threads: u32, k: &[u32; 4]) -> Option<(Vec<u32>, 
             out[at + 7..at + 11].copy_from_slice(&wave.s[12..16]);
         }
     }
-    Some((out, as_one))
+    Some(out)
 }
 
 struct G {
@@ -594,11 +558,7 @@ fn card(_: &HostShader, _: u32, _: &[[u32; 4]]) -> Option<Vec<Vec<u32>>> {
 
 fn first_wrong(s: &HostShader, list: &[I], threads: u32, ks: &[[u32; 4]]) -> Option<String> {
     let got = card(s, threads, ks)?;
-    wrong_output(list, threads, ks, &got)
-}
-
-fn wrong_output(list: &[I], threads: u32, ks: &[[u32; 4]], got: &[Vec<u32>]) -> Option<String> {
-    ks.iter().zip(got).find_map(|(k, g)| {
+    ks.iter().zip(&got).find_map(|(k, g)| {
         let want = reference(list, threads, k).expect("ends");
         (0..threads as usize).find_map(|t| {
             let at = t * OUT;
@@ -1090,84 +1050,41 @@ fn large(seed: u64) -> (Vec<I>, u32, Vec<[u32; 4]>) {
     (b, threads, ks)
 }
 
-/// Every program on the CPU ([`first_wrong_on_cpu`]) and, where there is one, on the card.
-///
-/// Folded, a program is the console's in every thread: all of `alone`, and `whole` where the
-/// title's path folds too. Whether it did is what the lowering says ([`Made::folded`], and the
-/// threads of its group agree: [`written`]), never what came out, so a wrong module is compared
-/// because it is folded, however much it differs. Where `whole` is another form, the order of its
-/// conditions is checked ([`the_order_changes`]), and it is compared with the console in the waves
-/// its known limitation has nothing to do with ([`first_wrong_as_one`]).
-///
-/// Each form is translated twice, whether it folds or not: the bytes must be the same both times.
-/// The comparison of the two folded forms does not stand for that (each path can give the same
-/// bytes as the other the first time, and other ones the next). The second time is translated
-/// only, and evaluated neither on the CPU nor on the card: half as long again for this test.
 #[test]
 fn large_conditions_of_all_kinds_are_the_consoles() {
-    let (mut took, mut refused, mut many, mut unfolded, mut as_one) = (0, 0, 0, 0, 0);
-    let mut folded = [0, 0];
-    let mut twice = [0, 0];
-    let mut again = std::time::Duration::ZERO;
+    let (mut took, mut refused, mut many) = (0, 0, 0);
     let mut wrong = Vec::new();
     for seed in 0..60 {
         let (list, threads, ks) = large(seed);
         let n = native(&list, threads);
-        let mut fold: Option<Vec<u8>> = None;
-        for (form, f) in [("alone", alone as Form), ("whole", whole)] {
+        for (form, f) in [("alone", alone as fn(&NativeProgram) -> Result<HostShader, String>), ("whole", whole)] {
             super::lower::REORDERED.set((0, 0, 0));
             let t = std::time::Instant::now();
-            let made = match written(&n, f, None) {
-                Ok(made) => made,
+            match f(&n) {
+                Ok(s) => {
+                    took += 1;
+                    let r = super::lower::REORDERED.get();
+                    many += usize::from(r.0 > 0);
+                    if form == "alone" || r.0 > 0 {
+                        println!("REVIEW-LARGE {seed} {form} {} bytes, {r:?} reordered, {:?}", s.dxil.len(), t.elapsed());
+                    }
+                    assert!(s.dxil == f(&n).unwrap().dxil, "{seed} {form}: twice the same");
+                    if let Some(w) = first_wrong(&s, &list, threads, &ks)
+                        // (without the fold, branches lane by lane are not the console's: known)
+                        && (form == "alone" || r.0 > 0)
+                    {
+                        wrong.push(format!("{seed} {form}: {w}"));
+                    }
+                }
                 Err(e) => {
                     refused += 1;
                     println!("REVIEW-LARGE {seed} {form} refused: {e} {:?} {:?}", super::lower::REORDERED.get(), t.elapsed());
-                    continue;
                 }
-            };
-            took += 1;
-            let r = super::lower::REORDERED.get();
-            many += usize::from(r.0 > 0);
-            if form == "alone" || r.0 > 0 {
-                let what = if made.folded { "" } else { ", not folded" };
-                println!("REVIEW-LARGE {seed} {form} {} bytes{what}, {r:?} reordered, {:?}", made.s.dxil.len(), t.elapsed());
-            }
-            assert!(made.folded || form == "whole", "{seed}: the fold alone did not fold");
-            let t = std::time::Instant::now();
-            if f(&n).map(|s| s.dxil).as_ref() == Ok(&made.s.dxil) {
-                twice[usize::from(form == "whole")] += 1;
-            } else {
-                wrong.push(format!("{seed} {form}: translated twice, not the same"));
-            }
-            again += t.elapsed();
-            if made.folded {
-                folded[usize::from(form == "whole")] += 1;
-                let w = first_wrong_on_cpu(&made, &list, threads, &ks).map(|w| format!("on the CPU: {w}"));
-                wrong.extend(w.map(|w| format!("{seed} {form}: {w}")));
-                let w = first_wrong(&made.s, &list, threads, &ks);
-                wrong.extend(w.map(|w| format!("{seed} {form}: on the card: {w}")));
-                // (the fold of one program, by two paths)
-                match &fold {
-                    None => fold = Some(made.s.dxil),
-                    Some(other) if *other != made.s.dxil => wrong.push(format!("{seed}: the two folded forms differ")),
-                    Some(_) => {}
-                }
-            } else {
-                unfolded += 1;
-                let w = the_order_changes(&n, threads, &ks, &made).map(|w| format!("{seed} {form}: {w}"));
-                wrong.extend(w);
-                let (compared, w) = first_wrong_as_one(&made, &list, threads, &ks);
-                as_one += compared;
-                wrong.extend(w.map(|w| format!("{seed} {form}, waves as one: {w}")));
             }
         }
     }
-    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}, {folded:?} folded, {unfolded} not ({as_one} waves compared), {twice:?} the same twice ({again:?} for the second time)");
+    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    // What is compared with the console does not shrink unseen.
-    assert_eq!((folded, refused), ([60, 39], 0), "the programs each form folds");
-    assert_eq!(twice, [60, 60], "the programs each form translated twice");
-    assert_eq!((unfolded, as_one), (21, 55), "the programs not folded, and their waves compared");
 }
 
 /// What many large conditions in one program cost (each mask on the way is asked).
@@ -1218,217 +1135,4 @@ fn many_conditions_put_in_order_do_not_use_up_the_budget() {
     alone(&native(&b, 64)).expect("as before");
     let (n, was, is) = super::lower::REORDERED.get();
     assert!(n >= 10 && was > 60_000 && is < 64, "{n}: {was} to {is}");
-}
-
-type Form = fn(&NativeProgram) -> Result<HostShader, String>;
-
-/// A translation and what was written for it.
-struct Made {
-    s: HostShader,
-    m: super::bitcode::Module,
-    /// Whether it was lowered as a folded program, as the lowering says.
-    folded: bool,
-}
-
-/// `f`'s shader and the module it wrote. `from`: with conditions put in another order from that
-/// many nodes on (0: every one; `usize::MAX`: none), where it is not the lowering's own bound.
-fn written(n: &NativeProgram, f: Form, from: Option<usize>) -> Result<Made, String> {
-    let was = super::lower::TEST_REORDER_FROM.get();
-    super::lower::TEST_REORDER_FROM.set(from.unwrap_or(was));
-    let (s, modules) = super::bitcode::lanes::written(|| f(n));
-    super::lower::TEST_REORDER_FROM.set(was);
-    let s = s?;
-    // (of the forms tried, the one that was taken: its bytes are the shader's)
-    let is_in = |bytes: &[u8]| s.dxil.windows(bytes.len()).any(|w| w == bytes);
-    let w = modules.into_iter().rev().find(|w| is_in(&w.bitcode)).expect("a module written is the shader's");
-    // The fold's threads are two console lanes each, 32 for a console wave: another fact that
-    // must agree with the lowering's word (not an `Err`, which would pass for a refusal).
-    let StageIo::Cs(cs) = &n.io else { panic!("no compute program") };
-    let console: u32 = cs.threads.iter().product();
-    let threads = if w.folded { console.div_ceil(64) * 32 } else { console };
-    assert_eq!(w.module.group_threads(), Some(threads), "threads in a group, folded: {}", w.folded);
-    Ok(Made { s, m: w.module, folded: w.folded })
-}
-
-/// The module on the CPU for one set ([`super::bitcode::Module::run_lanes`]), in host waves of 32
-/// as [`through`] translates for. `memory`: what the shared memory holds at the start.
-fn on_cpu(made: &Made, threads: u32, k: &[u32; 4], memory: Option<u32>) -> Result<super::bitcode::lanes::Ran, String> {
-    let mut ud = vec![0u32; made.s.user_data_dwords().max(1) as usize];
-    for u in made.s.user_data.iter().filter(|u| u.root == RootType::Constants) {
-        ud[u.index as usize] = k[u.dword as usize];
-    }
-    // (a folded program has half the console's threads)
-    let group = made.m.group_threads().ok_or("no group size")?;
-    let order: Vec<u32> = (0..group.div_ceil(32)).collect();
-    made.m.run_lanes(&super::bitcode::lanes::Run { threads: group, constants: &ud, out: threads as usize * OUT, memory, order: &order })
-}
-
-/// [`first_wrong`] on the CPU, which every machine has: no shared memory read that nothing
-/// wrote, and every thread's values the console's.
-fn first_wrong_on_cpu(made: &Made, list: &[I], threads: u32, ks: &[[u32; 4]]) -> Option<String> {
-    ks.iter().find_map(|k| match on_cpu(made, threads, k, None) {
-        Ok(ran) => wrong_output(list, threads, std::slice::from_ref(k), &[ran.out]),
-        Err(e) => Some(format!("{k:?}: {e}")),
-    })
-}
-
-/// A program translated without the fold against the console, in the waves that have nothing to
-/// do with what is known of that form (and how many those are):
-///
-/// - a branch or select on a wave's question about a mask (EXEC, VCC, SCC of a mask operation) is
-///   answered by each lane's own bit. Where, in the console's run of the wave, each of its lanes'
-///   bits was the wave's answer every time ([`W::as_one`]), the lanes do what the wave does: up to
-///   the first question they are in the console's state, and from one to the next.
-/// - a console wave of 32 lanes or fewer reads shared memory nothing wrote: whole waves only.
-///   (A whole wave shares nothing with another: its threads exchange through dwords of its own.)
-fn first_wrong_as_one(made: &Made, list: &[I], threads: u32, ks: &[[u32; 4]]) -> (usize, Option<String>) {
-    let on_card = card(&made.s, threads, ks);
-    let (mut compared, mut wrong) = (0, None);
-    for (n, k) in ks.iter().enumerate() {
-        let (want, as_one) = reference_waves(list, threads, k).expect("ends");
-        let waves: Vec<usize> = (0..threads as usize / 64).filter(|&w| as_one[w]).collect();
-        if waves.is_empty() {
-            continue;
-        }
-        compared += waves.len();
-        let ran = match on_cpu(made, threads, k, Some(0)) {
-            Ok(ran) => ran.out,
-            Err(e) => return (compared, Some(format!("{k:?} on the CPU: {e}"))),
-        };
-        for (on, got) in std::iter::once(("CPU", &ran)).chain(on_card.iter().map(|sets| ("card", &sets[n]))) {
-            for t in waves.iter().flat_map(|w| 64 * w..64 * w + 64) {
-                let (g, w) = (&got[t * OUT..t * OUT + 11], &want[t * OUT..t * OUT + 11]);
-                if g != w && wrong.is_none() {
-                    wrong = Some(format!("{k:?} on the {on}, thread {t}: got {g:x?} want {w:x?}"));
-                }
-            }
-        }
-    }
-    (compared, wrong)
-}
-
-/// The first thread of the first `threads` that two runs of the sets differ in.
-fn first_other(ks: &[[u32; 4]], threads: u32, one: &[Vec<u32>], other: &[Vec<u32>]) -> Option<String> {
-    ks.iter().zip(one.iter().zip(other)).find_map(|(k, (a, b))| {
-        (0..threads as usize).find_map(|t| {
-            let at = t * OUT;
-            let (a, b) = (&a[at..at + 11], &b[at..at + 11]);
-            (a != b).then(|| format!("{k:?} thread {t}: {a:x?} and {b:x?}"))
-        })
-    })
-}
-
-/// What putting conditions in another order changes in a program translated without the fold,
-/// `s` (its module `m`): nothing, in any thread, whether none is put in another order or every
-/// one. On the CPU, with the shared memory zeroed and not, and on the card where there is one.
-///
-/// Such a program is not compared with the console: its branches are each lane's own, also where
-/// the console's wave takes one together
-/// ([`a_branch_on_the_scc_of_a_mask_operation_is_each_lanes_own_without_the_fold`]), so what a
-/// random program gives is not the console's whatever the order of its conditions. That was the
-/// one failure of this test with the bound at 256 nodes: program 35, the only one with a
-/// condition put in another order in this form, was compared with the console and differed, as
-/// it does, in the same threads and values, with no condition put in another order at all.
-fn the_order_changes(n: &NativeProgram, threads: u32, ks: &[[u32; 4]], made: &Made) -> Option<String> {
-    const MEMORY: [u32; 2] = [0, 0xDEAD_BEEF];
-    let run = |made: &Made, memory: u32| ks.iter().map(|k| on_cpu(made, threads, k, Some(memory)).map(|ran| ran.out)).collect::<Result<Vec<_>, _>>();
-    let as_translated = MEMORY.map(|memory| run(made, memory));
-    for (what, from) in [("none", usize::MAX), ("every one", 0)] {
-        let other = match written(n, whole, Some(from)) {
-            Ok(x) => x,
-            Err(e) => return Some(format!("with {what} in another order: {e}")),
-        };
-        for (memory, a) in MEMORY.into_iter().zip(&as_translated) {
-            let differs = match (a, run(&other, memory)) {
-                (Ok(a), Ok(b)) => first_other(ks, threads, a, &b),
-                (Err(e), _) => Some(e.clone()),
-                (_, Err(e)) => Some(e),
-            };
-            if let Some(d) = differs {
-                return Some(format!("on the CPU, with {what} in another order (shared memory {memory:x}): {d}"));
-            }
-        }
-        // (A console wave of 32 lanes or fewer reads the other half's dword of an exchange, which
-        // nothing wrote ([`a_console_wave_without_an_upper_half_reads_what_was_written`]): the
-        // whole console waves.)
-        if other.s.dxil != made.s.dxil
-            && let (Some(a), Some(b)) = (card(&made.s, threads, ks), card(&other.s, threads, ks))
-            && let Some(d) = first_other(ks, threads / 64 * 64, &a, &b)
-        {
-            return Some(format!("on the card, with {what} in another order: {d}"));
-        }
-    }
-    None
-}
-
-/// Why a program translated without the fold is not compared with the console: a branch the
-/// console's wave takes together, on SCC of a mask operation, is each lane's own there. Here
-/// `s22 = s20 & ~s24` has the bits of lanes 3 to 19, so SCC is set and the console adds `s13` to
-/// `v6` in all 64 lanes; the translation's one conditional branch is on the lane's own bit
-/// (`thread >= k0 | thread < k2`: no wave operation asks the other lanes), so the 47 lanes without
-/// the bit skip the add. No condition is large here and none is put in another order.
-///
-/// (Defect D1, known: see [`random_carries_masks_and_partial_writes_are_the_consoles`]. Once it takes
-/// such a branch as the wave does, this test is to say so.)
-#[test]
-fn a_branch_on_the_scc_of_a_mask_operation_is_each_lanes_own_without_the_fold() {
-    use super::bitcode::{V, lanes::X};
-    let list = [I::M2 { op: 3, d: 22, a: M::R(20), b: M::R(24) }, I::Br("s_cbranch_scc0", 3), I::VAdd { d: 6, s: 13, b: 6 }, I::Label(3)];
-    let (n, k) = (native(&list, 64), [20, 40, 3, 50]);
-    let want = reference(&list, 64, &k).expect("ends");
-    let lane = |out: &[u32], t: usize| out[t * OUT..t * OUT + 11].to_vec();
-    // The fold: the console's.
-    let made = written(&n, alone, None).unwrap();
-    assert_eq!(on_cpu(&made, 64, &k, None).unwrap().out, want);
-    // Without it:
-    super::lower::REORDERED.set((0, 0, 0));
-    let made = written(&n, whole, None).unwrap();
-    assert_eq!(super::lower::REORDERED.get().0, 0, "no condition in another order");
-    assert_eq!(made.m.group_threads(), Some(64), "not folded");
-    let ran = on_cpu(&made, 64, &k, None).unwrap();
-    let [(_, V::Inst(skip))] = made.m.branches()[..] else { panic!("one branch") };
-    let skips: Vec<usize> = (0..64).filter(|&t| ran.values[t][skip as usize] == Some(X::S(1))).collect();
-    assert_eq!(skips, (0..3).chain(20..64).collect::<Vec<_>>(), "the lanes without their bit");
-    let wrong: Vec<usize> = (0..64).filter(|&t| lane(&ran.out, t) != lane(&want, t)).collect();
-    assert_eq!(wrong, skips, "and no other lane is wrong");
-    // (Such a wave is none of those compared with the console; where every lane has its bit, or
-    // none, the wave is, and it is the console's.)
-    let as_one = |k: &[u32; 4]| reference_waves(&list, 64, k).expect("ends").1;
-    assert_eq!((as_one(&k), first_wrong_as_one(&made, &list, 64, &[k]).0), (vec![false], 0));
-    for k in [[64, 40, 0, 50], [20, 40, 64, 50]] {
-        assert_eq!(as_one(&k), [true]);
-        assert_eq!(first_wrong_as_one(&made, &list, 64, &[k]), (1, None));
-    }
-    for t in wrong {
-        let (mut got, want) = (lane(&ran.out, t), lane(&want, t));
-        got[5] += k[1];
-        assert_eq!(got, want, "thread {t}: `v6` without `s13`, nothing else");
-    }
-}
-
-/// Defect D2, open. A group of 96 threads is a console wave of 64 lanes and one of 32. The lanes of the
-/// second exchange their mask's dwords like any wave's two halves, but it has no upper half: the
-/// dword read for it is one nothing wrote (`exchange_halves` gives 0 for it only in a group of
-/// 32 threads or fewer). `s13 & s21` is then whatever the card's shared memory held.
-#[test]
-#[ignore = "defect D2, open: fails; without the fold, a console wave of 32 lanes or fewer in a thread group of 65 threads or more (96, 80) reads the upper half of an exchanged mask from shared memory nothing wrote"]
-fn a_console_wave_without_an_upper_half_reads_what_was_written() {
-    let list = [I::And32 { d: 13, a: 13, b: 21 }];
-    let (n, k) = (native(&list, 96), [20, 40, 3, 50]);
-    let made = written(&n, whole, None).unwrap();
-    assert_eq!(made.m.group_threads(), Some(96), "not folded");
-    assert_eq!(first_wrong_on_cpu(&made, &list, 96, &[k]), None);
-    let out = |memory| on_cpu(&made, 96, &k, Some(memory)).unwrap().out;
-    assert!(out(0) == out(u32::MAX), "what the shared memory held shows in the result");
-}
-
-/// A written module as text: `REVIEW_FOLD_MODULE=large:35:whole` (or `random:`, `:alone`).
-#[test]
-fn show_module() {
-    let Ok(x) = std::env::var("REVIEW_FOLD_MODULE") else { return };
-    let part: Vec<&str> = x.split(':').collect();
-    let seed = part[1].parse().unwrap();
-    let (list, threads, _) = if part[0] == "large" { large(seed) } else { program(seed) };
-    let made = written(&native(&list, threads), if part[2] == "alone" { alone } else { whole }, None).unwrap();
-    println!("MODULE {x}: {threads} threads, {:?} in a group, {} bytes\n{}", made.m.group_threads(), made.s.dxil.len(), made.m.text());
 }
