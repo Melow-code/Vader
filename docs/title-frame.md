@@ -6,6 +6,9 @@ said otherwise.
 
 **How to read it.** Every fact carries a mark and a source number from [section 8](#8-sources).
 
+The machine-side view of the same runs (what Vader does, CPU clocks, seams) is in
+[how-vader-works.md](how-vader-works.md); where the two overlap, section 9 says which number to use.
+
 | Mark | Meaning |
 |---|---|
 | **M** | measured (by us, or by the named project on the named machine) |
@@ -33,7 +36,8 @@ shadows of lamps trace rays in ordinary compute shaders through the console's ow
 the final picture (names C, order partly U).
 
 **What it costs here.** Indoors our card needs about 78 ms for the title's lists in the one build that
-times them (VIctory-NVIDIA v2026.11.30.03) and about 70 ms a frame in Vader 0.1.1, busy 97 % (M, [1]).
+times them (VIctory-NVIDIA v2026.11.30.03: the mean of ten windows of 256 frames, whole lists, section 1.4) and about
+70 ms a frame in Vader 0.1.1, busy 97 % (M, [1]); Vader's own split of its card time is U.
 Half of those 78 ms can be given a name in section 1.4; 19 % is in lists whose programs are not named;
 31 % is below the meter's top 24. No list is above 6.2 ms except the geometry family: the frame is a
 long tail, not one slow pass (M).
@@ -175,12 +179,14 @@ structure to hit. The costliest single pipelines there are all under 0.75 ms.
 ### 1.4 Our card's time, by list (RTX 2080 Ti)
 
 Means over ten tables of 256 frames (n2: 22:28:12 to 22:29:44, n3: 22:40:12 to 22:41:41; M, [1]). Title lists:
-78.2 ms a frame (75.3 to 87.2), about 257 timed lists. These are the NVIDIA port's lists, not Vader's.
+78.2 ms a frame (75.3 to 87.2; n3's first window is the 87.2), about 257 timed lists. These are the NVIDIA port's
+lists, not Vader's, and a mean of ten signature windows, not a run median (section 9).
 
 **What the meter's name means.** A list is named by *how many pipelines it binds* and the *two that sort first*
 (compute < mesh < vertex, then by hash): not its heaviest. `VICTORY_CARD_METER_PIPELINES=1` would time every
 pipeline, and Vader 0.1.1 has no such meter (C, [10] `cardmeter.rs`). So an identification here means "a list
-that contains this program", and the named program may cost little.
+that contains this program", and the named program may cost little. What is timed is the whole list: its draws, the
+port's own commands inside it and every pipeline it binds, not the two named.
 
 | ms a frame | lists a frame | pipelines | first names | What it is | Confidence |
 |---:|---:|---:|---|---|---|
@@ -241,7 +247,7 @@ and unscaled; jitter is in the frame's constants (C [9]).
 
 | Fact | Mark, source |
 |---|---|
-| One direct queue (device slot 8) and **four compute queues** (slot 48) in one project; "**five compute queues**" in another, in lists that wait for tags. The number is therefore 4 or 5. First queue created is from slot 48 or 8 depending on the source | C/M [12], [3] |
+| One direct queue (device slot 8) and **four compute queues** (slot 48) in one project; "**five compute queues**" in another, in lists that wait for tags. First queue created is from slot 48 or 8 depending on the source. **In our session the number is U**: no log line names a queue's creation | C/M [12], [3]; U |
 | Queue description of the compute queue seen by our tests: `{COMPUTE, 0, pipe 1, queue 0}`: the title picks the hardware pipe and queue | C [4] `queue.rs` tests |
 | Our port creates every queue as a bookkeeping object and submits everything on **one DIRECT queue** plus a copy queue of ours | C [4] `queue.rs`, `two_queues.rs` |
 | Submissions: 41 `Execute` a frame, up to 88 lists in the main graphics one | M [1], [4] comment (run 30) |
@@ -262,7 +268,7 @@ and unscaled; jitter is in the frame's constants (C [9]).
 | Release order = memory order | flight order | a wait released early reads memory still being written: exploded hair, red frames when 445 waits were let go at presents (M [12]). Vader forces a held wait at a present when nothing else runs (C [4]) |
 | A list may be submitted again while running | refused by D3D12 | resubmitted lists must be waited for or copied (M [12]) |
 | Two queues may write different bytes of one buffer at once | not allowed for one resource in D3D12 | the title's heap is one host copy for us; ordering them is our own rule (C [4] two_queues) |
-| A page remap is queue work (C [12]) | `UpdateTileMappings` is queue work too, but only for reserved resources; the title's CPU must see other pages | must be replayed at its point in queue order; a change made by the CPU between submissions is early or late (D) |
+| A page remap is queue work (C [12]) | `UpdateTileMappings` is queue work too, but only for reserved resources; the title's CPU must see other pages | Vader maps at the call, once flights that may write the pages have landed. **A remap ahead of the queue is documented at the tag** (C, `queue.rs` `copy_page_mappings`, its `shortcut`): a submission held behind a wait that is not met runs *after* the remap, where the console runs it before. So does one still in the line of the submitting thread (`queue/behind.rs`, "map pages: at once"; our runs have `VICTORY_THIN=1` and not `VICTORY_REMAP_SYNC=1`, M [1]). **How often either happens is U** (unknown 8) |
 
 **Async compute as a plan only:** `VICTORY_ASYNC_QUEUE=plan` counts what a second queue would have to wait for; it
 does not run it. A list's type is fixed at creation; our translated lists put textures into pixel-shader states
@@ -298,9 +304,18 @@ Series X render-graph pool with 64 KiB aliasing (C [4]).
 
 The 32-bit heap is five pieces with five protections (M, [5], found by logging calls): 10 MB 0x1004 (GPU read-only),
 1 MB 0x1404, 27 MB 0x8404 (execute-read: command and argument memory), 47 MB 0x2404, 100 MB 0x2004. Shaders' writes
-declared over the GPU-read-only 38 MB can therefore be nothing (D). Leaving those parts out: 1,340 MB a frame less
-declared and -0.76 +-0.72 ms on an RTX 4060 Ti (M [5]); 206 MB a frame and +16 % fps on an RTX 3080 (M [4] findings,
-where it is on by default). Our runs clip 390-425 MB a frame (M [1]).
+declared over the GPU-read-only 38 MB can therefore be nothing (D). **Vader already leaves those parts out**
+(`VICTORY_GPU_RO_SKIP`, on unless `0`, C [4]; none of a1, a2, b1, b4 sets it, M [1]): 393-425 MB a frame clipped in their
+protocol medians (340-460 over single lines). So the measured gains below are in our frame already and are **not**
+gains to take:
+
+- RTX 3080, DLSS Performance (1280x720 inside, CPU-bound): 206 MB a frame clipped, +16.1 % median fps; the same card at
+  native 1440p (card-bound, more like our runs): +5.8 % (M, [4] `findings.md`).
+- RTX 4060 Ti: 1,340 MB a frame less declared, -0.76 +-0.72 ms (M [5]).
+
+What is left to gain from it: U, and nothing by that switch. What it mainly saved on the 3080, the submitting thread's
+wait for flights (35.7 to 20.5 ms at native), is 0.1 ms here in the median (M [1], 3.6-16.9 at worst); steps planned on the card still
+take 7.3-7.9 ms.
 
 By class in this title: about 1.3 GB coherent, 3 GB write-combined, 4 GB non-coherent (cached, GPU-writable), 16 GB
 pool with a GPU twin (A [10]). Title in total about 11 GB committed: heaps 5 GB + pool 6 GB (M [10] Neo). The public
@@ -357,15 +372,16 @@ In a Wine count of another tree the title's code touches 2.5-5.5 % of the pages 
 | Find and land what shaders wrote | 7,800 (or 5,800) pieces of 64 KiB compared, 12 MB fetched, 5 MB landed (1,326 pages), 1.2 MB in 32-byte blocks, 0.9 MB as dwords | relay thread 25 ms landing beside the submitting thread, 4.6 ms of waits (M) |
 | Leave on the card | 25.4 GB "declared written" in write-combined memory a frame, left (`VICTORY_WC_NO_BACK`) | — (M) |
 | Copies in card memory | 3,576 copies, 2.1 GB; title buffers 3,421 copies, 915 MB; windows 150 of 916 MB | (M) |
-| **Windows read over the bus** | 633-644 windows (two lines of a2) of **3.9 GB**, of which 3.4-3.6 GB asked for in the last 4 frames | the card reads PCIe; the hottest windows in the same room would serve 82 % against 60 % (M) |
+| **Window copies in the PC's memory** (the log calls them "read over the bus") | 633-644 copies (two lines of a2), **3.9 GB** long in all. Of that, copies 3.4-3.9 GB long (3,376-3,914 MB over the protocol lines of a1, a2, b1, b4; medians 3,444-3,698) were asked for **at least once in the last four frames**: lengths of whole copies, over four frames (C, `shadow.rs` `places`). Neither a frame's reach nor bytes read | **no PCIe traffic is measured**. Another meter: hottest windows on the card would serve 82 % of the asks against 60 % (M) |
 | Textures | 3.8 GB of card texture copies; 4,253-4,370 MB uploaded since start; 16,600 slots waiting, 92.3 % budget line | room ("no room, new textures wait", M) |
 | Totals | process 22.5 GB in memory, 27.5 GB private; card 9.7-9.9 of 11 GB; shared with the card 8.0-8.5 of 15.6 GB | (M, [1]) |
 
 Cost of reading memory across the bus, elsewhere: a 256 MiB buffer random read 222 ms in system memory against
 8 ms in card memory (RTX 4090, M [12]); random reads
 inside 1 MiB: 131 ms in imported memory, 1.1 in a driver heap, 0.8 in card memory). Over the card's budget by 1 GB, one compute pass took 28 times as long
-(M [6]). But a 4060 Ti run with all windows in card memory gave no gain (M [5]): whether our 3.9 GB of windows cost
-the card time is **not** shown (unknown 6).
+(M [6]). In the one run with all windows in card memory (RTX 4060 Ti, 892 MB of them over the bus before) the frame went
+from 57.0 to 66.2 ms, at 10,300 and 11,100 draws, since their bytes are then sent up (M [5]): whether our 3.9 GB of
+window copies cost the card time is **not** shown (unknown 6).
 
 ---
 
@@ -401,7 +417,8 @@ bit count used as data; `v_readlane` of a fixed lane (`readlane 32`, `lane 63`);
 has changed; `SV_GroupID` spacing (NVIDIA's 2D groups are not filled in row order) (C, [4][5][12]).
 
 Result on 32-lane cards (M, [5], 2,682 compute programs): 2,449 as they are; 84+28+27 exact without early-outs/skips;
-30 in the "allocation idiom"; 7 paired; 34 approximate; 22 refused. Vader folds one 64-lane wave into one 32-lane host
+30 in the "allocation idiom"; 7 paired; 1 wave-wide (`CS_Visibility` 369cbe906ea72764); 34 approximate; 22 refused: the
+nine counts are the 2,682 of that run's 2,734 containers that carry an entry point's name. Vader folds one 64-lane wave into one 32-lane host
 wave (175 programs, C [4]). Cost of the exact barrier forms is
 large (3 ms against 0.03 ms for one program, M [5]): use the folded/paired form.
 
@@ -458,9 +475,9 @@ Ranked by what it decides. Cost: "switch" = an existing variable; "dump" = a run
 | 3 | What the CPU reads of GPU results, per page | defines what must come back, when | `VICTORY_READ_WATCH` exists only as a name in a `texback.rs` comment: write it (sample landed blocks to no-access, count first touches by code address; 1-2 days, design in [10] audit U0), then one indoor minute |
 | 4 | Pass order on the console, and whether fog precedes tiled lighting | frame graph | dump one frame's op list (`VICTORY_CAPTURE` + `VICTORY_DUMP_TARGETS`) with the wait/write values printed per list; build the dependency graph; the title's own `write64` timestamp pairs give its own pass names only if we also print the surrounding dispatch |
 | 5 | What the ray structures need to be right (compaction, missing pages, parity of the instance ring) | indoor light | `VICTORY_BVH_TRACE=1` on one run with the builder (`VICTORY_BVH_WATCH` of the study is not in the tag); offline mirror test of rt-cores-study |
-| 6 | Cost and layout of the window memory read over the bus (3.5 GB a frame's reach) | 3.4-3.6 GB of windows asked for in four frames | `VICTORY_WINDOW_HEAT=1` against off at one save (a switch, no code); then Nsight's PCIe-read counter on one frame |
+| 6 | What the card reads over the bus from the window copies | 3.4-3.9 GB of copies (by length) were asked for at least once in four frames; no measure of bytes read or of PCIe traffic | `VICTORY_WINDOW_HEAT=1` against off at one save (a switch, no code); then Nsight's PCIe-read counter on one frame |
 | 7 | Which lists/passes use which `write/wait` chains | sync design for a second queue | `VICTORY_ASYNC_QUEUE=plan` run, plus printing address, tag, queue for the 27 waits of one frame |
-| 8 | Do we drop or shift any `CopyPageMappings` relative to the queue | texture correctness | counter: map each move to the fence value it was recorded at, and to the next read that names the page |
+| 8 | **How often** a `CopyPageMappings` runs ahead of work sent before it (that it can is documented, section 2.2) | texture correctness | counter: at each move, the submissions held behind a wait or in the line; each move's next read that names the page |
 | 9 | What drives streaming: own logic or sampler feedback? What is asked per second? | memory budget | DirectStorage byte counter per queue (bytes and destination page count per second) |
 | 10 | Frame-pacing rule and how long the title tolerates late GPU results | whether a renderer may finish work a frame later | `VICTORY_TIMELINE` for 3 frames at 30 fps with present times; test of slow completion of fences (a switch) |
 | 11 | Descriptor heap traffic: which 12,000 slots a frame must be mirrored | preparing time | the store hook of mandy's `LEONIDA_PORT_DESCRIPTORS` (writers noted at the store) ported and counted |
@@ -537,3 +554,20 @@ restricted ABI: not opened); xcl's console-compiler measurements (not needed); a
 that asked for an account. The pages of section 7 marked NDA were listed by name from Microsoft's public
 directory, not read. The `class` meanings in [10]'s memory-class table quote a page of that NDA list; only its
 sizes are used here.
+
+---
+
+## 9. What contradicts, and what to use
+
+"HVW" is [how-vader-works.md](how-vader-works.md).
+
+| Question | Says | Use |
+|---|---|---|
+| Card time of the title's lists (NVIDIA port, indoors) | here 78.2 ms; HVW 75.9 (n2) and 78.6 ms (n3), and 60-64 ms | All right, of different windows: the mean of the ten signature windows of n2 and n3; run medians of the per-kind line, which also holds the present copies; single lines after the protocol. For a run, HVW's medians; for shares by list, section 1.4. None is Vader's: its split is U |
+| "Preparing" a frame | here 35-38 ms; HVW 47-53 and 54-60 ms | Three scopes of one thread, overlapping: the frame line's preparing, its submissions, all it worked. Never added, and not CPU-active time. HVW's table |
+| Landing of shader writes | here 25 ms (one a2 second); HVW 22.5-24.3 ms | HVW's protocol medians |
+| Window copies over the bus | here "the card reads PCIe", 3.5 GB a frame (older text); HVW "not measured bus traffic" | HVW. Lengths of copies asked for over four frames (section 3.5) |
+| Clipping of declared writes | +16 % (older text), +5.8 %, -0.76 ms | All on other cards, and the switch is on in our runs (section 3.1): nothing to add |
+| Remaps ahead of the queue | early or late "deduced" (older text); documented at the tag | Documented; only the frequency is U (section 2.2) |
+| Number of compute queues | four [12], five [3] | U in our session; both are readings of other ports |
+| Fog before or after tiled lighting | [6] after, [8] 827 before | U, section 1.3 |
