@@ -582,14 +582,14 @@ struct Look {
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
 /// A lane condition of more nodes than this is put in another order first
-/// ([`super::reorder`]); smaller ones are lowered as they are.
-const REORDER_FROM: usize = 1024;
+/// ([`super::reorder`]). A boolean select may become several gates in DXIL.
+const REORDER_FROM: usize = 256;
 
 /// The most nodes looked at and put in another order.
 const REORDER_MOST: usize = 1 << 18;
 
-/// The most instructions one lane condition may become, in the best order
-/// found. The host's compiler takes such a chain of selects the worse the
+/// The most nodes one lane condition may have, in the best order
+/// found. The host's compiler took such a chain of selects the worse the
 /// longer it is (RTX 3070, 610.88, one thread of a VM: 1,071 of them 1.2 s,
 /// 4,191 of them 13.6 s, 16,575 of them 319 s, 65,919 more than 80 minutes, on
 /// the thread that makes the pipeline). Minutes are paid once, the pipeline is
@@ -607,6 +607,19 @@ thread_local! {
 thread_local! {
     /// [`MOST_IN_CONDITION`], for what this thread translates.
     pub(super) static TEST_MOST_IN_CONDITION: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_IN_CONDITION) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`REORDER_FROM`], for what this thread translates.
+    pub(super) static TEST_REORDER_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(REORDER_FROM) };
+}
+
+fn reorder_from() -> usize {
+    #[cfg(test)]
+    return TEST_REORDER_FROM.get();
+    #[cfg(not(test))]
+    REORDER_FROM
 }
 
 fn most_in_condition() -> usize {
@@ -1842,7 +1855,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(super) fn in_folded() -> bool {
     FOLDED.get()
 }
@@ -5531,7 +5544,7 @@ impl<'a> Lower<'a> {
         }
         // (Asked of the condition itself: what is made of it here or inside
         // another, and which parts were made before, change nothing.)
-        if self.x.st.bools.parts(b, REORDER_FROM).is_some() {
+        if self.x.st.bools.parts(b, reorder_from()).is_some() {
             return self.boolean_part(b, at);
         }
         if !self.reordered.contains_key(&b) {
@@ -16799,7 +16812,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "ours marks joins read through joins only with VICTORY_STRICT_JOINS (40 programs stop otherwise)"]
+    #[ignore = "defect \"silent zero through joins\", open: fails; a value without a DXIL form (here s_memtime) that comes through a join only another join reads is translated as zero instead of refused (VICTORY_STRICT_JOINS=1 refuses it, and with it 40 programs that translate today)"]
     fn a_missing_value_stays_missing_through_two_live_joins() {
         let mut words = [
             0xF490_0180,
