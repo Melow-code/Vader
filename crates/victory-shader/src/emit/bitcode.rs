@@ -8,8 +8,6 @@
 use std::collections::HashMap;
 
 pub mod census;
-#[cfg(test)]
-pub(crate) mod lanes;
 pub mod opt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -51,7 +49,6 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
-#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -199,7 +196,6 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -211,14 +207,13 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
-#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -695,10 +690,7 @@ impl Module {
         live
     }
 
-    pub fn write(&mut self) -> Vec<u8> {
-        // Serialization is the last boundary before DXIL reaches the host
-        // compiler, so hand-built modules cannot bypass the workaround.
-        self.lower_bool_selects(true);
+    pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -991,13 +983,7 @@ impl Module {
                     Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
-                    Op::Select(c, t, f) => {
-                        #[cfg(test)]
-                        if self.types[inst.ty.0 as usize] == TypeDef::Int(1) {
-                            BOOL_SELECTS_WRITTEN.set(BOOL_SELECTS_WRITTEN.get() + 1);
-                        }
-                        w.record(29, &[rel(*t), rel(*f), rel(*c)]);
-                    }
+                    Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
                     Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
                     Op::Call(f, args) => {
                         r.clear();
@@ -1050,10 +1036,7 @@ impl Module {
         }
         w.exit();
         w.exit();
-        let bitcode = w.finish();
-        #[cfg(test)]
-        lanes::keep(self, &bitcode);
-        bitcode
+        w.finish()
     }
 }
 
@@ -1065,11 +1048,6 @@ const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static BOOL_SELECTS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
 
 /// Calls `f` with every value `op` reads, in operand order.
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
@@ -1425,7 +1403,7 @@ mod tests {
     #[ignore = "benchmark: cargo test --release -p victory-shader bitcode -- --ignored --nocapture"]
     fn bench_write() {
         for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let mut m = synthetic(regs, stages, read);
+            let m = synthetic(regs, stages, read);
             let bytes = m.write();
             let runs = 5;
             let t = std::time::Instant::now();

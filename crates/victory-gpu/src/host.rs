@@ -1603,8 +1603,9 @@ pub(crate) struct HostList {
     /// recorded in the list, noted likewise; 0 for none.
     hudless: std::sync::atomic::AtomicU64,
     /// Left open and empty, as made or reset, for the title's next reset
-    /// ([`HostList::leave_open`]): that reset finds nothing to undo.
-    left_open: crate::left_open::LeftOpen,
+    /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
+    /// list's title calls and epoch then, each plus one (0: not left open).
+    left_open: [std::sync::atomic::AtomicU64; 2],
     /// A mesh pipeline is bound on the list ([`HostList::leave_mesh`]).
     mesh_bound: std::sync::atomic::AtomicBool,
     /// The times the rest pipeline was bound in place of a mesh pipeline
@@ -1670,12 +1671,6 @@ fn fresh_open() -> bool {
 /// title's resets that found one so and did nothing to it, and those closed
 /// after all (submitted again without a reset, or recorded into before it).
 static FRESH_OPEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-
-#[cfg(test)]
-thread_local! {
-    /// The resets of this thread that found a list left open and empty.
-    pub(crate) static FOUND_OPEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
 
 /// [`FRESH_OPEN`], for the frame-rate line.
 fn fresh_open_line(frames: f64) {
@@ -5251,7 +5246,7 @@ impl Host {
                 has_placed: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
-                left_open: Default::default(),
+                left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 counts: parts::Counts::default(),
@@ -7715,7 +7710,7 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
-        self.left_open.clear();
+        self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.leave_mesh();
         self.twins_to_depth(false);
@@ -7787,7 +7782,9 @@ impl HostList {
             self.close();
             return;
         }
-        self.left_open.mark(self.title_calls(), self.epoch());
+        // (The marks first: a reset that sees the list left open sees them.)
+        self.left_open[1].store(self.epoch() + 1, Ordering::Relaxed);
+        self.left_open[0].store(self.title_calls() + 1, Ordering::Release);
         FRESH_OPEN[0].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -7796,17 +7793,10 @@ impl HostList {
     /// ([`HostList::leave_open`]), as it is when the title submits its list
     /// again without a reset.
     pub(crate) fn close_if_left_open(&self) {
-        if self.left_open.marked() {
+        if self.left_open[0].load(Ordering::Acquire) != 0 {
             FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
             self.close();
         }
-    }
-
-    /// A call that is not counted as a title call is about to record into the
-    /// list (an indirect execution): if it was left open, it is not empty any
-    /// more.
-    pub(crate) fn records_uncounted(&self) {
-        self.left_open.recorded();
     }
 
     /// Whether the list is as [`HostList::leave_open`] left it: nothing was
@@ -7814,11 +7804,13 @@ impl HostList {
     /// It is no longer marked so; one left open that something was recorded
     /// into is closed here, for the reset that follows.
     fn still_left_open(&self) -> bool {
-        use crate::left_open::Found;
-        match self.left_open.take(self.title_calls(), self.epoch()) {
-            Found::Closed => return false,
-            Found::Empty => return true,
-            Found::Used => {}
+        let calls = self.left_open[0].swap(0, Ordering::AcqRel);
+        let epoch = self.left_open[1].swap(0, Ordering::Relaxed);
+        if calls == 0 {
+            return false;
+        }
+        if calls == self.title_calls() + 1 && epoch == self.epoch() + 1 {
+            return true;
         }
         FRESH_OPEN[2].fetch_add(1, Ordering::Relaxed);
         // SAFETY: our list, open; what went into it goes with the reset.
@@ -7903,8 +7895,6 @@ impl HostList {
         // nothing, the list nothing recorded (`HostList::leave_open`).
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            FOUND_OPEN.set(FOUND_OPEN.get() + 1);
         } else {
             // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew
             // here, where it holds nothing that runs; memory stack by

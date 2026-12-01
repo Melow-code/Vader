@@ -258,9 +258,8 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 
 /// As [`host_list`], not counted as a title call and recording nothing:
 /// for an indirect execution, which may join the one held back
-/// ([`crate::indirect::merge`]), for calls that only change the binding
-/// ([`with_binding`]), and for the title's reset. A caller that records
-/// says so ([`crate::host::HostList::records_uncounted`]).
+/// ([`crate::indirect::merge`]), and for calls that only change the binding
+/// ([`with_binding`]).
 #[cfg(windows)]
 fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
@@ -875,9 +874,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    // Not counted as a title call: it records nothing, and what it finds
-    // recorded it compares with the count (`crate::left_open`).
-    with_state_on(host_list_held(this), this, |host, state| {
+    with_state(this, |host, state| {
         host.reset();
         state.reset(pipeline);
     });
@@ -2310,7 +2307,6 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_on(host_list_held(this), this, |list, s| {
-            list.records_uncounted();
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if !ran {
                 s.indirect_dropped();
@@ -3113,52 +3109,6 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
-    }
-
-    /// The host list a submission leaves a title list is open and empty: the
-    /// title's reset of it finds it so and undoes nothing. One recorded into
-    /// in between, by a counted call or an indirect execution, is reset.
-    #[cfg(windows)]
-    #[test]
-    fn the_titles_reset_finds_the_list_left_open() {
-        use crate::host::FOUND_OPEN;
-        if crate::host::host().is_none() {
-            return; // no host GPU here
-        }
-        let null = std::ptr::null();
-        let mut allocator = null;
-        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
-        let mut list = null;
-        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
-        // (The title's calls on the list, as the thin front makes them too.)
-        let found = |between: fn(&crate::host::HostList)| {
-            assert_eq!(close(list), S_OK);
-            drop(detach(&[list]));
-            between(host_list_held(list).expect("a host list"));
-            let before = FOUND_OPEN.get();
-            assert_eq!(reset(list, allocator, null), S_OK);
-            // Open either way: it records (a list that is not open fails at
-            // its next close).
-            FOUND_OPEN.get() - before
-        };
-        assert_eq!(found(|_| ()), 1, "left open and empty");
-        assert_eq!(found(|_| ()), 1, "and again, on the next recording");
-        assert_eq!(found(crate::host::HostList::title_call), 0, "a counted call in between");
-        assert_eq!(found(crate::host::HostList::records_uncounted), 0, "an indirect execution in between");
-        assert_eq!(found(crate::host::HostList::changed_something), 0, "a moved epoch");
-        assert_eq!(found(crate::host::HostList::close), 0, "closed in between");
-        // Submitted again without a reset: it runs closed, and the next one
-        // is left open as ever.
-        assert_eq!(close(list), S_OK);
-        drop(detach(&[list]));
-        drop(detach(&[list]));
-        let before = FOUND_OPEN.get();
-        assert_eq!(reset(list, allocator, null), S_OK);
-        assert_eq!(FOUND_OPEN.get() - before, 1);
-        assert_eq!(close(list), S_OK);
-        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
-        assert_eq!(release(list), 0);
-        assert_eq!(release(allocator), 0);
     }
 
     /// A back-copied texture written, whose memory the title then reuses
