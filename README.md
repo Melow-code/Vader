@@ -18,10 +18,10 @@ Measured on an RTX 2080 Ti with a Ryzen 7 5800X3D and 32 GB of RAM, version 0.1.
 
 - There is no ray tracing. An estimate stands in for bounce light and reflections.
 - Two of eight starts froze when the world was entered.
-- `main` is 0.1.1, plus a fix of host lists left open, boolean selects written
-  as and/or, their tests and two studies. These were tested on the card and
-  **have not been run in the game**. The test of program 35 is in; the
-  translator fault behind it is not fixed.
+- The code of `main` is 0.1.1's, unchanged (`git diff vader-0.1.1 main -- apps crates` is empty).
+- Branch `work/vader-fixes`: a fix of host lists left open, and boolean
+  selects written as and/or with their tests. Reviewed as code, **not run in
+  the game**. The translator fault behind program 35 is not fixed.
 - Branch `work/vader-renderer` holds our own renderer (`crates/vader-gpu`). It
   has not drawn the title yet and is not reviewed.
 
