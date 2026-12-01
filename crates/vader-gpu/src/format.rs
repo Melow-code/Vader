@@ -1,74 +1,102 @@
-//! Texture formats, by DXGI number, for the first screens.
+//! Texture formats, by DXGI number.
 //!
 //! Forced by the title: its textures lie in console memory in the
 //! console's tiled layouts, block-compressed for most of the interface
-//! art. Whether the host can show one is a property of the format (its
-//! element size, whether the host samples it as it is) and of its layout
-//! (`victory-formats` detiles). A format not listed here is refused by
-//! name when a texture of it is created, not drawn as something else.
+//! art, and it views one texture in several formats of a family (its
+//! display planes are made sRGB and drawn as UNORM: `a view in another
+//! format than its typed host texture`, texture 29, view 28, in
+//! `t011-a.log`). The console does not mind; the host does, unless the
+//! texture is made in the family's typeless format. So a host texture is
+//! always typeless where its family has such a format, and every view of
+//! it names its own.
 //!
-//! The list is what the boot screens are expected to use (8-bit colour,
-//! the block-compressed families, single-channel masks, the plane's
-//! format). It is a starting list, not a measured one: the census of the
-//! first run on Windows corrects it.
+//! The families are DXGI's own (public). Which formats a texture can be
+//! filled in is the layout library's answer
+//! (`victory_formats::texture::format`).
 
-/// What we know of a format we serve.
+/// The typeless format of each family, with the formats of it: first and
+/// last DXGI number.
+const FAMILIES: [(u32, u32, u32); 21] = [
+    (1, 1, 4),
+    (5, 5, 8),
+    (9, 9, 14),
+    (15, 15, 18),
+    (19, 19, 22),
+    (23, 23, 25),
+    (27, 27, 32),
+    (33, 33, 38),
+    (39, 39, 43),
+    (44, 44, 47),
+    (48, 48, 52),
+    (53, 53, 59),
+    (60, 60, 64),
+    (70, 70, 72),
+    (73, 73, 75),
+    (76, 76, 78),
+    (79, 79, 81),
+    (82, 82, 84),
+    (90, 90, 91),
+    (94, 94, 96),
+    (97, 97, 99),
+];
+
+/// The format a host texture of `dxgi` is made in: its family's typeless
+/// one, or itself when it has none.
+pub fn made_in(dxgi: u32) -> u32 {
+    // The two B8G8R8 families' typed UNORM formats are numbered apart.
+    match dxgi {
+        87 => return 90,
+        88 | 93 => return 92,
+        _ => {}
+    }
+    FAMILIES.iter().find(|&&(_, first, last)| (first..=last).contains(&dxgi)).map_or(dxgi, |f| f.0)
+}
+
+/// Whether a format says what its bits mean (a view must).
+pub fn is_typeless(dxgi: u32) -> bool {
+    dxgi == 92 || FAMILIES.iter().any(|f| f.0 == dxgi)
+}
+
+/// Whether a host texture made for `texture` can be viewed as `view`.
+pub fn views(texture: u32, view: u32) -> bool {
+    !is_typeless(view) && made_in(texture) == made_in(view)
+}
+
+/// Whether the format is one of depth.
+pub fn is_depth(dxgi: u32) -> bool {
+    matches!(dxgi, 20 | 40 | 45 | 55)
+}
+
+/// A format's elements, as memory holds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Format {
-    pub dxgi: u32,
     /// Bytes per element (a texel, or a 4x4 block).
     pub bytes: u32,
     /// Texels per element side: 4 for block compression.
     pub block: u32,
-    pub name: &'static str,
 }
 
-const SERVED: [Format; 24] = [
-    f(10, 8, 1, "R16G16B16A16_FLOAT"),
-    f(24, 4, 1, "R10G10B10A2_UNORM"),
-    f(27, 4, 1, "R8G8B8A8_TYPELESS"),
-    f(28, 4, 1, "R8G8B8A8_UNORM"),
-    f(29, 4, 1, "R8G8B8A8_UNORM_SRGB"),
-    f(49, 2, 1, "R8G8_UNORM"),
-    f(56, 2, 1, "R16_UNORM"),
-    f(61, 1, 1, "R8_UNORM"),
-    f(65, 1, 1, "A8_UNORM"),
-    f(70, 8, 4, "BC1_TYPELESS"),
-    f(71, 8, 4, "BC1_UNORM"),
-    f(72, 8, 4, "BC1_UNORM_SRGB"),
-    f(73, 16, 4, "BC2_TYPELESS"),
-    f(74, 16, 4, "BC2_UNORM"),
-    f(75, 16, 4, "BC2_UNORM_SRGB"),
-    f(76, 16, 4, "BC3_TYPELESS"),
-    f(77, 16, 4, "BC3_UNORM"),
-    f(78, 16, 4, "BC3_UNORM_SRGB"),
-    f(80, 8, 4, "BC4_UNORM"),
-    f(83, 16, 4, "BC5_UNORM"),
-    f(87, 4, 1, "B8G8R8A8_UNORM"),
-    f(91, 4, 1, "B8G8R8A8_UNORM_SRGB"),
-    f(98, 16, 4, "BC7_UNORM"),
-    f(99, 16, 4, "BC7_UNORM_SRGB"),
-];
-
-const fn f(dxgi: u32, bytes: u32, block: u32, name: &'static str) -> Format {
-    Format { dxgi, bytes, block, name }
+/// The format, if the layout library knows it and it has one plane.
+pub fn elements(dxgi: u32) -> Option<Format> {
+    let known = victory_formats::texture::format(dxgi)?;
+    (!known.stencil).then_some(Format { bytes: known.bytes, block: known.block })
 }
 
-/// The format, if textures of it are served.
-pub fn served(dxgi: u32) -> Option<Format> {
-    SERVED.iter().copied().find(|f| f.dxgi == dxgi)
+/// Bytes of one element of a buffer view in this format.
+pub fn buffer_element(dxgi: u32) -> Option<u32> {
+    match dxgi {
+        // The 96-bit formats: buffers have them, textures do not.
+        5..=8 => Some(12),
+        _ => elements(dxgi).filter(|f| f.block == 1).map(|f| f.bytes),
+    }
 }
 
-/// The size of mip `mip` of a texture, in elements of the format.
-pub fn mip_elements(format: Format, width: u32, height: u32, mip: u32) -> (u32, u32) {
-    let side = |texels: u32| (texels >> mip).max(1).div_ceil(format.block);
-    (side(width), side(height))
-}
-
-/// Bytes of one linear row of mip `mip`, and the number of rows.
-pub fn mip_rows(format: Format, width: u32, height: u32, mip: u32) -> (u32, u32) {
-    let (w, h) = mip_elements(format, width, height, mip);
-    (w * format.bytes, h)
+/// How many levels a texture of these sizes has (`mips` 0: all of them).
+pub fn levels(mips: u16, width: u64, height: u32, depth: u32) -> u32 {
+    match mips {
+        0 => 64 - width.max(u64::from(height)).max(u64::from(depth)).max(1).leading_zeros(),
+        n => u32::from(n),
+    }
 }
 
 #[cfg(test)]
@@ -76,21 +104,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn served_formats_agree_with_the_layout_library() {
-        for format in SERVED {
-            let known = victory_formats::texture::format(format.dxgi).unwrap_or_else(|| panic!("{}", format.name));
-            assert_eq!((known.bytes, known.block), (format.bytes, format.block), "{}", format.name);
-            assert!(!known.stencil, "{}", format.name);
-        }
-        assert_eq!(served(20), None, "depth with stencil is not a texture the CPU fills");
+    fn a_display_plane_made_srgb_can_be_drawn_as_unorm() {
+        assert_eq!(made_in(29), 27);
+        assert!(views(29, 28) && views(28, 29) && views(27, 28));
+        assert!(!views(29, 27), "a view must say what the bits are");
+        assert!(!views(29, 24));
+        assert_eq!((made_in(87), made_in(91), made_in(93)), (90, 90, 92));
+        assert!(views(87, 91));
     }
 
     #[test]
-    fn small_mips_of_block_formats_keep_one_block() {
-        let bc3 = served(77).unwrap();
-        assert_eq!(mip_rows(bc3, 256, 64, 0), (64 * 16, 16));
-        assert_eq!(mip_rows(bc3, 256, 64, 7), (16, 1));
-        let rgba = served(28).unwrap();
-        assert_eq!(mip_rows(rgba, 1920, 1080, 1), (960 * 4, 540));
+    fn formats_without_a_family_are_made_as_they_are() {
+        for format in [26, 67, 65, 85, 86] {
+            assert_eq!(made_in(format), format);
+            assert!(views(format, format), "{format}");
+        }
+    }
+
+    #[test]
+    fn every_family_member_is_of_one_size() {
+        for (typeless, first, last) in FAMILIES {
+            let of = |f| victory_formats::texture::format(f).map(|f| (f.bytes, f.block));
+            for member in first..=last {
+                assert_eq!(of(member), of(typeless), "{member}");
+                assert_eq!(made_in(member), typeless);
+            }
+        }
+    }
+
+    #[test]
+    fn elements_of_textures_and_buffers() {
+        assert_eq!(elements(98), Some(Format { bytes: 16, block: 4 }));
+        assert_eq!(elements(61), Some(Format { bytes: 1, block: 1 }));
+        assert_eq!(elements(20), None, "depth with stencil is not a texture the CPU fills");
+        assert_eq!(buffer_element(6), Some(12));
+        assert_eq!(buffer_element(98), None);
+        assert_eq!(buffer_element(28), Some(4));
+        assert_eq!(levels(0, 256, 64, 1), 9);
+        assert_eq!(levels(3, 256, 64, 1), 3);
     }
 }

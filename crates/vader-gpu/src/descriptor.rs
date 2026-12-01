@@ -25,9 +25,11 @@ use crate::memory::title::{self, Block};
 use crate::memory::{self, Span};
 use crate::resource::{self, Resource};
 
+pub mod host_view;
 pub mod record;
+pub mod sampler;
 
-pub use record::{Record, View};
+pub use record::{Placed, Record, View};
 
 pub const VIEWS: u32 = 0;
 pub const SAMPLERS: u32 = 1;
@@ -173,6 +175,19 @@ pub fn view_at(handle: u64) -> Option<View> {
     with_table(|table| table.get(record))
 }
 
+/// The records of `count` slots of `step` bytes from `handle`, as they are
+/// now: `None` where a slot holds none of ours. `Err` if the memory cannot
+/// be read.
+pub fn records(handle: u64, count: u32, step: u32) -> Result<Vec<Option<Record>>, title::Unreadable> {
+    let bytes = title::read_vec(Span::new(handle, u64::from(count) * u64::from(step)))?;
+    Ok(bytes.chunks_exact(step as usize).map(Record::decode).collect())
+}
+
+/// The views `records` name, under one take of the table's lock.
+pub fn views(records: &[Option<Record>]) -> Vec<Option<View>> {
+    with_table(|table| records.iter().map(|r| table.get((*r)?)).collect())
+}
+
 /// The render target or depth view at `handle`, as a command keeps it.
 pub fn target_at(handle: u64) -> Result<TargetView, &'static str> {
     let Some(View::Target { resource, desc, depth }) = view_at(handle) else {
@@ -277,29 +292,28 @@ pub extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u
     }
 }
 
-/// Device method 0x1e8, the console's sampler form (27 words): not
-/// decoded yet. The slot shows nothing.
-pub extern "system" fn create_sampler_x(_: This, _desc: *const [u32; 27], handle: u64) {
-    census::unsupported_use(census::Kind::Device, 61, format_args!("the console's sampler description is not decoded"));
-    write(handle, View::Unserved);
+/// Device method 0x1e8, the console's sampler form (27 words).
+pub extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    census::called(census::Kind::Device, 61);
+    if let Some(desc) = read::value(desc) {
+        write(handle, View::ConsoleSampler(desc));
+    }
 }
 
-/// Device methods 0x230 and 0x238: views of memory the title placed
-/// itself `(resource desc, view desc, handle)`. They name bytes with no
-/// resource object, so no owner is known for them yet. The slot shows
-/// nothing.
+/// Device methods 0x230 and 0x238: read and write views of memory the
+/// title placed itself `(resource desc, view desc and address, handle)`.
+/// They name bytes with no resource object; what owns those bytes is asked
+/// when a draw reads them ([`crate::resource::placed`]).
 pub extern "system" fn create_placed_view<const SLOT: usize>(
     _: This,
-    _resource: *const [u32; 14],
-    _desc: *const [u32; 16],
+    resource: *const [u32; 14],
+    desc: *const [u32; 16],
     handle: u64,
 ) {
-    census::unsupported_use(
-        census::Kind::Device,
-        SLOT,
-        format_args!("a view of memory the title placed itself has no owner in the ledger yet"),
-    );
-    write(handle, View::Unserved);
+    census::called(census::Kind::Device, SLOT);
+    if let (Some(resource), Some(desc)) = (read::value(resource), read::value(desc)) {
+        write(handle, View::Placed(Placed::of(SLOT == 71, resource, &desc)));
+    }
 }
 
 /// Device method `CopyDescriptorsSimple(count, dst, src, type)`: the

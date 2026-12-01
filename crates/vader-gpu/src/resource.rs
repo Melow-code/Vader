@@ -27,6 +27,7 @@ use crate::memory::title::Block;
 use crate::memory::{self, Span};
 
 pub mod footprint;
+pub mod upload;
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut core::ffi::c_void;
 pub type FreeRoutine = extern "system" fn(*mut core::ffi::c_void, u64);

@@ -29,6 +29,8 @@ use crate::fence::{Held, Order, Serial};
 use crate::memory::title;
 use crate::resource::Resource;
 
+pub mod barrier;
+pub mod geometry;
 pub mod replay;
 #[cfg(test)]
 mod tests;

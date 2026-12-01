@@ -72,6 +72,7 @@
 #![deny(dropping_references)]
 
 pub mod abi;
+pub mod blocks;
 pub mod census;
 pub mod command;
 pub mod descriptor;

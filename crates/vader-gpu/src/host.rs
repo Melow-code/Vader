@@ -27,6 +27,7 @@ use std::sync::OnceLock;
 use crate::abi::object::Ref;
 use crate::census;
 use crate::fence::{Recycler, Serial};
+use crate::graph::barrier::Need;
 use crate::graph::{Card, Step};
 use crate::memory::class::Owner;
 use crate::resource::Resource;
@@ -56,7 +57,7 @@ pub fn start() -> Result<(), String> {
     if crate::graph::has_card() {
         return Ok(());
     }
-    let views = gpu.target_views(64)?;
+    let views = gpu.target_views(false, 64)?;
     tracing::info!("vader-gpu: host D3D12 device ready (our renderer; the old runtime makes none)");
     crate::graph::install(Box::new(Host {
         gpu,
@@ -99,8 +100,18 @@ fn texture<'a>(gpu: &d3d::Gpu, resource: &'a Resource) -> Result<&'a d3d::Textur
             if desc.dimension != 3 || desc.sample_count > 1 || desc.format == 0 || desc.format > 115 {
                 return Err(format!("no host texture for {desc:?}"));
             }
-            let width = u32::try_from(desc.width).map_err(|_| "width".to_owned())?;
-            gpu.target(desc.format, width, desc.height, desc.mip_levels, desc.depth_or_array_size)
+            let shape = d3d::Shape {
+                dimension: desc.dimension,
+                width: u32::try_from(desc.width).map_err(|_| "width".to_owned())?,
+                height: desc.height,
+                layers: desc.depth_or_array_size,
+                mips: desc.mip_levels,
+                format: desc.format,
+                target: true,
+                depth: false,
+                unordered: false,
+            };
+            gpu.texture(&shape, Need::Read)
         })
         .as_ref()
         .map_err(String::as_str)
@@ -121,7 +132,7 @@ impl Host {
         match step {
             Step::ClearColor { target, color, rects } => match texture(self.gpu, &target.resource) {
                 Ok(texture) => {
-                    let view = self.gpu.target_view(&self.views, texture, target.format, target.mip, target.slice);
+                    let view = self.gpu.target_view(&self.views, Some(texture), if target.format == 0 { texture.format } else { target.format }, target.mip, target.slice);
                     recorder.clear(texture, view, *color, rects);
                 }
                 Err(why) => {

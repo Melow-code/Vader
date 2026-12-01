@@ -26,10 +26,56 @@ pub enum View {
     Unordered { resource: u64, counter: u64, desc: Option<[u32; 10]> },
     Target { resource: u64, desc: Option<[u32; 6]>, depth: bool },
     Sampler([u32; 13]),
-    /// A kind of view we do not serve yet (views of memory the title
-    /// placed itself, the console's own sampler form). The slot shows
-    /// nothing; the census said so when it was written.
-    Unserved,
+    /// The console's own sampler description ([`super::sampler`]).
+    ConsoleSampler([u32; 27]),
+    /// A view of memory the title placed something in itself: no resource
+    /// object, an address and what lies there.
+    Placed(Placed),
+}
+
+/// What a view of placed memory shows ([`View::Placed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Placed {
+    pub address: u64,
+    pub write: bool,
+    /// The description of what lies there (`ResourceDesc` in words).
+    pub resource: [u32; 14],
+    /// PC's view description in words.
+    pub view: [u32; 10],
+}
+
+impl Placed {
+    /// From what the title passes: the resource description, then the
+    /// view's with the address behind it (words 10 and 11). Bytes no view
+    /// reads (padding, the union past the member its dimension names) are
+    /// cleared: the title leaves its stack in them, and each would be a
+    /// view of its own (`victory-gpu`'s `normal_placed`).
+    pub fn of(write: bool, mut resource: [u32; 14], desc: &[u32; 16]) -> Placed {
+        (resource[1], resource[13]) = (0, 0);
+        let mut view: [u32; 10] = std::array::from_fn(|i| desc[i]);
+        let (start, used) = match (write, view[1]) {
+            (true, 1) => (2, 7),
+            (true, 2 | 6) => (2, 1),
+            (true, 3 | 8) => (2, 3),
+            (true, 4 | 7) => (2, 2),
+            (true, 5) => (2, 4),
+            (true, _) => (2, 8),
+            (false, 1 | 3 | 10) => (4, 5),
+            (false, 2 | 8 | 9) => (4, 3),
+            (false, 4) => (4, 4),
+            (false, 5) => (4, 6),
+            (false, 6) => (4, 1),
+            (false, 7 | 11) => (4, 2),
+            (false, _) => (4, 6),
+        };
+        if !write {
+            view[3] = 0;
+        }
+        for word in &mut view[(start + used).min(10)..] {
+            *word = 0;
+        }
+        Placed { address: u64::from(desc[10]) | u64::from(desc[11]) << 32, write, resource, view }
+    }
 }
 
 impl View {
@@ -222,6 +268,21 @@ mod tests {
         assert_ne!(new.generation, old.generation);
         assert_eq!(table.get(old), None);
         assert_eq!(table.live(), 2);
+    }
+
+    #[test]
+    fn a_placed_views_stack_bytes_do_not_make_it_another_view() {
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4], resource[6], resource[7]) = (3, 256, 64, 0x1_0001);
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[5]) = (98, 4, 0x1688, 1);
+        (desc[10], desc[11]) = (0x2261_0000, 0xe);
+        let clean = Placed::of(false, resource, &desc);
+        assert_eq!(clean.address, 0xe_2261_0000);
+        (resource[1], resource[13], desc[3], desc[8], desc[9], desc[14]) = (7, 8, 9, 10, 11, 12);
+        assert_eq!(Placed::of(false, resource, &desc), clean);
+        desc[4] = 1;
+        assert_ne!(Placed::of(false, resource, &desc), clean, "the first level is the view's");
     }
 
     #[test]

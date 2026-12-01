@@ -29,16 +29,18 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use crate::abi::layout::Rect;
+use crate::graph::barrier::{Change, Need, change};
 
+mod compose;
+mod draw;
+mod heap;
+mod memory;
 mod pipeline;
 
+pub use draw::Fixed;
+pub use heap::{Empty, ShaderHeap};
+pub use memory::{Buffer, Shape, Upload};
 pub use pipeline::{Pipeline, Shaders};
-
-/// The state a texture rests in between the commands that use it: read
-/// by shaders. The title's own barriers name console states, which are
-/// looser than the host's, so the host moves a texture out of this state
-/// for a command and back after it.
-const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(0x40 | 0x80);
 
 fn text(error: windows::core::Error) -> String {
     format!("{:#010x} {}", error.code().0, error.message())
@@ -60,16 +62,18 @@ pub struct Recorder {
     list: ID3D12GraphicsCommandList,
 }
 
-/// A host texture and the state the last recorded command left it in.
+/// A host texture and what the last recorded command used it as (one queue
+/// runs every list in order, so that is the state it is in).
 pub struct Texture {
     resource: ID3D12Resource,
-    state: Mutex<D3D12_RESOURCE_STATES>,
+    state: Mutex<Need>,
     pub width: u32,
     pub height: u32,
+    /// The title's format (the host's is its family's typeless one).
     pub format: u32,
 }
 
-/// A few render target view slots, used round-robin: a view is made
+/// A few render target or depth view slots, used round-robin: a view is made
 /// right before the command that uses it, which reads it when recorded.
 pub struct TargetViews {
     heap: ID3D12DescriptorHeap,
@@ -191,65 +195,50 @@ impl Gpu {
         Ok(())
     }
 
-    /// A texture the card owns (a render target of the title).
-    pub fn target(&self, format: u32, width: u32, height: u32, mips: u16, layers: u16) -> Result<Texture, String> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(width),
-            Height: height,
-            DepthOrArraySize: layers.max(1),
-            MipLevels: mips.max(1),
-            Format: DXGI_FORMAT(format as i32),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let mut resource: Option<ID3D12Resource> = None;
-        // SAFETY: structures of ours; an out-parameter of ours.
-        unsafe { self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut resource) }
-            .map_err(text)?;
-        let resource = resource.ok_or("no resource came back")?;
-        Ok(Texture { resource, state: Mutex::new(REST), width, height, format })
-    }
-
-    pub fn target_views(&self, count: usize) -> Result<TargetViews, String> {
-        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            NumDescriptors: count as u32,
-            ..Default::default()
-        };
+    /// Slots for render target views, or for depth views.
+    pub fn target_views(&self, depth: bool, count: usize) -> Result<TargetViews, String> {
+        let kind = if depth { D3D12_DESCRIPTOR_HEAP_TYPE_DSV } else { D3D12_DESCRIPTOR_HEAP_TYPE_RTV };
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count as u32, ..Default::default() };
         // SAFETY: creation and a plain query on our device.
         unsafe {
             let heap: ID3D12DescriptorHeap = self.device.CreateDescriptorHeap(&desc).map_err(text)?;
-            let step = self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
             Ok(TargetViews { heap, step, next: Mutex::new(0), count })
         }
     }
 
-    /// A view of mip `mip`, layer `slice` of `texture` as `format` (0: the
-    /// texture's own), in the next slot of `views`.
-    pub fn target_view(&self, views: &TargetViews, texture: &Texture, format: u32, mip: u32, slice: u32) -> TargetHandle {
-        let slot = {
-            let mut next = views.next.lock().unwrap_or_else(|e| e.into_inner());
-            *next = (*next + 1) % views.count;
-            *next
-        };
-        let format = DXGI_FORMAT(if format == 0 { texture.format } else { format } as i32);
+    /// A render target view of mip `mip`, layer `slice` of `texture` as
+    /// `format`, in the next slot of `views`; of nothing without a texture
+    /// (what the shader writes there goes nowhere).
+    pub fn target_view(&self, views: &TargetViews, texture: Option<&Texture>, format: u32, mip: u32, slice: u32) -> TargetHandle {
         let desc = D3D12_RENDER_TARGET_VIEW_DESC {
-            Format: format,
+            Format: DXGI_FORMAT(format as i32),
             ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
             Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
                 Texture2DArray: D3D12_TEX2D_ARRAY_RTV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1, PlaneSlice: 0 },
             },
         };
-        // SAFETY: our heap's start plus a slot inside it; a live texture.
-        unsafe {
-            let mut handle = views.heap.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += slot * views.step;
-            self.device.CreateRenderTargetView(&texture.resource, Some(&desc), handle);
-            TargetHandle(handle)
-        }
+        let handle = views.next();
+        // SAFETY: a slot of our heap; a live texture, or none with a full
+        // description.
+        unsafe { self.device.CreateRenderTargetView(texture.map(|t| &t.resource), Some(&desc), handle) };
+        TargetHandle(handle)
+    }
+
+    /// A depth view, as [`Gpu::target_view`].
+    pub fn depth_view(&self, views: &TargetViews, texture: &Texture, format: u32, mip: u32, slice: u32) -> TargetHandle {
+        let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(format as i32),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: mip, FirstArraySlice: slice, ArraySize: 1 },
+            },
+        };
+        let handle = views.next();
+        // SAFETY: a slot of our heap; a live texture.
+        unsafe { self.device.CreateDepthStencilView(&texture.resource, Some(&desc), handle) };
+        TargetHandle(handle)
     }
 
     /// A swap chain on `window`, of the plane's size: DXGI stretches it to
@@ -278,7 +267,7 @@ impl Gpu {
             let mut buffers = Vec::new();
             for i in 0..BUFFERS {
                 let resource: ID3D12Resource = chain.GetBuffer(i).map_err(text)?;
-                let state = Mutex::new(D3D12_RESOURCE_STATE_PRESENT);
+                let state = Mutex::new(Need::Present);
                 buffers.push(Texture { resource, state, width, height, format: 28 });
             }
             Ok(Swap { chain, buffers, width, height })
@@ -286,58 +275,109 @@ impl Gpu {
     }
 }
 
-/// A render target view handle, valid for the next recorded command.
+/// The barrier that moves a whole texture.
+fn transition(resource: &ID3D12Resource, from: Need, to: Need) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed copy of the interface pointer for the
+                // call that takes the barrier, never released (the field
+                // is `ManuallyDrop` and is dropped without running it).
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATES(from.state() as i32),
+                StateAfter: D3D12_RESOURCE_STATES(to.state() as i32),
+            }),
+        },
+    }
+}
+
+/// The barrier that lets shader writes of one resource land.
+fn unordered(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: as [`transition`].
+                pResource: resource.map_or(std::mem::ManuallyDrop::new(None), |r| unsafe { std::mem::transmute_copy(r) }),
+            }),
+        },
+    }
+}
+
+impl TargetViews {
+    /// The next slot, round robin.
+    fn next(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        *next = (*next + 1) % self.count;
+        // SAFETY: a plain query; the slot is inside the heap.
+        let mut handle = unsafe { self.heap.GetCPUDescriptorHandleForHeapStart() };
+        handle.ptr += *next * self.step;
+        handle
+    }
+}
+
+/// A target or depth view handle, valid for the next recorded command.
 #[derive(Clone, Copy)]
 pub struct TargetHandle(D3D12_CPU_DESCRIPTOR_HANDLE);
 
 impl Recorder {
-    /// Moves `texture` to `to`, if it is not there.
-    fn transition(&self, texture: &Texture, to: D3D12_RESOURCE_STATES) {
-        let mut state = texture.state.lock().unwrap_or_else(|e| e.into_inner());
-        if *state == to {
-            return;
+    /// Brings every texture to what the next command does with it: one
+    /// barrier call for the changes there are to make.
+    pub fn needs(&self, uses: &[(&Texture, Need)]) {
+        let mut barriers = Vec::with_capacity(uses.len());
+        for &(texture, wanted) in uses {
+            let mut state = texture.state.lock().unwrap_or_else(|e| e.into_inner());
+            match change(*state, wanted) {
+                None => {}
+                Some(Change::Transition { from, to }) => barriers.push(transition(&texture.resource, from, to)),
+                Some(Change::Unordered) => barriers.push(unordered(Some(&texture.resource))),
+            }
+            *state = wanted;
         }
-        let barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                    // SAFETY: a borrowed copy of the interface pointer for
-                    // the call below, never released (the field is
-                    // `ManuallyDrop` and the barrier is dropped without
-                    // running it).
-                    pResource: unsafe { std::mem::transmute_copy(&texture.resource) },
-                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    StateBefore: *state,
-                    StateAfter: to,
-                }),
-            },
-        };
-        // SAFETY: an open list; the barrier names a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
-        *state = to;
+        if !barriers.is_empty() {
+            // SAFETY: an open list; the barriers name live textures.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 
-    /// Clears a target through `view`, and leaves the texture at rest.
+    /// Clears a target through `view`.
     pub fn clear(&self, texture: &Texture, view: TargetHandle, color: [f32; 4], rects: &[Rect]) {
-        self.transition(texture, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        self.needs(&[(texture, Need::Target)]);
         let rects: Vec<RECT> =
             rects.iter().map(|r| RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }).collect();
         // SAFETY: an open list; the view was made for this texture.
         unsafe { self.list.ClearRenderTargetView(view.0, &color, (!rects.is_empty()).then_some(&rects[..])) };
-        self.transition(texture, REST);
+    }
+
+    /// Clears depth (flag 1), stencil (flag 2) or both through `view`.
+    pub fn clear_depth(&self, texture: &Texture, view: TargetHandle, flags: u32, depth: f32, stencil: u8, rects: &[Rect]) {
+        self.needs(&[(texture, Need::Depth)]);
+        let rects: Vec<RECT> =
+            rects.iter().map(|r| RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }).collect();
+        // SAFETY: an open list; the view was made for this texture.
+        unsafe {
+            self.list.ClearDepthStencilView(
+                view.0,
+                D3D12_CLEAR_FLAGS(flags as i32),
+                depth,
+                stencil,
+                (!rects.is_empty()).then_some(&rects[..]),
+            );
+        }
     }
 
     /// Copies the whole of `plane` into `back`, and leaves `back` ready to
     /// be shown.
     pub fn show(&self, plane: &Texture, back: &Texture) {
-        self.transition(plane, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.transition(back, D3D12_RESOURCE_STATE_COPY_DEST);
+        self.needs(&[(plane, Need::CopySource), (back, Need::CopyDest)]);
         // SAFETY: an open list; two live textures of one size and one
         // format family (the caller checked).
         unsafe { self.list.CopyResource(&back.resource, &plane.resource) };
-        self.transition(back, D3D12_RESOURCE_STATE_PRESENT);
-        self.transition(plane, REST);
+        self.needs(&[(back, Need::Present)]);
     }
 }
 
