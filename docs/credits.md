@@ -1,6 +1,6 @@
 # Credits
 
-Vader is a private fork of VIctory-Neo and VIctory-NVIDIA. Nearly all of the code is other
+Vader is a fork of VIctory-NVIDIA. Nearly all of the code is other
 people's. The credits of the projects it comes from are kept here in their own words; their
 full READMEs are in the history (tag `vader-0.1.1`). Links into files that are no longer in
 the tree point there too.
