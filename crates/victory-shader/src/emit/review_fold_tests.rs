@@ -1098,10 +1098,17 @@ fn large(seed: u64) -> (Vec<I>, u32, Vec<[u32; 4]>) {
 /// because it is folded, however much it differs. Where `whole` is another form, the order of its
 /// conditions is checked ([`the_order_changes`]), and it is compared with the console in the waves
 /// its known limitation has nothing to do with ([`first_wrong_as_one`]).
+///
+/// Each form is translated twice, whether it folds or not: the bytes must be the same both times.
+/// The comparison of the two folded forms does not stand for that (each path can give the same
+/// bytes as the other the first time, and other ones the next). The second time is translated
+/// only, and evaluated neither on the CPU nor on the card: half as long again for this test.
 #[test]
 fn large_conditions_of_all_kinds_are_the_consoles() {
     let (mut took, mut refused, mut many, mut unfolded, mut as_one) = (0, 0, 0, 0, 0);
     let mut folded = [0, 0];
+    let mut twice = [0, 0];
+    let mut again = std::time::Duration::ZERO;
     let mut wrong = Vec::new();
     for seed in 0..60 {
         let (list, threads, ks) = large(seed);
@@ -1126,14 +1133,20 @@ fn large_conditions_of_all_kinds_are_the_consoles() {
                 println!("REVIEW-LARGE {seed} {form} {} bytes{what}, {r:?} reordered, {:?}", made.s.dxil.len(), t.elapsed());
             }
             assert!(made.folded || form == "whole", "{seed}: the fold alone did not fold");
+            let t = std::time::Instant::now();
+            if f(&n).map(|s| s.dxil).as_ref() == Ok(&made.s.dxil) {
+                twice[usize::from(form == "whole")] += 1;
+            } else {
+                wrong.push(format!("{seed} {form}: translated twice, not the same"));
+            }
+            again += t.elapsed();
             if made.folded {
                 folded[usize::from(form == "whole")] += 1;
                 let w = first_wrong_on_cpu(&made, &list, threads, &ks).map(|w| format!("on the CPU: {w}"));
                 wrong.extend(w.map(|w| format!("{seed} {form}: {w}")));
                 let w = first_wrong(&made.s, &list, threads, &ks);
                 wrong.extend(w.map(|w| format!("{seed} {form}: on the card: {w}")));
-                // (the second of the two folded forms is the same program translated again; a
-                // difference is also the one thing here that shows a mistake in writing the bytes)
+                // (the fold of one program, by two paths)
                 match &fold {
                     None => fold = Some(made.s.dxil),
                     Some(other) if *other != made.s.dxil => wrong.push(format!("{seed}: the two folded forms differ")),
@@ -1141,8 +1154,6 @@ fn large_conditions_of_all_kinds_are_the_consoles() {
                 }
             } else {
                 unfolded += 1;
-                assert!(made.s.dxil == f(&n).unwrap().dxil, "{seed} {form}: twice the same");
-                assert!(fold.take() == Some(alone(&n).unwrap().dxil), "{seed} alone: twice the same");
                 let w = the_order_changes(&n, threads, &ks, &made).map(|w| format!("{seed} {form}: {w}"));
                 wrong.extend(w);
                 let (compared, w) = first_wrong_as_one(&made, &list, threads, &ks);
@@ -1151,10 +1162,11 @@ fn large_conditions_of_all_kinds_are_the_consoles() {
             }
         }
     }
-    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}, {folded:?} folded, {unfolded} not ({as_one} waves compared)");
+    println!("REVIEW-LARGE took {took} refused {refused} reordered {many}, {folded:?} folded, {unfolded} not ({as_one} waves compared), {twice:?} the same twice ({again:?} for the second time)");
     assert!(wrong.is_empty(), "{wrong:#?}");
     // What is compared with the console does not shrink unseen.
     assert_eq!((folded, refused), ([60, 39], 0), "the programs each form folds");
+    assert_eq!(twice, [60, 60], "the programs each form translated twice");
     assert_eq!((unfolded, as_one), (21, 55), "the programs not folded, and their waves compared");
 }
 
