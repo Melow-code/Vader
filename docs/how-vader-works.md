@@ -200,6 +200,8 @@ Paths starting with `src/` in the HLE and loader rows are relative to the named 
 
 ## Source index
 
+Paths are at tag `vader-0.1.1`; some of these documents are no longer in the tree.
+
 - Launch, compatibility and memory: `docs/architecture.md:48`, `docs/windows-memory.md`, `docs/small-machines.md`, `docs/8gb-cards.md`, and `docs/bug-journal.md`.
 - GPU pipeline context and other measured machines: `docs/neo-changes.md`, `docs/findings.md`, `docs/speed-methods.md`, `docs/fork-ray-tracing.md`, `docs/wave64-folded.md`, and `docs/dlss.md`. These explain prior decisions under different settings.
 - Experiment interfaces and capture limits: `docs/replay.md`, `apps/victory/src/replay.rs:236`, and `replay/mod.rs:1`.

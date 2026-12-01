@@ -4,6 +4,8 @@ Written 2026-12-01 on tag `vader-0.1.1` (11e6e25c4). Reading only: no code was c
 was made, the game was not run. Title build: Xbox Series package 1.0.2.1, Series X profile unless
 said otherwise.
 
+Documents cited at `vader-0.1.1` may no longer be in the tree; the tag has them.
+
 **How to read it.** Every fact carries a mark and a source number from [section 8](#8-sources).
 
 The machine-side view of the same runs (what Vader does, CPU clocks, seams) is in
