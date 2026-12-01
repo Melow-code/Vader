@@ -43,6 +43,9 @@ static DEVICE: Device = Device {
     out_of_line: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
 };
 
+/// The device interface id as data: titles import its address.
+pub static IID: Iid = iid::DEVICE;
+
 pub fn device() -> This {
     (&raw const DEVICE).cast()
 }
