@@ -116,22 +116,46 @@ fn refuse_computed(native: &NativeProgram) -> Result<(), TableError> {
     Ok(())
 }
 
-/// The tables the program of `stage` in `container` reads.
-pub fn of_container(container: &[u8], stage: HwStage) -> Result<Vec<Table>, TableError> {
+/// The program of `stage` in `container`.
+fn native(container: &[u8], stage: HwStage) -> Result<NativeProgram, TableError> {
     let missing = |why: String| TableError::NoProgram(why);
     let parsed = Container::parse(container).map_err(|e| missing(e.to_string()))?;
     let part = parsed
         .part(FourCC::DXIL)
         .or(parsed.part(FourCC::ACCC))
         .ok_or_else(|| missing("no DXIL part".to_owned()))?;
-    let native = native_programs(part.data)
+    native_programs(part.data)
         .map_err(|e| missing(e.to_string()))?
         .into_iter()
         .find(|p| p.stage == stage)
-        .ok_or_else(|| missing(format!("no {stage:?} program")))?;
+        .ok_or_else(|| missing(format!("no {stage:?} program")))
+}
+
+/// The tables the program of `stage` in `container` reads.
+pub fn of_container(container: &[u8], stage: HwStage) -> Result<Vec<Table>, TableError> {
+    let native = native(container, stage)?;
     let tables = listed(&native)?;
     refuse_computed(&native)?;
     Ok(tables)
+}
+
+/// The tables a compute program lists, whether or not it translates: what
+/// a dispatch that is refused was to write.
+pub fn listed_by_compute(container: &[u8]) -> Result<Vec<Table>, TableError> {
+    listed(&native(container, HwStage::Cs)?)
+}
+
+/// The threads of a compute program's group.
+pub fn group(container: &[u8]) -> Option<[u32; 3]> {
+    match native(container, HwStage::Cs).ok()?.io {
+        victory_shader::native::StageIo::Cs(io) => Some(io.threads),
+        _ => None,
+    }
+}
+
+/// The groups of `size` threads that hold `threads`.
+pub fn groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|i| threads[i].div_ceil(size[i].max(1)))
 }
 
 #[cfg(test)]
@@ -189,6 +213,14 @@ mod tests {
             used(RootType::Table, ResourceType::Sampler, 3, 8),
         ];
         assert_eq!(listed(&program(mixed)), Err(TableError::Mixed(3)));
+    }
+
+    #[test]
+    fn threads_are_counted_in_whole_groups() {
+        assert_eq!(groups([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
+        assert_eq!(groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
+        assert_eq!(group(&[0; 8]), None);
+        assert!(listed_by_compute(&[0; 8]).is_err());
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub mod replay;
 #[cfg(test)]
 mod tests;
 
-pub use replay::{Draw, DrawCall, Dropped, Replay, RootArg, RootArgs, Step};
+pub use replay::{Dispatch, Draw, DrawCall, Dropped, Replay, RootArg, RootArgs, Step};
 
 /// The host, as the graph sees it.
 pub trait Card: Send {

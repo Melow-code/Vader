@@ -17,7 +17,7 @@ use crate::census::reasons;
 use crate::command::RootView;
 use crate::graph::barrier::{self, Need};
 use crate::graph::geometry::{self, Form};
-use crate::graph::{Draw, DrawCall, RootArg};
+use crate::graph::{Draw, DrawCall, RootArg, RootArgs};
 use crate::memory::{Span, title};
 use crate::pipeline::layout::{self, Param};
 use crate::pipeline::{Translated, state};
@@ -33,7 +33,14 @@ pub struct Parts<'a> {
     pub uploads: &'a mut Uploads,
     pub colors: &'a d3d::TargetViews,
     pub depths: &'a d3d::TargetViews,
+    /// Textures a refused dispatch was to write, by serial.
+    pub stale: &'a mut Stale,
 }
+
+/// Textures whose bytes are missing, because the dispatch that was to write
+/// them was refused: a draw that reads one is refused too, and others are
+/// not.
+pub type Stale = std::collections::HashSet<u64>;
 
 /// What the draw's vertices come to on the host.
 struct Vertices {
@@ -61,8 +68,8 @@ impl Parts<'_> {
 
         let mut uses: Vec<(u64, Need)> = Vec::new();
         let vertices = self.vertices(work, draw, form).map_err(named)?;
-        let words = self.user_data(work, draw, translated, &mut uses).map_err(named)?;
-        let views = self.root_views(work, draw, translated).map_err(named)?;
+        let words = self.user_data(work, &draw.root, translated, &mut uses).map_err(named)?;
+        let views = self.root_views(work, &draw.root, translated).map_err(named)?;
         let mut colors = Vec::with_capacity(draw.colors.len());
         for target in &draw.colors {
             let Some(target) = target else {
@@ -82,6 +89,12 @@ impl Parts<'_> {
             None => None,
         };
         let joined = barrier::joined(&uses).map_err(|e| named(e.to_string()))?;
+        if joined.iter().any(|(serial, need)| *need == Need::Read && self.stale.contains(serial)) {
+            return Err(named("it reads a texture that a refused dispatch was to write".to_owned()));
+        }
+        for (serial, _) in joined.iter().filter(|(_, need)| *need == Need::Target) {
+            self.stale.remove(serial);
+        }
 
         // From here on nothing fails.
         let textures: Vec<(&d3d::Texture, Need)> = joined
@@ -182,10 +195,10 @@ impl Parts<'_> {
     }
 
     /// The user data of each stage, by root parameter of the host's.
-    fn user_data(
+    pub(super) fn user_data(
         &mut self,
         work: &mut Work<'_>,
-        draw: &Draw,
+        root: &RootArgs,
         translated: &Translated,
         uses: &mut Vec<(u64, Need)>,
     ) -> Result<Vec<(u32, Vec<u32>)>, String> {
@@ -193,12 +206,12 @@ impl Parts<'_> {
         for (shader, tables) in translated.stages.iter().zip(&translated.tables) {
             let mut placed = Vec::with_capacity(tables.len());
             for table in tables {
-                let Some(&RootArg::Table(handle)) = draw.root.0.get(&u32::from(table.slot)) else {
+                let Some(&RootArg::Table(handle)) = root.0.get(&u32::from(table.slot)) else {
                     return Err(format!("root parameter {} is a table the title did not set", table.slot));
                 };
                 placed.push((table.slot, self.heaps.row(self.gpu, self.uploads, work, table, handle, uses)?));
             }
-            let words = layout::user_data(shader, &draw.root, &placed).map_err(|e| e.to_string())?;
+            let words = layout::user_data(shader, root, &placed).map_err(|e| e.to_string())?;
             let param = translated.layout.params.iter().position(|p| matches!(p, Param::UserData(s, _) if *s == shader.stage));
             if let Some(param) = param {
                 out.push((param as u32, words));
@@ -208,10 +221,10 @@ impl Parts<'_> {
     }
 
     /// The root views, each a copy of what it names.
-    fn root_views(
+    pub(super) fn root_views(
         &mut self,
         work: &mut Work<'_>,
-        draw: &Draw,
+        root: &RootArgs,
         translated: &Translated,
     ) -> Result<Vec<(u32, RootView, u64)>, String> {
         let mut out = Vec::new();
@@ -219,13 +232,13 @@ impl Parts<'_> {
             Param::View(kind, index) => Some((i as u32, kind, index)),
             Param::UserData(..) => None,
         }) {
-            let Some(&RootArg::View(_, address)) = draw.root.0.get(&u32::from(index)) else {
+            let Some(&RootArg::View(_, address)) = root.0.get(&u32::from(index)) else {
                 return Err(format!("root parameter {index} is a {kind:?} view the title did not set"));
             };
             let most = match kind {
                 RootView::Constants => ROOT_CONSTANTS,
                 RootView::Shader => ROOT_BUFFER,
-                RootView::Unordered => return Err("a root write view in a draw, which is not written".to_owned()),
+                RootView::Unordered => return Err(root_write(index, address)),
             };
             let bytes = title::read_prefix(Span::new(address, most));
             if bytes.is_empty() {
@@ -242,6 +255,15 @@ impl Parts<'_> {
             out.push((param, kind, place.address()));
         }
         Ok(out)
+    }
+}
+
+/// Why a root write view is refused: its pages, or that nothing writes
+/// buffers yet.
+fn root_write(index: u8, address: u64) -> String {
+    match crate::memory::card_write_refused(Span::new(address, 4)) {
+        Some(_) => format!("root parameter {index}: a card write to pages the title asked for as read-only for the card"),
+        None => format!("root parameter {index} is a write view of a buffer: buffers both processors write are not written"),
     }
 }
 

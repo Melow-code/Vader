@@ -76,9 +76,20 @@ pub enum DrawCall {
     Indexed { indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32 },
 }
 
+/// Everything a dispatch uses, as it stood when it was recorded.
+#[derive(Debug, Clone)]
+pub struct Dispatch {
+    pub pipeline: Ref<Pipeline>,
+    pub root: RootArgs,
+    pub count: [u32; 3],
+    /// The count is of threads, not of groups.
+    pub threads: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Step {
     Draw(Box<Draw>),
+    Dispatch(Box<Dispatch>),
     ClearColor { target: TargetView, color: [f32; 4], rects: Vec<Rect> },
     ClearDepth { target: TargetView, flags: u32, depth: f32, stencil: u8, rects: Vec<Rect> },
     Wait { address: u64, comparison: u32, reference: u64, wide: bool },
@@ -127,6 +138,14 @@ impl State {
             Bind::Graphics => &mut self.graphics,
             Bind::Compute => &mut self.compute,
         }
+    }
+
+    fn dispatch(&self, count: [u32; 3], threads: bool) -> Result<Step, Dropped> {
+        if let Some((kind, slot)) = self.unserved {
+            return Err(Dropped::AfterUnserved { kind, slot });
+        }
+        let pipeline = self.pipeline.clone().ok_or(Dropped::NoPipeline)?;
+        Ok(Step::Dispatch(Box::new(Dispatch { pipeline, root: self.compute.clone(), count, threads })))
     }
 
     fn draw(&self, call: DrawCall) -> Result<Step, Dropped> {
@@ -260,6 +279,7 @@ pub fn replay(recording: &Recording) -> Replay {
             Command::WriteValue { address, what, wide } => {
                 Ok(Step::Write { address: *address, what: *what, wide: *wide })
             }
+            Command::Dispatch { count, threads } => state.dispatch(*count, *threads),
             Command::Draw { vertices, instances, first_vertex, first_instance } => state.draw(DrawCall::Plain {
                 vertices: *vertices,
                 instances: *instances,

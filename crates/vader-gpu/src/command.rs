@@ -80,6 +80,8 @@ pub enum Command {
     ClearDepth { target: TargetView, flags: u32, depth: f32, stencil: u8, rects: Vec<Rect> },
     Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 },
     DrawIndexed { indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32 },
+    /// Groups, or with `threads` the threads they hold.
+    Dispatch { count: [u32; 3], threads: bool },
     /// The list stands here until the value in title memory compares true.
     WaitValue { address: u64, comparison: u32, reference: u64, wide: bool },
     /// Stored when the card has run the list.

@@ -15,8 +15,8 @@
 //!
 //! # What is refused by name
 //!
-//! Stages other than vertex and pixel, compute, copies, write views, whole
-//! heaps indexed by a shader, buffers a shader wrote. A refusal is said
+//! Stages other than vertex, pixel and compute, copies, write views of
+//! buffers, whole heaps indexed by a shader. A refusal is said
 //! once per reason, and its work is dropped: nothing is drawn in its place.
 
 use std::sync::OnceLock;
@@ -29,6 +29,7 @@ use crate::graph::{Card, Step};
 use crate::resource::{Resource, placed};
 
 pub mod bind;
+pub mod compute;
 pub mod d3d;
 pub mod draw;
 pub mod pipeline;
@@ -55,6 +56,7 @@ fn gpu() -> Option<&'static d3d::Gpu> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Counts {
     pub draws: u64,
+    pub dispatches: u64,
     pub dropped: u64,
     pub rows: u64,
     pub textures: u64,
@@ -65,6 +67,7 @@ pub struct Counts {
 impl Counts {
     fn add(&mut self, other: Counts) {
         self.draws += other.draws;
+        self.dispatches += other.dispatches;
         self.dropped += other.dropped;
         self.rows += other.rows;
         self.textures += other.textures;
@@ -87,6 +90,7 @@ pub fn start() -> Result<(), String> {
         colors: gpu.target_views(false, 64)?,
         depths: gpu.target_views(true, 16)?,
         composer: None,
+        stale: draw::Stale::new(),
         swap: None,
         resting: Recycler::default(),
         in_flight: Vec::new(),
@@ -121,6 +125,8 @@ struct Host {
     colors: d3d::TargetViews,
     depths: d3d::TargetViews,
     composer: Option<Result<d3d::Pipeline, String>>,
+    /// Textures a refused dispatch was to write.
+    stale: draw::Stale,
     swap: Option<d3d::Swap>,
     /// Recorders, each with the serial that last used it.
     resting: Recycler<d3d::Recorder>,
@@ -149,20 +155,30 @@ impl Host {
         }
     }
 
+    fn parts(&mut self) -> draw::Parts<'_> {
+        draw::Parts {
+            gpu: self.gpu,
+            heaps: &mut self.heaps,
+            uploads: &mut self.uploads,
+            colors: &self.colors,
+            depths: &self.depths,
+            stale: &mut self.stale,
+        }
+    }
+
     fn step(&mut self, work: &mut Work<'_>, step: &Step) -> Result<(), (&'static str, String)> {
         match step {
-            Step::Draw(draw) => {
-                let mut parts = draw::Parts {
-                    gpu: self.gpu,
-                    heaps: &mut self.heaps,
-                    uploads: &mut self.uploads,
-                    colors: &self.colors,
-                    depths: &self.depths,
-                };
-                parts.draw(work, draw).map_err(|why| ("a draw", why))
+            Step::Draw(_) | Step::Dispatch(_) if work.outputs_unknown => {
+                Err(("work behind a refused dispatch", "what that dispatch writes is not known".to_owned()))
             }
+            Step::Draw(draw) => self.parts().draw(work, draw).map_err(|why| ("a draw", why)),
+            Step::Dispatch(dispatch) => self.parts().dispatch(work, dispatch).map_err(|why| {
+                work.outputs_unknown |= !self.parts().leave_stale(dispatch);
+                ("a dispatch", why)
+            }),
             Step::ClearColor { target, color, rects } => {
                 let (texture, format) = textures::target(self.gpu, target, false).map_err(|why| ("a clear", why))?;
+                self.stale.remove(&target.resource.serial());
                 let view = self.gpu.target_view(&self.colors, Some(texture), format, target.mip, target.slice);
                 work.recorder.clear(texture, view, *color, rects);
                 Ok(())
@@ -217,6 +233,8 @@ impl Host {
         tracing::info!(
             frame,
             draws = c.draws,
+            dispatches = c.dispatches,
+            stale = self.stale.len(),
             dropped = c.dropped,
             rows = c.rows,
             textures = c.textures,

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use super::replay::{Draw, DrawCall, RootArg, Step};
+use super::replay::{Draw, DrawCall, RootArg, RootArgs, Step};
 use crate::command::TargetView;
 
 /// Lines in all.
@@ -42,10 +42,20 @@ fn draw_shape(draw: &Draw) -> String {
     )
 }
 
+fn roots(root: &RootArgs) -> String {
+    let each = root.0.iter().map(|(slot, arg)| match arg {
+        RootArg::Table(handle) => format!("{slot}: table {handle:#x}"),
+        RootArg::Constants(words) => format!("{slot}: {} constants {:x?}", words.len(), &words[..words.len().min(4)]),
+        RootArg::View(kind, address) => format!("{slot}: {kind:?} view {address:#x}"),
+    });
+    each.collect::<Vec<_>>().join(", ")
+}
+
 /// What a step is, apart from its numbers.
 pub fn shape(step: &Step) -> String {
     match step {
         Step::Draw(draw) => draw_shape(draw),
+        Step::Dispatch(d) => format!("dispatch [{}], counted in {}", d.pipeline.name(), if d.threads { "threads" } else { "groups" }),
         Step::ClearColor { target: view, .. } => format!("clear colour {}", target(view)),
         Step::ClearDepth { target: view, flags, .. } => format!("clear depth {} flags {flags}", target(view)),
         Step::Wait { wide, comparison, .. } => format!("wait wide {wide} comparison {comparison}"),
@@ -57,16 +67,6 @@ pub fn shape(step: &Step) -> String {
 pub fn text(step: &Step) -> String {
     match step {
         Step::Draw(draw) => {
-            let roots: Vec<String> = draw
-                .root
-                .0
-                .iter()
-                .map(|(slot, arg)| match arg {
-                    RootArg::Table(handle) => format!("{slot}: table {handle:#x}"),
-                    RootArg::Constants(words) => format!("{slot}: {} constants {:x?}", words.len(), &words[..words.len().min(4)]),
-                    RootArg::View(kind, address) => format!("{slot}: {kind:?} view {address:#x}"),
-                })
-                .collect();
             let vertex: Vec<String> = draw
                 .vertex
                 .iter()
@@ -84,13 +84,14 @@ pub fn text(step: &Step) -> String {
                 draw.stencil_ref,
                 draw.sample_mask,
                 draw.depth_bounds,
-                roots.join(", "),
+                roots(&draw.root),
                 vertex.join(", "),
                 draw.index,
                 draw.views.as_ref().map_or("no views".to_owned(), |h| format!("views {:#x} ({})", h.start(), h.count())),
                 draw.samplers.as_ref().map_or("no samplers".to_owned(), |h| format!("samplers {:#x} ({})", h.start(), h.count())),
             )
         }
+        Step::Dispatch(d) => format!("{} {:?}; roots [{}]", shape(step), d.count, roots(&d.root)),
         Step::ClearColor { color, rects, .. } => format!("{} to {color:?}, {} rects", shape(step), rects.len()),
         Step::ClearDepth { depth, stencil, rects, .. } => {
             format!("{} to {depth} and {stencil}, {} rects", shape(step), rects.len())

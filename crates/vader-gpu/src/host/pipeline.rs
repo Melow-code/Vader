@@ -9,7 +9,7 @@
 //! with; nearly always one.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::d3d;
 use crate::pipeline::{Pipeline, Stage, state};
@@ -29,6 +29,7 @@ type Made = Result<Arc<d3d::Pipeline>, Arc<str>>;
 #[derive(Default)]
 pub struct PipelineSlot {
     made: Mutex<BTreeMap<Variant, Made>>,
+    compute: OnceLock<Made>,
 }
 
 /// The host pipeline of `pipeline` for `variant`, made now if it is not
@@ -46,6 +47,34 @@ pub fn graphics(gpu: &d3d::Gpu, pipeline: &Pipeline, variant: Variant) -> Made {
     say(pipeline, variant, &result, started.elapsed());
     made.insert(variant, result.clone());
     result
+}
+
+/// The host's compute pipeline of `pipeline`, as [`graphics`].
+pub fn compute(gpu: &d3d::Gpu, pipeline: &Pipeline) -> Made {
+    pipeline
+        .host
+        .compute
+        .get_or_init(|| {
+            let started = std::time::Instant::now();
+            let made = || {
+                let [only] = pipeline.shaders() else {
+                    return Err("it is not one compute shader".to_owned());
+                };
+                if only.stage != Stage::Compute {
+                    return Err(format!("a {} stage is dispatched", only.stage.name()));
+                }
+                let translated = pipeline.translated()?;
+                let shader = translated.stages.first().ok_or("nothing was translated")?;
+                gpu.compute(&translated.layout, &shader.dxil)
+            };
+            let result: Made = made().map(Arc::new).map_err(|why| {
+                let why = format!("{}: {why}", pipeline.name());
+                Arc::from(why.as_str())
+            });
+            say(pipeline, Variant { rectangles: false, kind: 0 }, &result, started.elapsed());
+            result
+        })
+        .clone()
 }
 
 fn make(gpu: &d3d::Gpu, pipeline: &Pipeline, variant: Variant) -> Result<d3d::Pipeline, String> {

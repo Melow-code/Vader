@@ -233,3 +233,46 @@ impl Recorder {
         }
     }
 }
+
+impl Gpu {
+    /// A compute pipeline.
+    pub fn compute(&self, layout: &RootLayout, shader: &[u8]) -> Result<Pipeline, String> {
+        let root = self.root_signature(layout, true)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            // SAFETY: a borrowed copy of the interface pointer for the call
+            // below, never released (the field is `ManuallyDrop`).
+            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+            CS: code(Some(shader)),
+            ..Default::default()
+        };
+        // SAFETY: the description points at live data (module notes).
+        let pso: ID3D12PipelineState =
+            unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| format!("compute pipeline: {}", text(e)))?;
+        Ok(Pipeline { root, pso })
+    }
+}
+
+impl Recorder {
+    /// A dispatch with its pipeline, user data and root views; the heaps
+    /// are set.
+    pub fn dispatch(&self, pipeline: &Pipeline, constants: &[(u32, Vec<u32>)], views: &[(u32, RootView, u64)], groups: [u32; 3]) {
+        // SAFETY: an open list; live objects the caller holds; parameters
+        // of the layout the signature was made from; addresses of live
+        // buffers of ours.
+        unsafe {
+            self.list.SetComputeRootSignature(&pipeline.root);
+            self.list.SetPipelineState(&pipeline.pso);
+            for (param, words) in constants {
+                self.list.SetComputeRoot32BitConstants(*param, words.len() as u32, words.as_ptr().cast(), 0);
+            }
+            for &(param, kind, address) in views {
+                match kind {
+                    RootView::Constants => self.list.SetComputeRootConstantBufferView(param, address),
+                    RootView::Shader => self.list.SetComputeRootShaderResourceView(param, address),
+                    RootView::Unordered => self.list.SetComputeRootUnorderedAccessView(param, address),
+                }
+            }
+            self.list.Dispatch(groups[0], groups[1], groups[2]);
+        }
+    }
+}

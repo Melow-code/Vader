@@ -106,3 +106,21 @@ fn a_sample_mask_lasts_until_the_next_graphics_pipeline() {
     let bounds: Vec<[f32; 2]> = draws(&replayed).iter().map(|d| d.depth_bounds).collect();
     assert_eq!(bounds, vec![[0.0, 1.0], [0.25, 0.5], [0.25, 0.5]]);
 }
+
+#[test]
+fn a_dispatch_takes_the_compute_arguments_and_is_dropped_behind_an_unserved_call() {
+    let pipeline = test_pipeline();
+    let commands = vec![
+        Command::SetPipeline(Some(pipeline)),
+        Command::RootConstants { bind: Bind::Compute, slot: 1, offset: 0, values: vec![7] },
+        Command::RootConstants { bind: Bind::Graphics, slot: 1, offset: 0, values: vec![9] },
+        Command::Dispatch { count: [8, 4, 1], threads: true },
+        Command::Unserved { kind: census::Kind::List, slot: 17 },
+        Command::Dispatch { count: [1, 1, 1], threads: false },
+    ];
+    let replayed = replay(&recording(commands));
+    let [Step::Dispatch(dispatch)] = &replayed.steps[..] else { panic!("{:?}", replayed.steps) };
+    assert_eq!((dispatch.count, dispatch.threads), ([8, 4, 1], true));
+    assert_eq!(dispatch.root.0[&1], RootArg::Constants(vec![7]));
+    assert_eq!(replayed.dropped, vec![Dropped::AfterUnserved { kind: census::Kind::List, slot: 17 }]);
+}

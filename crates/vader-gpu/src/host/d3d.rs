@@ -74,6 +74,8 @@ pub struct Texture {
     pub height: u32,
     /// The title's format (the host's is its family's typeless one).
     pub format: u32,
+    /// Whether shaders may write it.
+    pub unordered: bool,
 }
 
 /// A few render target or depth view slots, used round-robin: a view is made
@@ -292,7 +294,7 @@ impl Gpu {
             for i in 0..BUFFERS {
                 let resource: ID3D12Resource = chain.GetBuffer(i).map_err(text)?;
                 let state = Mutex::new(Need::Present);
-                buffers.push(Texture { resource, state, width, height, format: 28 });
+                buffers.push(Texture { resource, state, width, height, format: 28, unordered: false });
             }
             Ok(Swap { chain, buffers, width, height })
         }

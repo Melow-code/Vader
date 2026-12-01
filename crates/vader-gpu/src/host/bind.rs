@@ -54,6 +54,9 @@ pub struct Work<'a> {
     /// Textures brought up to date already.
     pub released: std::collections::HashSet<u64>,
     pub counts: Counts,
+    /// A dispatch was refused and what it writes is not known: the draws
+    /// behind it in this submission are dropped.
+    pub outputs_unknown: bool,
     /// Table content to the first slot of its copy.
     rows: HashMap<(bool, Vec<Option<Record>>, Vec<Entry>), (u32, Vec<(u64, Need)>)>,
     /// Bytes copied already: address, length and alignment.
@@ -69,6 +72,7 @@ impl<'a> Work<'a> {
             held: Vec::new(),
             released: std::collections::HashSet::new(),
             counts: Counts::default(),
+            outputs_unknown: false,
             rows: HashMap::new(),
             copies: HashMap::new(),
         }
@@ -248,7 +252,27 @@ fn one(
             let of = placed::texture(p.address, &p.resource, work.serial)?;
             read_texture(gpu, heap, uploads, work, slot, &of, Some(p.view), shown)
         }
-        (ResourceType::Uav, _) => Err("a write view in a draw, which is not written".to_owned()),
+        (ResourceType::Uav, &View::Unordered { resource, counter, desc }) => {
+            let Some(of) = resource::find(resource) else {
+                reasons::noted("a write view", "of a resource the title released: it shows nothing");
+                return Ok(false);
+            };
+            of.usable()?;
+            if of.is_buffer() || counter != 0 {
+                return Err("a write view of a buffer: buffers both processors write are not written".to_owned());
+            }
+            if of.owner() != Owner::Card {
+                return Err("a write view of a texture the title fills".to_owned());
+            }
+            let view = host_view::texture_write(desc, of.desc()).map_err(|e| e.to_string())?;
+            let texture = textures::of(gpu, &of)?;
+            if !texture.unordered {
+                return Err(format!("a write view of a texture made without one (flags {:#x})", of.desc().flags));
+            }
+            gpu.texture_write(heap, slot, texture, view);
+            shown.push((work.hold(&of), Need::Unordered));
+            Ok(true)
+        }
         (kind, view) => Err(format!("the program reads a {kind:?} and the slot holds {}", what(view))),
     }
 }

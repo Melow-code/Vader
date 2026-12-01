@@ -158,6 +158,7 @@ impl Gpu {
             width: shape.width,
             height: shape.height,
             format: shape.format,
+            unordered: shape.unordered,
         })
     }
 }

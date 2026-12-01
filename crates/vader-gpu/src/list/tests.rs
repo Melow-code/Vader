@@ -87,16 +87,16 @@ fn the_newer_layout_moves_the_late_slots_by_two() {
 #[test]
 fn a_call_we_do_not_serve_fails_and_marks_the_recording() {
     let list = list_of(false);
-    // Dispatch (0x70).
-    let dispatch = slot::<extern "system" fn(This, usize, usize, usize) -> Hresult>(list, 0x70);
-    assert_eq!(dispatch(list, 8, 8, 1), E_NOTIMPL);
-    assert!(census::unsupported_calls(census::Kind::List, 14) >= 1);
+    // CopyResource (0x88).
+    let copy = slot::<extern "system" fn(This, usize, usize, usize) -> Hresult>(list, 0x88);
+    assert_eq!(copy(list, 8, 8, 1), E_NOTIMPL);
+    assert!(census::unsupported_calls(census::Kind::List, 17) >= 1);
     // Query marks change no picture: counted, not marked.
     slot::<extern "system" fn(This, usize, usize, usize) -> Hresult>(list, 0xe0)(list, 0, 0, 0);
     slot::<Close>(list, 0x48)(list);
     let recording = object::cast::<List>(list).unwrap().recording().unwrap();
     assert_eq!(recording.commands().len(), 1);
-    assert!(matches!(recording.commands()[0], Command::Unserved { kind: census::Kind::List, slot: 14 }));
+    assert!(matches!(recording.commands()[0], Command::Unserved { kind: census::Kind::List, slot: 17 }));
     object::release::<List>(list);
 }
 
@@ -123,4 +123,62 @@ fn an_allocator_is_an_object_the_title_can_reset_and_release() {
     assert_eq!(create_allocator(std::ptr::null(), 0, &iid::ALLOCATOR, &mut out), S_OK);
     assert_eq!(slot::<extern "system" fn(This) -> Hresult>(out, 0x40)(out), S_OK);
     assert_eq!(slot::<extern "system" fn(This) -> u32>(out, 0x10)(out), 0);
+}
+
+#[test]
+fn dispatches_and_state_calls_are_recorded_in_both_layouts() {
+    for newer in [false, true] {
+        let list = list_of(newer);
+        // From 0x1d8 on the newer layout is two slots later.
+        let at = |offset: usize| if newer && offset >= 59 * 8 { offset + 16 } else { offset };
+        slot::<extern "system" fn(This, u32, u32, u32)>(list, 0x70)(list, 8, 4, 1);
+        slot::<extern "system" fn(This, u32, u32, u32, u32)>(list, at(0x270))(list, 100, 1, 1, 0x20);
+        slot::<extern "system" fn(This, f32, f32)>(list, at(0x220))(list, 0.0, 1.0);
+        slot::<extern "system" fn(This, u32)>(list, at(0x248))(list, 1);
+        slot::<extern "system" fn(This, u32, usize)>(list, at(0x3e0))(list, 0, 0);
+        if newer {
+            slot::<extern "system" fn(This, u64)>(list, 142 * 8)(list, u64::MAX);
+        }
+        slot::<Close>(list, 0x48)(list);
+        let recording = object::cast::<List>(list).unwrap().recording().unwrap();
+        let commands = recording.commands();
+        assert!(matches!(commands[0], Command::Dispatch { count: [8, 4, 1], threads: false }));
+        assert!(matches!(commands[1], Command::Dispatch { count: [100, 1, 1], threads: true }));
+        assert!(matches!(commands[2], Command::DepthBounds { .. }));
+        assert_eq!(commands.len(), if newer { 4 } else { 3 }, "depth order and shading rate change no picture");
+        assert!(!commands.iter().any(|c| matches!(c, Command::Unserved { .. })));
+        object::release::<List>(list);
+    }
+}
+
+#[test]
+fn query_results_are_written_at_the_bottom_of_the_pipe() {
+    let desc = crate::abi::layout::ResourceDesc {
+        dimension: 1,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        ..Default::default()
+    };
+    let heap = crate::abi::layout::HeapProperties { kind: 3, ..Default::default() };
+    let mut buffer = std::ptr::null();
+    let made = crate::resource::create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &iid::RESOURCE, &mut buffer);
+    assert_eq!(made, S_OK);
+    let start = object::cast::<crate::resource::Resource>(buffer).unwrap().span().start;
+    let list = list_of(false);
+    type Resolve = extern "system" fn(This, This, u32, u32, u32, This, u64);
+    let resolve = slot::<Resolve>(list, 0xf0);
+    resolve(list, std::ptr::null(), 2, 0, 2, buffer, 16);
+    resolve(list, std::ptr::null(), 0, 0, 1, buffer, 0);
+    resolve(list, std::ptr::null(), 2, 0, 64, buffer, 0);
+    slot::<Close>(list, 0x48)(list);
+    let recording = object::cast::<List>(list).unwrap().recording().unwrap();
+    let commands = recording.commands();
+    assert_eq!(commands.len(), 3, "results past the buffer are refused");
+    assert!(matches!(commands[0], Command::WriteValue { address, what: Written::GpuTimestamp, wide: true } if address == start + 16));
+    assert!(matches!(commands[1], Command::WriteValue { address, .. } if address == start + 24));
+    assert!(matches!(commands[2], Command::WriteValue { what: Written::Value(0x10_0000), .. }));
+    object::release::<List>(list);
+    object::release::<crate::resource::Resource>(buffer);
 }

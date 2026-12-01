@@ -54,6 +54,14 @@ extern "system" fn draw_indexed(
 ) {
     record(this, 13, Command::DrawIndexed { indices, instances, first_index, base_vertex, first_instance });
 }
+extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    record(this, 14, Command::Dispatch { count: [x, y, z], threads: false });
+}
+/// `DispatchX(x, y, z, flags)`: flag 0x20 counts threads, not groups
+/// (`victory-gpu`'s `THREAD_DIMENSIONS`).
+extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    record(this, 78, Command::Dispatch { count: [x, y, z], threads: flags & 0x20 != 0 });
+}
 extern "system" fn topology(this: This, topology: u32) {
     record(this, 20, Command::Topology(topology));
 }
@@ -217,6 +225,44 @@ extern "system" fn wait32(this: This, address: u64, comparison: u32, reference: 
 extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: u64) {
     record(this, 72, Command::WaitValue { address, comparison, reference, wide: true });
 }
+/// `ResolveQueryData(heap, type, first, count, buffer, offset)`: no query
+/// runs on the host, so each result is written as the old runtime writes
+/// it (`victory-gpu`'s `resolve_queries`): the card's clock for a
+/// timestamp, "many samples passed" for occlusion, so that the title culls
+/// nothing by a query. Written at the bottom of the pipe, as any value.
+extern "system" fn resolve_queries(
+    this: This,
+    _heap: This,
+    kind: u32,
+    _first: u32,
+    count: u32,
+    buffer: This,
+    offset: u64,
+) {
+    let (what, bytes) = match kind {
+        0 => (Written::Value(1 << 20), 8),
+        1 => (Written::Value(1), 8),
+        2 => (Written::GpuTimestamp, 8),
+        3 => (Written::Value(0), 88),
+        _ => (Written::Value(0), 16),
+    };
+    let end = offset.saturating_add(u64::from(count) * bytes);
+    let Some(buffer) = object::cast::<crate::resource::Resource>(buffer).filter(|b| b.is_buffer() && end <= b.desc().width) else {
+        census::unsupported_use(census::Kind::List, 30, format_args!("{count} results of kind {kind} past their buffer"));
+        return;
+    };
+    census::called(census::Kind::List, 30);
+    let start = buffer.span().start + offset;
+    let Some(list) = object::cast::<List>(this) else {
+        return;
+    };
+    for i in 0..u64::from(count) {
+        for piece in 0..bytes / 8 {
+            let what = if piece == 0 { what } else { Written::Value(0) };
+            list.record(Command::WriteValue { address: start + i * bytes + piece * 8, what, wide: true });
+        }
+    }
+}
 /// Pipeline syncs at the top and bottom of the pipe: they order work
 /// between the console's queues; ours run in one line already.
 extern "system" fn sync<const SLOT: usize>(_: This, _flags: u32, _control: u32, _address: u64, _size: u64) {
@@ -271,7 +317,7 @@ const UNSERVED: [(usize, Slot); 149] = unserved!(
 );
 
 /// Served in both layouts, numbered as in the older one.
-const SERVED: [(usize, Slot); 52] = [
+const SERVED: [(usize, Slot); 56] = [
     (0, query as Slot),
     (2, release as Slot),
     (6, object::set_name as Slot),
@@ -281,6 +327,7 @@ const SERVED: [(usize, Slot); 52] = [
     (10, reset as Slot),
     (12, draw as Slot),
     (13, draw_indexed as Slot),
+    (14, dispatch as Slot),
     (20, topology as Slot),
     (21, viewports as Slot),
     (22, scissors as Slot),
@@ -290,6 +337,7 @@ const SERVED: [(usize, Slot); 52] = [
     (26, barrier::<26> as Slot),
     (28, noted::<28> as Slot),
     (29, noted::<29> as Slot),
+    (30, resolve_queries as Slot),
     (32, heaps as Slot),
     (33, root_signature::<33> as Slot),
     (34, root_signature::<34> as Slot),
@@ -310,6 +358,7 @@ const SERVED: [(usize, Slot); 52] = [
     (50, targets as Slot),
     (51, clear_dsv as Slot),
     (52, clear_rtv as Slot),
+    (55, noted::<55> as Slot),
     (56, noted::<56> as Slot),
     (57, noted::<57> as Slot),
     (58, noted::<58> as Slot),
@@ -319,6 +368,7 @@ const SERVED: [(usize, Slot); 52] = [
     (71, wait32 as Slot),
     (72, wait64 as Slot),
     (73, shading_hint::<73> as Slot),
+    (78, dispatch_x as Slot),
     (99, noted::<99> as Slot),
     (124, shading_hint::<124> as Slot),
     (129, sync::<129> as Slot),
